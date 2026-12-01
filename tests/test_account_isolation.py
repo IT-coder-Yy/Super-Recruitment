@@ -21,7 +21,7 @@ from app.accounts import assign_data, create_account
 from app.db import Base, create_db_engine, get_db, init_db
 from app.models import Application, ApplicationStatus, AuditLog, Candidate, ImportTask, Interview, Job, Notification, NotificationStatus, Offer, User, utc_now
 from app.ownership import AccountAccessDenied, account_scope
-from app.seed import seed_database
+from tests.test_demo_contracts import application as make_application
 from app.services import imports, offers
 
 
@@ -130,7 +130,7 @@ def test_settings_and_offer_approval_need_explicit_permissions(secure_env, id_fo
     a, b, ha, hb, factory, (aid, bid) = secure_env
     assert b.get("/api/settings/llm").status_code == 403
     assert 'action="/settings"' not in b.get("/settings").text
-    values = {"provider": "mock", "model": "synthetic-permission-check"}
+    values = {"provider": "openai_compatible", "model": "synthetic-permission-check"}
     assert a.post("/api/settings/llm", headers=ha, data=values).status_code == 200
     for path in ("/settings", "/settings/wecom", "/settings/llm/clear", "/api/settings/llm", "/api/settings/llm/clear", "/api/settings/llm/clear-key"):
         assert b.post(path, headers=hb, data=values).status_code == 403
@@ -192,12 +192,12 @@ def test_admin_cannot_access_foreign_workflow_records_or_files(secure_env):
     a, b, ha, hb, factory, (aid, bid) = secure_env
     with factory.begin() as session:
         session.get(User, bid).is_admin = True
-    with account_scope(aid), factory.begin() as session:
-        seed_database(session)
-        iid = session.scalar(select(Interview.id))
-        application = session.scalar(select(Application))
-        application.status = ApplicationStatus.OFFER_PENDING
+    with account_scope(aid), factory() as session:
+        application = make_application(session, ApplicationStatus.OFFER_PENDING)
+        interview = Interview(application_id=application.id, round=1)
+        session.add(interview)
         session.flush()
+        iid = interview.id
         oid = offers.create_offer(session, application.id).id
         job_id = session.scalar(select(Job.id))
         resource = ExamResource(job_id=job_id, kind="assessment", title="甲的私有试题", url="https://exam.example.test/private")
@@ -206,6 +206,7 @@ def test_admin_cannot_access_foreign_workflow_records_or_files(secure_env):
         session.flush()
         rid, nid = resource.id, notification.id
         assert all(isinstance(value, int) for value in (iid, oid, nid, rid))
+        session.commit()
     for path in ("/api/candidates", "/api/offers", "/api/onboarding"):
         assert b.get(path).json() == []
     for path in (f"/api/exams/resources/{rid}/file", f"/exams?resource_id={rid}", f"/exams?job_id={job_id}"):

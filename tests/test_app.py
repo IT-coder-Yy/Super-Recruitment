@@ -16,6 +16,8 @@ os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 from app import config as app_config  # noqa: E402
 from app import db as app_db  # noqa: E402
 from app.main import app  # noqa: E402
+from app.accounts import create_account
+from tests.workflow_support import install_transports, provision_account
 from app.services import imports as import_service  # noqa: E402
 from app.services.scheduling import DEFAULT_TIMEZONE  # noqa: E402
 
@@ -180,22 +182,10 @@ def test_username_is_case_insensitive_and_password_must_match(
     client: TestClient,
 ) -> None:
     client.cookies.clear()
-    client.post(
-        "/register",
-        data={
-            "username": "CaseUser",
-            "password": "correct-password",
-            "csrf_token": _csrf_token(client, "/register"),
-        },
-    )
-    duplicate = client.post(
-        "/register",
-        data={
-            "username": "caseuser",
-            "password": "another-password",
-            "csrf_token": _csrf_token(client, "/register"),
-        },
-    )
+    with app_db.SessionLocal.begin() as session:
+        create_account(session, "CaseUser", "correct-password")
+    with pytest.raises(ValueError, match="账号已存在"), app_db.SessionLocal.begin() as session:
+        create_account(session, "caseuser", "another-password")
     wrong_password = client.post(
         "/login",
         data={
@@ -204,8 +194,6 @@ def test_username_is_case_insensitive_and_password_must_match(
             "csrf_token": _csrf_token(client, "/login"),
         },
     )
-    assert duplicate.status_code == 409
-    assert "该用户名已被注册" in duplicate.text
     assert wrong_password.status_code == 401
     assert "用户名或密码错误" in wrong_password.text
 
@@ -813,7 +801,7 @@ def test_two_hr_smtp_isolation_sending_and_retry(authenticated_client, smtp_runt
             return {}
     monkeypatch.setattr(offers.smtplib, "SMTP_SSL", SMTP)
     with TestClient(app) as client_b:
-        client_b.post("/register", data={"username": "smtp-other-hr", "password": "synthetic-password", "csrf_token": _csrf_token(client_b, "/register")})
+        provision_account(app_db.SessionLocal, "smtp-other-hr", "synthetic-password")
         login = client_b.post("/login", data={"username": "smtp-other-hr", "password": "synthetic-password", "csrf_token": _csrf_token(client_b, "/login")}, follow_redirects=False)
         assert login.status_code == 303
         headers_b = _csrf_headers(client_b, "/settings")
@@ -830,17 +818,17 @@ def test_two_hr_smtp_isolation_sending_and_retry(authenticated_client, smtp_runt
             user_b = session.scalar(select(User.id).where(User.normalized_username == "smtp-other-hr"))
             assert app_config.smtp_settings(user_b)["SMTP_USERNAME"] == "hr-b@example.test"
         from app.ownership import account_scope
-        from app.seed import seed_database
+        from tests.test_demo_contracts import application as make_application
         ids = []
         for index, owner_id in enumerate([user_a, user_b, user_b, user_a]):
-            with account_scope(owner_id), app_db.SessionLocal.begin() as session:
-                seed_database(session)
-                application = session.scalar(select(Application).join(Candidate).where(Candidate.email.is_not(None)))
+            with account_scope(owner_id), app_db.SessionLocal() as session:
+                application = make_application(session)
                 interview = Interview(application_id=application.id, round=100 + index,
                     booking_token=f"synthetic-smtp-test-token-{index}", booking_token_expires_at=datetime.now(timezone.utc) + timedelta(days=1))
                 session.add(interview)
                 session.flush()
                 ids.append(interview.id)
+                session.commit()
         for active_client, headers, interview_id in [(authenticated_client, headers_a, ids[0]), (client_b, headers_b, ids[1])]:
             response = active_client.post(f"/api/interviews/{interview_id}/send-invite", headers=headers)
             assert response.status_code == 200 and response.json()["status"] == "sent", response.text
@@ -868,12 +856,12 @@ def test_two_hr_smtp_isolation_sending_and_retry(authenticated_client, smtp_runt
 def test_smtp_ui_resume_rejects_personal_mail(tmp_path):
     import subprocess
     import sys
-    (tmp_path / "synthetic-demo.marker").write_text("synthetic-only")
+    (tmp_path / "workflow-test.key").write_text("synthetic-only-key")
     (tmp_path / "runtime.env").write_text("LLM_PROVIDER=mock\nSMTP_HOST=\nWECOM_WEBHOOK_URL=\n", encoding="utf-8")
     personal = tmp_path / "users" / "1" / "smtp.runtime.env"
     personal.parent.mkdir(parents=True)
     personal.write_text("SMTP_HOST=smtp.example.test\n", encoding="utf-8")
-    result = subprocess.run([sys.executable, "-X", "utf8", "-B", "scripts/serve_test_demo.py", str(tmp_path), "--resume"], capture_output=True, encoding="utf-8", timeout=10)
+    result = subprocess.run([sys.executable, "-X", "utf8", "-B", "tests/serve_workflow.py", str(tmp_path), "--resume"], capture_output=True, encoding="utf-8", timeout=10)
     assert result.returncode == 2 and "个人 SMTP 邮箱" in result.stderr
 
 

@@ -423,18 +423,18 @@ def test_wecom_transport_errors_do_not_expose_webhook_key(monkeypatch, failure):
         assert result['response']['status_code'] == 500
 
 
-def login(client, username):
-    token = re.search(r'name="csrf_token" value="([^"]+)"', client.get('/register').text)[1]
-    assert client.post('/register', data={'username': username, 'password': 'password123', 'csrf_token': token}).status_code == 200
+def login(client, username, factory):
+    from tests.workflow_support import provision_account
+    provision_account(factory, username, "workflow-password")
     token = re.search(r'name="csrf_token" value="([^"]+)"', client.get('/login').text)[1]
-    response = client.post('/login', data={'username': username, 'password': 'password123', 'csrf_token': token})
+    response = client.post('/login', data={'username': username, 'password': 'workflow-password', 'csrf_token': token})
     return {'X-CSRF-Token': re.search(r'name="csrf-token" content="([^"]+)"', response.text)[1]}
 
 
 def test_both_hr_users_all_business_audit_actions(env):
     first, headers, factory = env
     with TestClient(main.app) as second:
-        second_headers = login(second, 'second-hr')
+        second_headers = login(second, 'second-hr', factory)
         for client, csrf, name in [(first, headers, 'demo-hr'), (second, second_headers, 'second-hr')]:
             with factory.begin() as session:
                 user = session.scalar(select(User).where(User.normalized_username == name))
@@ -490,7 +490,7 @@ def test_every_internal_route_auth_and_csrf_no_writes(env):
             assert client.post(path).status_code == 403, path
             assert client.post(path, headers={'X-CSRF-Token': 'forged'}).status_code == 403, path
     for path in ['/settings', '/settings/wecom', '/settings/llm/clear']:
-        assert client.post(path, data={'provider': 'mock', 'csrf_token': 'forged'}).status_code == 403
+        assert client.post(path, data={'provider': 'openai_compatible', 'csrf_token': 'forged'}).status_code == 403
     assert snapshot() == before
     post(client, headers, f'/api/applications/{record.id}/decision', status='on_hold', reason='合法 CSRF')
 

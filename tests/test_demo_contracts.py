@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 import app.main as main
 from app import config
+from tests.workflow_support import install_transports, provision_account
 from app.ai.client import LLMClient
 from app.ai.service import AIService
 from app.db import create_db_engine, get_db, init_db
@@ -48,19 +49,13 @@ def env(tmp_path, monkeypatch):
             yield session
     main.app.dependency_overrides[get_db] = database
     with TestClient(main.app) as client:
-        html = client.get("/register").text
-        token = re.search(r'name="csrf_token" value="([^"]+)"', html)[1]
-        client.post("/register", data={"username": "demo-hr", "password": "password123", "csrf_token": token})
+        user_id = provision_account(factory, "demo-hr", "workflow-password", admin=True, approve_offers=True)
         html = client.get("/login").text
         token = re.search(r'name="csrf_token" value="([^"]+)"', html)[1]
-        response = client.post("/login", data={"username": "demo-hr", "password": "password123", "csrf_token": token})
+        response = client.post("/login", data={"username": "demo-hr", "password": "workflow-password", "csrf_token": token})
         assert response.status_code == 200
         csrf = re.search(r'name="csrf-token" content="([^"]+)"', response.text)[1]
         from app.ownership import account_scope
-        with factory.begin() as session:
-            user = session.scalar(select(User).where(User.normalized_username == "demo-hr"))
-            user.is_admin = user.can_approve_offers = True
-            user_id = user.id
         factory.configure(info={"account_id": user_id})
         with account_scope(user_id):
             yield client, {"X-CSRF-Token": csrf}, factory
@@ -736,10 +731,9 @@ def test_csrf_and_two_users_real_audit_actors(env):
     assert client.post(f"/api/applications/{app.id}/decision", headers={"X-CSRF-Token":"fake"}, data={"status":"on_hold"}).status_code == 403
     post(client, headers, f"/api/applications/{app.id}/decision", status="on_hold", reason="第一位HR")
     with TestClient(main.app) as second:
-        token = re.search(r'name="csrf_token" value="([^"]+)"', second.get("/register").text)[1]
-        second.post("/register", data={"username":"second-hr", "password":"password123", "csrf_token":token})
+        provision_account(factory, "second-hr", "workflow-password")
         token = re.search(r'name="csrf_token" value="([^"]+)"', second.get("/login").text)[1]
-        second.post("/login", data={"username":"second-hr", "password":"password123", "csrf_token":token})
+        second.post("/login", data={"username":"second-hr", "password":"workflow-password", "csrf_token":token})
         csrf = re.search(r'name="csrf-token" content="([^"]+)"', second.get("/").text)[1]
         assert second.post(f"/api/applications/{app.id}/decision", headers={"X-CSRF-Token": csrf}, data={"status": "assessment_pending"}).status_code == 403
         from app.ownership import account_scope

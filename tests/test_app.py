@@ -60,33 +60,27 @@ def client():
 
 
 @pytest.fixture()
-def authenticated_client(client: TestClient):
+def authenticated_client(client: TestClient, monkeypatch):
+    from sqlalchemy import select
+    from app.models import User
+    from app.ownership import account_scope
     client.cookies.clear()
-    client.post(
-        "/register",
-        data={
-            "username": "existing-test-user",
-            "password": "password123",
-            "csrf_token": _csrf_token(client, "/register"),
-        },
-    )
+    with app_db.SessionLocal.begin() as session:
+        user = session.scalar(select(User).where(User.normalized_username == "existing-test-user"))
+        if user is None:
+            user = create_account(session, "existing-test-user", "workflow-password", admin=True, approve_offers=True)
+        user_id = user.id
     response = client.post(
         "/login",
         data={
             "username": "EXISTING-TEST-USER",
-            "password": "password123",
+            "password": "workflow-password",
             "csrf_token": _csrf_token(client, "/login"),
         },
         follow_redirects=False,
     )
     assert response.status_code == 303
-    from sqlalchemy import select
-    from app.models import User
-    from app.ownership import account_scope
-    with app_db.SessionLocal.begin() as session:
-        user = session.scalar(select(User).where(User.normalized_username == "existing-test-user"))
-        user.is_admin = user.can_approve_offers = True
-        user_id = user.id
+    install_transports(monkeypatch)
     with account_scope(user_id):
         yield client
     client.cookies.clear()
@@ -476,7 +470,7 @@ def test_offer_and_onboarding_full_loop(
         revision = authenticated_client.get(f"/api/candidates/{confirmed.json()['candidate_id']}").json()["structured_data"]["revision"]
         sent_exam = authenticated_client.post(f"/api/applications/{application_id}/exams/send", headers=_csrf_headers(authenticated_client),
             data={"resource_id": resource_id, "candidate_revision": revision})
-        assert sent_exam.json()["status"] == "mocked", sent_exam.text
+        assert sent_exam.json()["status"] == "sent", sent_exam.text
         assert _application_row(authenticated_client, application_id)["status"] == ("assessment_pending" if version == 0 else "written_pending")
         concluded = authenticated_client.post(f"/api/applications/{application_id}/exams/decision", headers=_csrf_headers(authenticated_client),
             data={"kind": kind, "resource_id": resource_id, "result": "passed", "note": "HR 核实虚构结果通过", "version": version})
@@ -497,14 +491,14 @@ def test_offer_and_onboarding_full_loop(
         headers=_csrf_headers(authenticated_client),
     )
     assert invite.status_code == 200
-    assert invite.json()["status"] in {"mocked", "sent"}
+    assert invite.json()["status"] == "sent"
 
     booking = authenticated_client.post(
         f"/schedule/{token}/confirm",
         data={"slot_id": slot_id},
     )
     assert booking.status_code == 200
-    assert "Mock" in booking.text
+    assert "打开腾讯会议" in booking.text
 
     feedback = authenticated_client.post(
         f"/api/interviews/{interview_id}/feedback",

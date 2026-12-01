@@ -52,7 +52,7 @@ def test_batch_candidates_share_job_and_autumn_exam(env, kind):
             post(client, headers, f"/api/applications/{app_id}/decision", status="assessment_pending", reason="核实通过")
             sent = post(client, headers, f"/api/applications/{app_id}/exams/send",
                         resource_id=resource["resource_id"], candidate_revision=revision)
-            assert sent["ok"] and sent["status"] == "mocked"
+            assert sent["ok"] and sent["status"] == "sent"
 
 
 def test_same_title_in_separate_batches_stays_separate(env):

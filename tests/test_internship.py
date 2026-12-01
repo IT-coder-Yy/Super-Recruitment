@@ -162,20 +162,6 @@ def test_internship_page_filter_survives_api_polling_and_blocks_other_exam_detai
     assert "暂无发放记录" in exams_page.text
 
 
-def test_internship_demo_reimport_preserves_progress_and_legacy_type(env):
-    client, headers, factory = env
-    post(client, headers, "/api/import/mock")
-    rows = client.get("/api/candidates?recruitment_type=internship").json()
-    assert len(rows) == 1
-    post(client, headers, f"/api/applications/{rows[0]['id']}/decision", status="interview_pending")
-    post(client, headers, "/api/import/mock")
-    with factory() as session:
-        assert session.scalar(select(func.count(Job.id)).where(Job.recruitment_type == "internship")) == 1
-        assert session.get(Application, rows[0]["id"]).status == ApplicationStatus.INTERVIEW_PENDING
-        old_jobs = session.scalars(select(Job).where(Job.source_job_id != "mock-internship-backend-001")).all()
-        assert old_jobs and all(job.recruitment_type == "autumn" for job in old_jobs)
-
-
 def test_internship_two_interviews_offer_approval_and_onboarding(env):
     client, headers, factory = env
     uploaded = client.post("/api/import/files", headers=headers,
@@ -186,11 +172,16 @@ def test_internship_two_interviews_offer_approval_and_onboarding(env):
     post(client, headers, f"/api/import/tasks/{task_id}/parse")
     imported = post(client, headers, f"/api/import/tasks/{task_id}/confirm", start_evaluation="true")
     app_id = imported["application_id"]
-    assert imported["evaluation"] and not imported["evaluation_error"]
+    assert imported["evaluation"]["provider"] == "openai_compatible" and not imported["evaluation_error"]
     post(client, headers, f"/api/applications/{app_id}/decision", status="interview_pending", reason="HR 通过")
+    with factory() as session:
+        skips = session.get(Application, app_id).extra_data["exams"]
+        assert [skips[kind]["result"] for kind in ("assessment", "written")] == ["skipped", "skipped"]
     for action in ("next_round", "offer"):
         booking = post(client, headers, f"/api/applications/{app_id}/schedule")
-        assert client.post(booking["booking_url"] + "/confirm", data={"slot_id": booking["slots"][0]["id"]}).status_code == 200
+        assert post(client, headers, f"/api/interviews/{booking['interview_id']}/send-invite")["status"] == "sent"
+        confirmed = client.post(booking["booking_url"] + "/confirm", data={"slot_id": booking["slots"][0]["id"]})
+        assert confirmed.status_code == 200 and "打开腾讯会议" in confirmed.text
         post(client, headers, f"/api/interviews/{booking['interview_id']}/feedback", next_action=action, result="通过", comment="虚构面试证据")
     with factory() as session:
         assert session.scalars(select(Interview.round).where(Interview.application_id == app_id).order_by(Interview.round)).all() == [1, 2]

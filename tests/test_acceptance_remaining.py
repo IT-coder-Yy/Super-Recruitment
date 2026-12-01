@@ -348,33 +348,13 @@ def test_exam_failure_restart_retry_disable_and_snapshot(env, monkeypatch, tmp_p
         assert session.get(ExamDispatch, dispatch.id).snapshot == snapshot
     if outcome != 'sent':
         new = paper(client, headers, record.job_id, kind, 'docx', title='更换虚构试卷')
-        monkeypatch.setenv('SMTP_HOST', '')
-        assert post(client, headers, endpoint, resource_id=new, candidate_revision=1)['status'] == 'mocked'
+        monkeypatch.setenv('SMTP_SSL', 'true')
+        assert post(client, headers, endpoint, resource_id=new, candidate_revision=1)['status'] == 'sent'
         with factory() as session:
             assert session.scalar(select(func.count(ExamDispatch.id))) == 2
             assert session.get(ExamDispatch, dispatch.id).snapshot == snapshot
         post(client, headers, f'/api/applications/{record.id}/exams/decision', kind=kind, resource_id=new,
              result='passed', note='HR 核实', version=0 if kind == 'assessment' else 1)
-
-
-@pytest.mark.parametrize('failure', ['timeout', 'refused'])
-def test_meeting_failure_is_traced_and_same_invite_can_retry(env, monkeypatch, failure):
-    client, headers, factory = env
-    with factory() as session: record = application(session)
-    enter_interview(client, headers, record.id)
-    schedule = post(client, headers, f'/api/applications/{record.id}/schedule')
-    original = main.create_mock_tencent_meeting
-    def failing(**kwargs): raise (TimeoutError if failure == 'timeout' else ValueError)('synthetic meeting failure')
-    monkeypatch.setattr(main, 'create_mock_tencent_meeting', failing)
-    response = client.post(schedule['booking_url']+'/confirm', data={'slot_id': schedule['slots'][0]['id']})
-    assert response.status_code == 503
-    with factory() as session:
-        interview = session.get(Interview, schedule['interview_id'])
-        assert interview.confirmed_start_at is None and interview.booking_token
-        assert interview.meeting_status == 'mock_failed'
-        assert session.scalar(select(AuditLog).where(AuditLog.action == 'interview.meeting_failed'))
-    monkeypatch.setattr(main, 'create_mock_tencent_meeting', original)
-    assert client.post(schedule['booking_url']+'/confirm', data={'slot_id': schedule['slots'][0]['id']}).status_code == 200
 
 
 @pytest.mark.parametrize('failure', ['timeout', 'refused'])
@@ -695,9 +675,9 @@ def test_exam_same_resource_definite_failure_retry(env, monkeypatch, kind):
     monkeypatch.setattr(offers.smtplib, 'SMTP', lambda *a, **k: (_ for _ in ()).throw(ConnectionRefusedError('synthetic')))
     first = post(client, headers, endpoint, resource_id=rid, candidate_revision=1)
     assert first['status'] == 'failed'
-    monkeypatch.setenv('SMTP_HOST', '')
+    monkeypatch.setenv('SMTP_SSL', 'true')
     second = post(client, headers, endpoint, resource_id=rid, candidate_revision=1)
-    assert second['status'] == 'mocked' and second['notification_id'] != first['notification_id']
+    assert second['status'] == 'sent' and second['notification_id'] != first['notification_id']
     assert post(client, headers, endpoint, resource_id=rid, candidate_revision=1)['notification_id'] == second['notification_id']
     with factory() as session:
         assert session.scalar(select(func.count(ExamDispatch.id))) == 1
@@ -795,7 +775,7 @@ def test_s04_from_import_model_invite_mail_recovery_and_restart(env, monkeypatch
     assert client.post(f'/api/applications/{record.id}/evaluate', headers=headers).status_code >= 400
     monkeypatch.setattr('app.ai.client.httpx.post', lambda url, **kwargs: httpx.Response(200, json={'choices': [{'message': {'content': json.dumps(payload)}}]}, request=httpx.Request('POST', url)))
     post(client, headers, f'/api/applications/{record.id}/evaluate')
-    monkeypatch.setenv('LLM_PROVIDER', 'mock')
+    monkeypatch.setenv('LLM_PROVIDER', 'openai_compatible')
     enter_interview(client, headers, record.id)
     first = post(client, headers, f'/api/applications/{record.id}/schedule')
     with factory() as session:

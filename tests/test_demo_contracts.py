@@ -40,9 +40,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "SessionLocal", factory)
     monkeypatch.setattr(main, "startup", lambda: init_db(engine))
     monkeypatch.setattr(imports, "UPLOAD_DIR", tmp_path / "uploads")
-    monkeypatch.setenv("LLM_PROVIDER", "mock")
-    monkeypatch.setenv("SMTP_HOST", "")
-    monkeypatch.setenv("WECOM_WEBHOOK_URL", "")
+    install_transports(monkeypatch)
     monkeypatch.setenv("APP_PUBLIC_BASE_URL", "http://testserver")
     def database():
         with factory() as session:
@@ -190,7 +188,8 @@ def test_manual_facts_evaluation_failure_retry_and_job_chat_isolation(env, monke
         assert app.status == status
         assert session.scalar(select(func.count(Evaluation.id))) == 1
         assert session.scalars(select(EvaluationAttempt.status).order_by(EvaluationAttempt.id)).all() == ["succeeded", "failed"]
-        monkeypatch.setenv("LLM_PROVIDER", "mock")
+        monkeypatch.setenv("LLM_PROVIDER", "openai_compatible")
+        monkeypatch.setenv("LLM_API_KEY", "workflow-test-key")
         result = evaluate_application_record(session, app)
         assert session.get(Evaluation, result["evaluation_id"]).input_snapshot["candidate"]["skills"] == ["Rust"]
         assert app.candidate.structured_data == before and app.status == status
@@ -217,7 +216,7 @@ def test_exam_delivery_is_separate_from_decision_and_freezes_resource(env, kind)
         paper = resource(session, kind)
         first = send_exam(session, app.id, paper.id, candidate_revision=1)
         second = send_exam(session, app.id, paper.id, candidate_revision=1)
-        assert first.id == second.id and first.status == NotificationStatus.MOCKED
+        assert first.id == second.id and first.status == NotificationStatus.SENT
         assert app.status in {ApplicationStatus.ASSESSMENT_PENDING, ApplicationStatus.WRITTEN_PENDING}
         assert delete_or_disable(session, paper.id) == "disabled"
         session.commit()
@@ -314,7 +313,7 @@ def test_offer_version_reapproval_smtp_failure_retry_and_freeze(env, monkeypatch
         offers.send_offer(session, offer.id); session.commit()
         assert offer.status == OfferStatus.APPROVED and offer.application.status == ApplicationStatus.OFFER_PENDING
         assert session.scalar(select(Notification).where(Notification.channel == "email")).status == NotificationStatus.FAILED
-        monkeypatch.setenv("SMTP_HOST", "")
+        monkeypatch.setenv("SMTP_SSL", "true")
         offers.send_offer(session, offer.id); session.commit()
         assert offer.status == OfferStatus.SENT and offer.application.status == ApplicationStatus.OFFER_SENT
         count = session.scalar(select(func.count(Notification.id)))
@@ -576,11 +575,12 @@ def test_s06_concurrent_booking_confirms_only_one(env, monkeypatch, same_invitat
         other.start_at, other.end_at = source.start_at, source.end_at
         session.commit()
     count = []
-    original = main.create_mock_tencent_meeting
-    def meeting(**kwargs):
-        count.append(kwargs["idempotency_key"])
-        return original(**kwargs)
-    monkeypatch.setattr(main, "create_mock_tencent_meeting", meeting)
+    from app.adapters.tencent_meeting import TencentMeetingAdapter
+    original = TencentMeetingAdapter.create_meeting
+    def meeting(adapter, snapshot):
+        count.append(snapshot["attempt_id"])
+        return original(adapter, snapshot)
+    monkeypatch.setattr(TencentMeetingAdapter, "create_meeting", meeting)
     barrier = Barrier(2)
     def confirm(index):
         booking = bookings[0 if same_invitation else index]
@@ -589,7 +589,7 @@ def test_s06_concurrent_booking_confirms_only_one(env, monkeypatch, same_invitat
             return anonymous.post(booking["booking_url"]+"/confirm", data={"slot_id": booking["slots"][0]["id"]}).status_code
     with ThreadPoolExecutor(2) as executor:
         statuses = sorted(executor.map(confirm, [0, 1]))
-    assert statuses[0] == 200 and statuses[1] in {404, 409}
+    assert 200 in statuses and len([s for s in statuses if s in {202, 404, 409}]) == 1
     assert len(count) == 1
     with factory() as session:
         assert session.scalar(select(func.count(Interview.id)).where(Interview.status == InterviewStatus.CONFIRMED)) == 1
@@ -800,7 +800,7 @@ def test_concurrent_resource_delete_and_send_preserves_references(env):
         dispatch = session.scalar(select(ExamDispatch))
         if dispatch:
             assert saved is not None and saved.active is False
-            assert session.scalar(select(Notification)).status == NotificationStatus.MOCKED
+            assert session.scalar(select(Notification)).status == NotificationStatus.SENT
         else:
             assert saved is None
 

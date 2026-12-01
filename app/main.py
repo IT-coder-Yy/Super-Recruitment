@@ -1148,7 +1148,8 @@ def notifications_page(request: Request, before_id: int | None = None, session: 
         older_id=notifications[200][0].id if len(notifications) > 200 else None,
         exports=exports,
         smtp_sender=smtp_settings(request.state.current_user["id"])["SMTP_FROM"],
-        latest_mail_ids=set(session.scalars(select(func.max(Notification.id)).where(Notification.channel == "email")
+        latest_mail_ids=set(session.scalars(select(func.max(Notification.id)).where(
+            Notification.channel == "email", Notification.status != NotificationStatus.MOCKED)
             .group_by(Notification.target_type, Notification.target_id, Notification.template))),
     )
 

@@ -462,7 +462,8 @@ def authorize_handover_resend(session: Session, notification_id: int, *, sender:
             or not handover or handover.action not in {"account.data_transferred", "account.legacy_assigned"}
             or handover.entity_id != current_user_id.get() or previous.owner_user_id != current_user_id.get()):
         raise ValueError("仅可确认交接给当前账号、且已明确失败的邮件")
-    latest = session.scalar(select(Notification.id).where(Notification.channel == "email",
+    latest = session.scalar(select(Notification.id).where(
+        Notification.channel == "email", Notification.status != NotificationStatus.MOCKED,
         Notification.target_type == previous.target_type, Notification.target_id == previous.target_id,
         Notification.template == previous.template).order_by(Notification.id.desc()).limit(1))
     if latest != previous.id:

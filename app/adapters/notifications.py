@@ -22,7 +22,7 @@ class NotificationError(RuntimeError):
 
 
 class WeComWebhookNotifier:
-    """企业微信群机器人通知；未配置时自动进入 Mock 模式。"""
+    """向已配置的企业微信群机器人发送通知。"""
 
     def __init__(
         self,
@@ -40,10 +40,6 @@ class WeComWebhookNotifier:
         ).strip()
         self.timeout_seconds = timeout_seconds
         self.client = client
-
-    @property
-    def is_mock(self) -> bool:
-        return not bool(self.webhook_url)
 
     def send(
         self,
@@ -63,18 +59,11 @@ class WeComWebhookNotifier:
         )
         resolved_request_id = request_id or _payload_fingerprint(payload)
 
-        if self.is_mock:
-            return {
-                "ok": True,
-                "channel": "wecom",
-                "mode": "mock",
-                "is_mock": True,
-                "status": "mocked",
-                "request_id": resolved_request_id,
-                "payload": payload,
-                "response": {"errcode": 0, "errmsg": "mocked: webhook not configured"},
-                "error": None,
-            }
+        if not self.webhook_url:
+            return _raise_or_return(_failure_result(
+                payload=payload, request_id=resolved_request_id,
+                error_type="not_configured", error_message="企业微信 Webhook 未配置",
+            ), raise_on_error)
 
         try:
             if self.client is None:

@@ -56,3 +56,11 @@ def test_interrupted_group_send_keeps_claim_and_does_not_repeat(env, monkeypatch
         result = notify_internal(session, title='虚构通知', content='测试', target_type='application', target_id=rec.id, dedupe_template='test-invite')
         assert result.status == NotificationStatus.UNKNOWN
         assert len(list(session.scalars(select(Notification)))) == 1
+
+def test_missing_wecom_is_recorded_without_blocking_source_action(env):
+    from app.services.offers import notify_internal
+    _, _, factory = env
+    with factory() as session:
+        notification = notify_internal(session, title="流程提醒", content="请核实", dedupe_template="unit_notice")
+        assert notification.status.value == "failed"
+        assert "Webhook 未配置" in notification.error_message

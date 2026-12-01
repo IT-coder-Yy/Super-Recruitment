@@ -591,13 +591,7 @@ def notify_internal(
         session.add(notification)
         session.commit()
     result = send_wecom_notification(f"{title}\n{content}")
-    status = (
-        NotificationStatus.MOCKED
-        if result.get("is_mock")
-        else NotificationStatus.SENT
-        if result.get("ok")
-        else NotificationStatus.FAILED
-    )
+    status = NotificationStatus.SENT if result["ok"] else NotificationStatus.FAILED
     if notification:
         notification.status, notification.provider_response = status, result
         notification.error_message = (result.get("error") or {}).get("message")

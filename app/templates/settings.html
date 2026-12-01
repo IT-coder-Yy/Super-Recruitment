@@ -20,11 +20,11 @@
     </div></section>
 
     <section class="work-surface settings-section" id="wecom">
-      <header class="surface-header"><div><h2 class="surface-title">企业微信</h2><p class="card-subtitle">内部状态、超时、Offer 和入职提醒</p></div><span class="status {% if integrations.wecom_webhook_configured %}status-success{% else %}status-warning{% endif %}">{% if integrations.wecom_webhook_configured %}已配置 {{ integrations.wecom_webhook_hint }}{% else %}Mock 模式{% endif %}</span></header>
+      <header class="surface-header"><div><h2 class="surface-title">企业微信</h2><p class="card-subtitle">内部状态、超时、Offer 和入职提醒</p></div><span class="status {% if integrations.wecom_webhook_configured %}status-success{% else %}status-warning{% endif %}">{% if integrations.wecom_webhook_configured %}已配置 {{ integrations.wecom_webhook_hint }}{% else %}未配置{% endif %}</span></header>
       <div class="surface-body">
         <form method="post" action="/settings/wecom" data-unsaved-warning>
-          <div class="field"><label for="webhook_url">群机器人 Webhook</label><input class="input" id="webhook_url" name="webhook_url" placeholder="留空则使用 Mock 通知"></div>
-          <div class="notice"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#info"/></svg>只发送内部提醒，不自动通过企业微信联系候选人。未配置时会写入 Mock 通知和审计日志。</div>
+          <div class="field"><label for="webhook_url">群机器人 Webhook</label><input class="input" id="webhook_url" name="webhook_url" placeholder="填写企业微信群机器人 Webhook"></div>
+          <div class="notice"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#info"/></svg>只发送内部提醒，不自动通过企业微信联系候选人。未配置时会记录提醒失败的原因。</div>
           <div class="form-actions"><button class="button button-primary" type="submit">保存企业微信配置</button></div>
         </form>
       </div>

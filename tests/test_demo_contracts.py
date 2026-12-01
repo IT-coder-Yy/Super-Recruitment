@@ -859,7 +859,7 @@ def test_exam_metrics_separate_delivery_decision_and_legacy(env):
 
 @pytest.mark.parametrize("invalid", [None, "missing", "unknown", "invented"])
 def test_online_evidence_references_are_validated_and_persisted(env, monkeypatch, invalid):
-    from app.ai.service import _mock_evaluation
+    from tests.workflow_support import evaluation_response
     _, _, factory = env
     monkeypatch.setenv("LLM_PROVIDER", "openai_compatible")
     monkeypatch.setenv("LLM_BASE_URL", "https://synthetic.example.test/v1")
@@ -869,7 +869,7 @@ def test_online_evidence_references_are_validated_and_persisted(env, monkeypatch
         app = application(session, ApplicationStatus.OFFER_PENDING)
         snapshot = matching_input(app)
         evidence_id, quote = next((key,value) for key,value in snapshot["evidence_catalog"].items() if "项目：" in value)
-        payload = _mock_evaluation(snapshot)
+        payload = evaluation_response(snapshot)
         for dimension in payload["dimensions"]:
             dimension["score"], dimension["references"] = 0, []
             for criterion in dimension["criteria"]:

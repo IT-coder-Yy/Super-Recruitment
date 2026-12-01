@@ -23,7 +23,7 @@ from sqlalchemy import func, select
 from tests.test_demo_contracts import env, application, ready_offer, post, enter_interview
 import app.main as main
 from app.ai.client import LLMClient
-from app.ai.service import _mock_evaluation
+from tests.workflow_support import evaluation_response
 from app.models import *
 from app.ownership import account_scope
 from app.services import imports, offers
@@ -206,7 +206,7 @@ def test_online_fault_matrix_retains_old_evaluation_and_retries(env, monkeypatch
         old = evaluate_application_record(session, record)
         facts = deepcopy(record.candidate.structured_data)
         snapshot = matching_input(record)
-    payload = _mock_evaluation(snapshot)
+    payload = evaluation_response(snapshot)
     for dimension in payload['dimensions']:
         dimension.update(score=0, references=[])
         for criterion in dimension['criteria']:
@@ -220,7 +220,6 @@ def test_online_fault_matrix_retains_old_evaluation_and_retries(env, monkeypatch
         if failure in {'401', '429'}: return httpx.Response(int(failure), request=httpx.Request('POST', url))
         return httpx.Response(200, json={'choices': [{'message': {'content': 'bad json' if failure == 'json' else '{}'}}]}, request=httpx.Request('POST', url))
     monkeypatch.setattr('app.ai.client.httpx.post', request)
-    monkeypatch.setattr('app.ai.service._mock_evaluation', lambda *a, **k: pytest.fail('在线失败不得回退 Mock'))
     failed = client.post(f'/api/applications/{record.id}/evaluate', headers=headers)
     assert failed.status_code >= 400 and len(calls) == 1
     with factory() as session:
@@ -787,7 +786,7 @@ def test_s05_from_import_repeat_source_manual_facts_and_reassessment(env, target
 def test_s04_from_import_model_invite_mail_recovery_and_restart(env, monkeypatch, tmp_path):
     client, headers, factory = env
     record = import_sample(env, 4)
-    with factory() as session: payload = _mock_evaluation(matching_input(session.get(Application, record.id)))
+    with factory() as session: payload = evaluation_response(matching_input(session.get(Application, record.id)))
     for dimension in payload['dimensions']:
         for criterion in dimension['criteria']:
             criterion.update(score=0, status='unknown', references=[])

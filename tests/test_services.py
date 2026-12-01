@@ -10,7 +10,6 @@ from openpyxl import load_workbook
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.ai.client import LLMClient
 from app.ai.prompts import SCORING_DIMENSIONS
 from app.ai.service import AIService
 from app.db import Base, create_db_engine
@@ -208,8 +207,10 @@ def test_human_decision_status_requires_human_action(
     assert transitioned.decision_reason == "人工审批进入面试"
 
 
-def test_mock_ai_returns_five_dimensions_and_correct_weighted_total() -> None:
-    service = AIService(LLMClient(provider="mock"))
+def test_online_ai_returns_five_dimensions_and_correct_weighted_total(monkeypatch) -> None:
+    from tests.workflow_support import install_transports
+    install_transports(monkeypatch)
+    service = AIService()
     result = service.evaluate_candidate(
         {
             "candidate": {

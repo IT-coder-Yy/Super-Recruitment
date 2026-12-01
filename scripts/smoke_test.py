@@ -122,10 +122,7 @@ def main() -> None:
                 }
             )
         else:
-            workflow["note"] = (
-                "No evaluation_review or interview_pending application; "
-                "state-changing loop skipped."
-            )
+            raise RuntimeError("没有可预约的投递。请在隔离实例中导入实习简历并完成评估，或准备一条待面试投递后重跑。")
 
         xlsx = client.get("/api/exports/recruitment.xlsx")
         csv = client.get("/api/exports/recruitment.csv")

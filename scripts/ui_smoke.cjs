@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const base = process.env.TALENTFLOW_URL || "http://127.0.0.1:8001";
+assert.ok(process.env.UI_USERNAME && process.env.UI_PASSWORD, "请设置验收账号");
 const output = path.resolve(process.env.UI_SCREENSHOT_DIR || "output/ui-implementation");
 
 (async () => {
@@ -27,8 +28,8 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || "output/ui-implemen
   try {
     await page.goto(base + "/login");
     await capture("login-light");
-    await page.getByLabel("用户名", { exact: true }).fill(process.env.UI_USERNAME || "demo-admin");
-    await page.getByLabel("密码", { exact: true }).fill(process.env.UI_PASSWORD || "demo123456");
+    await page.getByLabel("用户名", { exact: true }).fill(process.env.UI_USERNAME);
+    await page.getByLabel("密码", { exact: true }).fill(process.env.UI_PASSWORD);
     await page.getByRole("button", { name: "显示密码", exact: true }).click();
     assert.equal(await page.locator("#password").getAttribute("type"), "text");
     await page.getByRole("button", { name: "隐藏密码", exact: true }).click();
@@ -61,7 +62,9 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || "output/ui-implemen
     await theme("light");
     results.push("首页无匹配/清除筛选/看板列表切换/紧凑日程通过");
 
-    const routes = ["/candidates", "/candidates/1", "/evaluations", "/exams", "/interviews", "/offers", "/onboarding", "/follow-ups", "/import", "/dashboard", "/notifications", "/settings", "/audit", "/mock-platform"];
+    await page.goto(base + "/candidates");
+    const detailLink = await page.locator('#candidateTable a[href^="/candidates/"]').first().getAttribute("href");
+    const routes = ["/candidates", new URL(detailLink, base).pathname, "/evaluations", "/exams", "/interviews", "/offers", "/onboarding", "/follow-ups", "/import", "/dashboard", "/notifications", "/settings", "/audit"];
     for (const route of routes) {
       const response = await page.goto(base + route);
       assert.equal(response.status(), 200, route);
@@ -107,7 +110,7 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || "output/ui-implemen
     results.push("移动视口/抽屉导航/焦点隔离/Escape关闭通过");
     const publicPage = await context.newPage();
     await context.clearCookies();
-    for (const route of ["/login", "/register", "/schedule/invalid-token"]) {
+    for (const route of ["/login", "/schedule/invalid-token"]) {
       await publicPage.setViewportSize({ width: 390, height: 844 });
       await publicPage.goto(base + route);
       await publicPage.screenshot({ path: path.join(output, route.slice(1).replaceAll("/", "-") + "-mobile.png"), fullPage: true });

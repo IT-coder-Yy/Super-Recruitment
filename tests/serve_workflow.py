@@ -38,6 +38,9 @@ def main():
     from tests.workflow_support import install_transports
     with MonkeyPatch.context() as patch:
         install_transports(patch)
+        if args.resume:
+            from app.config import save_app_setting
+            save_app_setting("APP_PUBLIC_BASE_URL", os.environ["APP_PUBLIC_BASE_URL"])
         from app.accounts import create_account
         from app.db import SessionLocal, init_db
         from app.main import app

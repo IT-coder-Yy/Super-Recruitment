@@ -129,49 +129,6 @@ def test_candidate_booking_route_remains_public(client: TestClient) -> None:
     assert response.url.path == "/schedule/invalid-token"
 
 
-def test_registration_does_not_log_user_in(client: TestClient) -> None:
-    client.cookies.clear()
-    response = client.post(
-        "/register",
-        data={
-            "username": "NewUser",
-            "password": "secret123",
-            "csrf_token": _csrf_token(client, "/register"),
-        },
-        follow_redirects=False,
-    )
-    assert response.status_code == 303
-    assert response.headers["location"] == "/login?registered=1"
-
-    protected = client.get("/", follow_redirects=False)
-    assert protected.status_code == 303
-    assert protected.headers["location"] == "/login"
-
-
-def test_registration_validates_lengths(client: TestClient) -> None:
-    client.cookies.clear()
-    short_username = client.post(
-        "/register",
-        data={
-            "username": "ab",
-            "password": "secret123",
-            "csrf_token": _csrf_token(client, "/register"),
-        },
-    )
-    short_password = client.post(
-        "/register",
-        data={
-            "username": "valid-user",
-            "password": "12345",
-            "csrf_token": _csrf_token(client, "/register"),
-        },
-    )
-    assert short_username.status_code == 422
-    assert "用户名至少需要 3 个字符" in short_username.text
-    assert short_password.status_code == 422
-    assert "密码至少需要 6 个字符" in short_password.text
-
-
 def test_username_is_case_insensitive_and_password_must_match(
     client: TestClient,
 ) -> None:

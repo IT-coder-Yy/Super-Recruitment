@@ -76,7 +76,7 @@ from app.schemas import EvaluationCreate, EvaluationDimension, InterviewCreate, 
 from app.seed import seed_database
 from app.workbench import appointment_time, build_workbench_context
 from app.interview_calendar import build_interview_calendar
-from app.services.auth import current_actor, current_user_id, hash_password, normalize_username, verify_password
+from app.services.auth import current_actor, current_user_id, normalize_username, verify_password
 from app.ownership import AccountAccessDenied, account_scope
 from app.services.candidates import normalize_name, normalize_phone, revise_candidate
 from app.services.exporter import export_recruitment_csv, export_recruitment_xlsx
@@ -734,7 +734,6 @@ def login_page(request: Request):
         request=request,
         name="login.html",
         context={
-            "registered": request.query_params.get("registered") == "1",
             "csrf_token": _csrf_token(request),
         },
     )
@@ -756,7 +755,6 @@ def login(
             context={
                 "error": "登录尝试过多，请稍后再试",
                 "username": username.strip(),
-                "registered": False,
                 "csrf_token": _csrf_token(request),
             },
             status_code=429,
@@ -774,7 +772,6 @@ def login(
             context={
                 "error": "用户名或密码错误",
                 "username": username.strip(),
-                "registered": False,
                 "csrf_token": _csrf_token(request),
             },
             status_code=401,
@@ -787,89 +784,9 @@ def login(
     return RedirectResponse("/", status_code=303)
 
 
-@app.get("/register")
-def register_page(request: Request):
-    if not demo_enabled():
-        raise HTTPException(403, "当前部署由管理员创建账号，未开放自由注册")
-    if request.session.get("user_id"):
-        return RedirectResponse("/", status_code=303)
-    return templates.TemplateResponse(
-        request=request,
-        name="register.html",
-        context={"csrf_token": _csrf_token(request)},
-    )
-
-
-@app.post("/register")
-def register(
-    request: Request,
-    username: str = Form(...),
-    password: str = Form(...),
-    csrf_token: str = Form(""),
-    session: Session = Depends(get_db),
-):
-    if not demo_enabled():
-        raise HTTPException(403, "当前部署由管理员创建账号，未开放自由注册")
-    _ensure_csrf_form(request, csrf_token)
-    display_username = username.strip()
-    normalized_username = normalize_username(username)
-    error = None
-    if len(display_username) < 3:
-        error = "用户名至少需要 3 个字符"
-    elif len(display_username) > 100:
-        error = "用户名不能超过 100 个字符"
-    elif len(password) < 6:
-        error = "密码至少需要 6 个字符"
-
-    if error:
-        return templates.TemplateResponse(
-            request=request,
-            name="register.html",
-            context={
-                "error": error,
-                "username": display_username,
-                "csrf_token": _csrf_token(request),
-            },
-            status_code=422,
-        )
-
-    existing_user = session.scalar(
-        select(User).where(User.normalized_username == normalized_username)
-    )
-    if existing_user is not None:
-        return templates.TemplateResponse(
-            request=request,
-            name="register.html",
-            context={
-                "error": "该用户名已被注册",
-                "username": display_username,
-                "csrf_token": _csrf_token(request),
-            },
-            status_code=409,
-        )
-
-    session.add(
-        User(
-            username=display_username,
-            normalized_username=normalized_username,
-            password_hash=hash_password(password),
-        )
-    )
-    try:
-        session.commit()
-    except IntegrityError:
-        session.rollback()
-        return templates.TemplateResponse(
-            request=request,
-            name="register.html",
-            context={
-                "error": "该用户名已被注册",
-                "username": display_username,
-                "csrf_token": _csrf_token(request),
-            },
-            status_code=409,
-        )
-    return RedirectResponse("/login?registered=1", status_code=303)
+@app.api_route("/register", methods=["GET", "POST"], include_in_schema=False)
+def registration_closed():
+    raise HTTPException(403, "当前部署由管理员创建账号，未开放自由注册")
 
 
 @app.post("/logout")

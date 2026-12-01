@@ -1023,3 +1023,48 @@ def test_historical_simulated_exam_requires_explicit_real_delivery(env):
     with factory() as session:
         assert session.get(Notification, legacy.id).status == NotificationStatus.MOCKED
         assert delivered_dispatch_for_decision(session, app.id, "assessment", paper.id)
+
+
+@pytest.mark.parametrize("history", ["mocked", "failed", "sent", "sending", "unknown", "accepted", "expired", "rejected"])
+def test_upgrade_only_reopens_undelivered_active_offers(env, history):
+    client, headers, factory = env
+    with factory() as session:
+        offer, _ = ready_offer(session)
+        offer.status, offer.sent_at = OfferStatus.SENT, utc_now()
+        offer.candidate_token = uuid.uuid4().hex
+        offer.application.status = ApplicationStatus.OFFER_SENT
+        mail = dict(channel="email", target_type="offer", target_id=offer.id, template="offer_email_v1",
+                    recipient=offer.candidate_email, subject="录用通知",
+                    content=f"{offer.content}\n{config.public_url('/offer/' + offer.candidate_token)}")
+        legacy = Notification(**mail, status=NotificationStatus.MOCKED)
+        session.add(legacy)
+        if history in {"failed", "sent", "sending", "unknown"}:
+            session.add(Notification(**mail, status=NotificationStatus(history)))
+        elif history == "accepted":
+            offer.status, offer.responded_at = OfferStatus.ACCEPTED, utc_now()
+            offer.application.status = ApplicationStatus.ONBOARDING
+        elif history == "expired":
+            offer.expires_at = utc_now() - timedelta(days=1)
+        elif history == "rejected":
+            offer.application.status = ApplicationStatus.REJECTED
+        before = offer.status, offer.application.status
+        session.connection().exec_driver_sql("DELETE FROM app_schema_versions WHERE version = 8")
+        session.commit()
+        init_db(session.get_bind())
+    path = f"/api/offers/{offer.id}/send"
+    retryable = history in {"mocked", "failed"}
+    with factory() as session:
+        stored = session.get(Offer, offer.id)
+        expected = (OfferStatus.APPROVED, ApplicationStatus.OFFER_PENDING) if retryable else before
+        assert (stored.status, stored.application.status) == expected
+        assert (stored.sent_at is None) == retryable
+        assert session.get(Notification, legacy.id).status == NotificationStatus.MOCKED
+    assert (f'action="{path}"' in client.get(f"/offers?offer_id={offer.id}").text) == retryable
+    if retryable:
+        received = post(client, headers, path)
+        assert received["ok"] and received["status"] == "sent" and received["notification_id"] != legacy.id
+        assert post(client, headers, path)["notification_id"] == received["notification_id"]
+        with factory() as session:
+            init_db(session.get_bind())
+            assert session.get(Offer, offer.id).application.status == ApplicationStatus.OFFER_SENT
+            assert received["offer_url"] in session.get(Notification, received["notification_id"]).content

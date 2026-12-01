@@ -76,7 +76,7 @@ def main():
     output = ROOT / '.test-runs' / f'replay-{uuid.uuid4().hex}'
     output.mkdir(parents=True)
     os.environ.update(APP_DATA_DIR=str(output), APP_RUNTIME_ENV=str(output / 'runtime.env'),
-                      DATABASE_URL='sqlite:///:memory:', LLM_PROVIDER='mock', LLM_API_KEY='',
+                      DATABASE_URL='sqlite:///:memory:', LLM_PROVIDER='disabled', LLM_API_KEY='',
                       LLM_BASE_URL='', LLM_MODEL='', SMTP_HOST='', SMTP_PASSWORD='', WECOM_WEBHOOK_URL='')
     sys.path.insert(0, str(ROOT))
     from app.ai.prompts import PROMPT_VERSION, EVALUATION_VERSION

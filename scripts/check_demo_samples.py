@@ -1,4 +1,4 @@
-"""在新隔离目录回放12×2样本；默认Mock，真实模型仅使用显式专用配置。"""
+"""在新隔离目录回放12×2样本；默认准备请求内容，在线评估使用显式提供的专用配置。"""
 from pathlib import Path
 import argparse
 import hashlib
@@ -21,11 +21,14 @@ def main():
     mode.add_argument("--prepare-online", action="store_true", help="仅准备24组实际请求内容，禁止联网、不评分")
     mode.add_argument("--online-config", type=Path, help="使用此专用.env执行真实模型24组评估；每组最多一次、不重试")
     args = parser.parse_args()
+    if args.verify_benchmark and not args.online_config:
+        parser.error("--verify-benchmark 需要 --online-config")
+    args.prepare_online = not args.online_config
     output = ROOT / ".test-runs" / f"samples-{uuid.uuid4().hex}"
     output.mkdir(parents=True)
     os.environ.update(APP_DATA_DIR=str(output), APP_RUNTIME_ENV=str(output / "runtime.env"),
         DATABASE_URL=f"sqlite:///{(output / 'demo.db').as_posix()}", APP_SECRET_KEY="synthetic-benchmark-secret",
-        LLM_PROVIDER="mock", LLM_BASE_URL="", LLM_API_KEY="", LLM_MODEL="",
+        LLM_PROVIDER="disabled", LLM_BASE_URL="", LLM_API_KEY="", LLM_MODEL="",
         BASE_URL="", API_KEY="", MODEL="", SMTP_HOST="", SMTP_PASSWORD="", WECOM_WEBHOOK_URL="",
         FOLLOWUP_ENABLED="false")
 
@@ -101,13 +104,10 @@ def main():
                     prepared.append({**row, "messages": build_evaluation_messages(redact_data(input_before))})
                     continue
                 try:
-                    if recorder:
-                        recorder.pair = f"{sample['id']}-{job_data['id']}"
-                        with patch("app.services.evaluations.AIService", return_value=AIService(client)), patch("app.ai.client.httpx.post", recorder.post):
-                            result = evaluate_application_record(session, app)
-                    else:
+                    recorder.pair = f"{sample['id']}-{job_data['id']}"
+                    with patch("app.services.evaluations.AIService", return_value=AIService(client)), patch("app.ai.client.httpx.post", recorder.post):
                         result = evaluate_application_record(session, app)
-                    assert result["provider"] == ("openai_compatible" if client else "mock") and result["fallback"] is False
+                    assert result["provider"] == "openai_compatible" and result["fallback"] is False
                     evaluation = session.get(Evaluation, result["evaluation_id"])
                     dimensions = {item["name"]: item for item in evaluation.scores}
                     assert dimensions["domain_match"]["score"] == 0
@@ -115,14 +115,10 @@ def main():
                     assert dimensions["communication_intent"]["eligibility"]["每周出勤"]["status"] == ("未知" if sample["id"] == "r09" else "自述满足")
                     assert dimensions["domain_match"]["weight"] == dimensions["relevant_experience"]["weight"] == 0
                     assert all(c["score"] in {0, 30, 70, 100} for d in evaluation.scores for c in d["criteria"])
-                    if not client:
-                        assert "未校准" in result["reason"]
                     row.update(dimensions=evaluation.scores, input_snapshot=evaluation.input_snapshot,
                                model=evaluation.model, prompt_version=evaluation.prompt_version, evaluation_version=evaluation.evaluation_version,
                                missing_information=evaluation.missing_information, **result)
                 except (ValueError, AssertionError) as error:
-                    if not client:
-                        raise
                     row.update(evaluation_error=f"评估失败（{type(error).__name__}）；详见隔离库尝试及requests.json",
                                attempt_id=max((attempt.id for attempt in app.evaluation_attempts), default=None),
                                dimensions=[], total_score=None, model=client.model, provider="openai_compatible", fallback=False)
@@ -133,12 +129,6 @@ def main():
                     (output / "results.partial.json").write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
                     print(f"{len(results)}/24 {recorder.pair}: " + ("failed" if row.get("evaluation_error") else "evaluated"), flush=True)
 
-    if not client and not args.prepare_online:
-        by_pair = {(row["sample_id"], row["job_id"]): row for row in results}
-        for ranking in data["ranking_draft"]:
-            assert by_pair[ranking["higher"], ranking["job_id"]]["total_score"] > by_pair[ranking["lower"], ranking["job_id"]]["total_score"]
-        assert by_pair["r03", "backend"]["total_score"] <= by_pair["r01", "backend"]["total_score"]
-        assert by_pair["r03", "frontend"]["total_score"] <= by_pair["r02", "frontend"]["total_score"]
     comparison = compare_results(baseline, results) if not args.prepare_online else None
     protected_after = protected_digests()
     load_benchmark(SAMPLES)
@@ -148,10 +138,10 @@ def main():
         (output / "requests.preview.json").write_text(json.dumps(prepared, ensure_ascii=False, indent=2), encoding="utf-8")
     report = {"version": data["version"], "scoring_rules": EVALUATION_VERSION,
               "baseline_version": baseline["version"],
-              "run_mode": "prepare_online" if args.prepare_online else ("online" if client else "mock"),
+              "run_mode": "prepare_online" if args.prepare_online else "online",
               "engineering_checks": "prepared_only" if args.prepare_online else ("failed" if any(r.get("evaluation_error") for r in results) else "passed"),
               "pair_count": len(prepared) if args.prepare_online else len(results),
-              "provider": client.provider if client else ("not_called" if args.prepare_online else "mock"),
+              "provider": client.provider if client else "not_called",
               "model": client.model if client else None, "request_count": len(recorder.requests) if recorder else 0,
               "quality_acceptance": comparison["semantic_acceptance"] if comparison else "not_executed",
               "benchmark_check": comparison,

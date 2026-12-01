@@ -125,7 +125,7 @@ socket.create_connection = socket.socket.connect = deny
 calls = 0
 def send(url, **kwargs):
     global calls
-    from app.ai.service import _mock_evaluation
+    from tests.workflow_support import evaluation_response
     from app.config import DATA_DIR, ENV_FILE, UPLOAD_DIR
     from app.db import engine
     assert DATA_DIR.name.startswith('samples-')
@@ -140,7 +140,7 @@ def send(url, **kwargs):
     if calls == 3:
         return httpx.Response(200, text='not JSON', request=request)
     data = json.loads(kwargs['json']['messages'][1]['content'])['structured_data']
-    result = _mock_evaluation(data)
+    result = evaluation_response(data)
     return httpx.Response(200, json={'id':f'synthetic-{calls}', 'model':'synthetic-model',
         'usage':{'total_tokens':42}, 'choices':[{'message':{'content':json.dumps(result,ensure_ascii=False)}}]}, request=request)
 httpx.post = send

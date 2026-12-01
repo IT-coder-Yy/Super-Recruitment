@@ -261,11 +261,10 @@ class _RecordingClient:
         self,
         *,
         messages: list[dict[str, str]],
-        fallback: Callable[[], dict[str, Any]],
         validator: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         self.messages = messages
-        content = fallback()
+        content = {"candidate": {"skills": ["Python"]}, "chat": {}, "job": {}, "quality": {"confidence": 0.5}}
         if validator is not None:
             content = validator(content)
         return {

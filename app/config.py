@@ -43,7 +43,7 @@ def ensure_runtime_dirs() -> None:
         for name in EDITABLE_KEYS:
             if name in SMTP_KEYS:
                 continue
-            value = os.getenv(name, legacy.get(name) or ("mock" if name == "LLM_PROVIDER" else ""))
+            value = os.getenv(name, legacy.get(name) or ("disabled" if name == "LLM_PROVIDER" else ""))
             set_key(str(ENV_FILE), name, value)
 
 
@@ -97,7 +97,7 @@ def save_llm_settings(
 def clear_llm_api_key() -> None:
     ensure_runtime_dirs()
     set_key(str(ENV_FILE), "LLM_API_KEY", "")
-    set_key(str(ENV_FILE), "LLM_PROVIDER", "mock")
+    set_key(str(ENV_FILE), "LLM_PROVIDER", "disabled")
     reload_env()
 
 
@@ -162,12 +162,17 @@ def save_smtp_settings(
         temporary.unlink(missing_ok=True)
 
 
+def llm_provider() -> str:
+    provider = get_setting("LLM_PROVIDER").strip().lower()
+    return "disabled" if provider in {"", "mock"} else provider
+
+
 def public_llm_settings() -> dict[str, str | bool]:
     ensure_runtime_dirs()
     values = {name: get_setting(name) for name in EDITABLE_KEYS}
     key = values.get("LLM_API_KEY") or ""
     return {
-        "provider": values.get("LLM_PROVIDER") or "mock",
+        "provider": llm_provider(),
         "base_url": values.get("LLM_BASE_URL") or "",
         "model": values.get("LLM_MODEL") or "",
         "api_key_configured": bool(key),

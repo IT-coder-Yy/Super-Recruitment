@@ -199,13 +199,13 @@ def test_manual_facts_evaluation_failure_retry_and_job_chat_isolation(env, monke
 
 
 @pytest.mark.parametrize("failure", ["config", "timeout", "malformed"])
-def test_online_failure_never_calls_mock(monkeypatch, failure):
+def test_online_failure_is_reported(monkeypatch, failure):
     client = LLMClient(provider="openai", base_url="https://example.test/v1", api_key="" if failure == "config" else "test", model="test")
     def fail(messages):
         raise TimeoutError() if failure == "timeout" else ValueError("bad JSON")
     monkeypatch.setattr(client, "_request_json", fail)
     with pytest.raises(ValueError):
-        client.generate_json(messages=[], fallback=lambda: pytest.fail("在线失败不能降级 Mock"))
+        client.generate_json(messages=[])
 
 
 @pytest.mark.parametrize("kind", ["assessment", "written"])
@@ -418,6 +418,7 @@ def test_recovery_and_scheduler_without_visiting_pages(env, monkeypatch):
 
 def test_upgrade_backup_is_reentrant_and_restorable(tmp_path, monkeypatch):
     from scripts.restore_backup import restore
+    install_transports(monkeypatch)
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(config, "UPLOAD_DIR", tmp_path / "uploads")
     monkeypatch.setattr(config, "ENV_FILE", tmp_path / "active-settings.env")
@@ -831,14 +832,14 @@ def test_configuration_persists_across_a_fresh_process(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "ENV_FILE", tmp_path/"runtime.env")
     monkeypatch.setattr(config, "EXPORT_DIR", tmp_path/"exports")
     monkeypatch.setattr(config, "UPLOAD_DIR", tmp_path/"uploads")
-    config.save_llm_settings(provider="mock", base_url="https://model.example.test/v1", model="synthetic-model", api_key="synthetic-only-key")
+    config.save_llm_settings(provider="openai_compatible", base_url="https://model.example.test/v1", model="synthetic-model", api_key="synthetic-only-key")
     environment={**os.environ,"APP_DATA_DIR":str(tmp_path),"APP_RUNTIME_ENV":str(tmp_path/"runtime.env"),"LLM_MODEL":"stale-environment"}
     code="from app.config import reload_env,get_setting; reload_env(); print(get_setting('LLM_MODEL'))"
     result=subprocess.check_output([sys.executable,"-B","-c",code],env=environment,text=True)
     assert result.strip() == "synthetic-model"
     # 恢复父进程配置，避免合成密钥影响其他测试。
     for name in config.EDITABLE_KEYS:
-        monkeypatch.setenv(name, "mock" if name == "LLM_PROVIDER" else "")
+        monkeypatch.setenv(name, "disabled" if name == "LLM_PROVIDER" else "")
 
 
 def test_exam_metrics_separate_delivery_decision_and_legacy(env):

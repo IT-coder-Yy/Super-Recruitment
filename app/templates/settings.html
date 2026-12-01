@@ -7,15 +7,15 @@
   <nav class="settings-nav" aria-label="设置分组">{% if current_user.is_admin %}<a class="is-active" href="#model">AI 模型</a><a href="#wecom">企业微信</a>{% endif %}<a href="#mail">邮件</a><a href="#meeting">腾讯会议</a><a href="#collectors">采集器</a><a href="#security">安全</a></nav>
   <div>
     {% if current_user.is_admin %}
-    <section class="work-surface settings-section" id="model"><header class="surface-header"><div><h2 class="surface-title">AI 模型</h2><p class="card-subtitle">默认 Mock，可切换 OpenAI-compatible 服务</p></div></header><div class="surface-body">
+    <section class="work-surface settings-section" id="model"><header class="surface-header"><div><h2 class="surface-title">AI 模型</h2><p class="card-subtitle">配置 OpenAI-compatible 服务后可执行在线评估</p></div></header><div class="surface-body">
       <form method="post" action="/settings" data-unsaved-warning>
-        <div class="form-grid"><div class="field"><label for="provider">运行模式</label><select class="select" id="provider" name="provider"><option value="mock" {% if settings.provider == 'mock' %}selected{% endif %}>Mock（零成本）</option><option value="openai_compatible" {% if settings.provider != 'mock' %}selected{% endif %}>OpenAI-compatible</option></select></div><div class="field"><label for="llmModel">模型名称</label><input class="input" id="llmModel" name="model" value="{{ settings.model }}" placeholder="deepseek-chat"></div><div class="field"><label for="base_url">API Base URL</label><input class="input" id="base_url" name="base_url" value="{{ settings.base_url }}" placeholder="https://api.deepseek.com"></div><div class="field"><label for="api_key">API Key</label><div class="workflow-password"><input class="input" type="password" id="api_key" name="api_key" autocomplete="new-password" placeholder="留空则保留现有密钥"><button class="button" type="button" data-password-toggle="api_key">显示</button></div></div></div>
+        <div class="form-grid"><div class="field"><label for="provider">运行模式</label><select class="select" id="provider" name="provider"><option value="disabled" {% if settings.provider == 'disabled' %}selected{% endif %}>未启用</option><option value="openai_compatible" {% if settings.provider in ['openai_compatible', 'openai-compatible', 'openai', 'compatible'] %}selected{% endif %}>OpenAI-compatible</option></select></div><div class="field"><label for="llmModel">模型名称</label><input class="input" id="llmModel" name="model" value="{{ settings.model }}" placeholder="deepseek-chat"></div><div class="field"><label for="base_url">API Base URL</label><input class="input" id="base_url" name="base_url" value="{{ settings.base_url }}" placeholder="https://api.deepseek.com"></div><div class="field"><label for="api_key">API Key</label><div class="workflow-password"><input class="input" type="password" id="api_key" name="api_key" autocomplete="new-password" placeholder="留空则保留现有密钥"><button class="button" type="button" data-password-toggle="api_key">显示</button></div></div></div>
         <div class="key-status" style="margin-top:14px"><div><strong>密钥状态</strong><small>仅显示末尾 4 位，不回显完整密钥</small></div><span class="status {% if settings.api_key_configured %}status-success{% else %}status-warning{% endif %}">{% if settings.api_key_configured %}已配置 {{ settings.api_key_hint }}{% else %}未配置{% endif %}</span></div>
         <div class="form-actions"><button class="button button-primary" type="submit">保存模型配置</button></div>
       </form>
       <form method="post" action="/api/settings/llm/clear" class="danger-zone">
-        <div><strong>清空 API Key</strong><small>删除本地保存的密钥，并将运行模式回退到 Mock；审计日志只记录操作，不记录密钥。</small></div>
-        <button class="button button-danger" type="submit" data-confirm="确认清空 API Key 并回退到 Mock 模式？">清空 API Key</button>
+        <div><strong>清空 API Key</strong><small>删除本地保存的密钥，并停用在线评估；审计日志只记录操作，不记录密钥。</small></div>
+        <button class="button button-danger" type="submit" data-confirm="确认清空 API Key 并停用在线评估？">清空 API Key</button>
       </form>
     </div></section>
 

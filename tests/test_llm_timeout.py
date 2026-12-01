@@ -27,7 +27,7 @@ def test_configured_timeouts_reach_http_and_failure_is_not_retried(monkeypatch, 
     monkeypatch.setattr(httpx, 'post', request)
     client = LLMClient(provider='openai_compatible', base_url='https://example.test/v1', model='synthetic', api_key='synthetic')
     with pytest.raises(ValueError) as error:
-        client.generate_json(messages=[], fallback=lambda: pytest.fail('在线失败不得回退'))
+        client.generate_json(messages=[])
     assert len(calls) == 1
     assert calls[0]['timeout'].connect == 8.5 and calls[0]['timeout'].read == 91
     assert error_type.__name__ in str(error.value)
@@ -51,3 +51,10 @@ def test_runtime_file_timeouts_override_old_environment(tmp_path, monkeypatch):
     monkeypatch.setenv('LLM_READ_TIMEOUT_SECONDS', '3')
     config.reload_env()
     assert LLMClient().timeout.connect == 12 and LLMClient().timeout.read == 88
+
+@pytest.mark.parametrize("provider", ["disabled", "mock"])
+def test_inactive_or_legacy_provider_does_not_use_saved_credentials(provider, monkeypatch):
+    client = LLMClient(provider=provider, base_url="https://example.test", api_key="stored", model="stored")
+    monkeypatch.setattr(client, "_request_json", lambda *a: pytest.fail("模型尚未启用"))
+    with pytest.raises(ValueError, match="尚未启用"):
+        client.generate_json(messages=[])

@@ -17,7 +17,7 @@ os.environ.update({
     "APP_DATA_DIR": str(TEST_ROOT / "data"),
     "APP_RUNTIME_ENV": str(TEST_ROOT / "data" / "runtime.env"),
     "DATABASE_URL": "sqlite:///:memory:",
-    "LLM_PROVIDER": "mock", "LLM_API_KEY": "", "LLM_BASE_URL": "", "LLM_MODEL": "",
+    "LLM_PROVIDER": "disabled", "LLM_API_KEY": "", "LLM_BASE_URL": "", "LLM_MODEL": "",
     "LLM_CONNECT_TIMEOUT_SECONDS": "30", "LLM_READ_TIMEOUT_SECONDS": "120",
     "SMTP_HOST": "", "SMTP_PASSWORD": "", "WECOM_WEBHOOK_URL": "",
     "MEETING_PROVIDER": "mock", "TENCENT_MEETING_TOKEN": "",

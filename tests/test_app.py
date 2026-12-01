@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 
-os.environ.setdefault("LLM_PROVIDER", "mock")
+os.environ.setdefault("LLM_PROVIDER", "disabled")
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 
 from app import config as app_config  # noqa: E402
@@ -28,13 +28,13 @@ def isolated_settings(tmp_path_factory):
     directory = tmp_path_factory.mktemp("talentflow-app")
     with pytest.MonkeyPatch.context() as patch:
         env_file = directory / ".env"
-        env_file.write_text("LLM_PROVIDER=mock\nLLM_API_KEY=\nSMTP_HOST=\nWECOM_WEBHOOK_URL=\n", encoding="utf-8")
+        env_file.write_text("LLM_PROVIDER=disabled\nLLM_API_KEY=\nSMTP_HOST=\nWECOM_WEBHOOK_URL=\n", encoding="utf-8")
         patch.setattr(app_config, "ENV_FILE", env_file)
         patch.setattr(app_config, "DATA_DIR", directory)
         patch.setattr(app_config, "EXPORT_DIR", directory / "exports")
         patch.setattr(app_config, "UPLOAD_DIR", directory / "uploads")
         patch.setattr(import_service, "UPLOAD_DIR", directory / "uploads")
-        for key, value in {"LLM_PROVIDER": "mock", "LLM_API_KEY": "", "LLM_BASE_URL": "", "LLM_MODEL": "", "SMTP_HOST": "", "WECOM_WEBHOOK_URL": ""}.items():
+        for key, value in {"LLM_PROVIDER": "disabled", "LLM_API_KEY": "", "LLM_BASE_URL": "", "LLM_MODEL": "", "SMTP_HOST": "", "WECOM_WEBHOOK_URL": ""}.items():
             patch.setenv(key, value)
         yield
 
@@ -552,7 +552,7 @@ def test_settings_never_echoes_plain_api_key(
         "/api/settings/llm",
         headers=_csrf_headers(authenticated_client),
         data={
-            "provider": "mock",
+            "provider": "openai_compatible",
             "base_url": "https://api.deepseek.com",
             "model": "deepseek-chat",
             "api_key": marker,
@@ -573,13 +573,13 @@ def test_settings_never_echoes_plain_api_key(
     )
     assert cleared.status_code == 200
     assert cleared.json()["api_key_configured"] is False
-    assert cleared.json()["provider"] == "mock"
+    assert cleared.json()["provider"] == "disabled"
 
 
 @pytest.fixture()
 def smtp_runtime(tmp_path, monkeypatch):
     for name in app_config.EDITABLE_KEYS:
-        monkeypatch.setenv(name, "mock" if name == "LLM_PROVIDER" else "")
+        monkeypatch.setenv(name, "disabled" if name == "LLM_PROVIDER" else "")
     monkeypatch.setattr(app_config, "ENV_FILE", tmp_path / "runtime.env")
     monkeypatch.setattr(app_config, "DATA_DIR", tmp_path)
     app_config.ensure_runtime_dirs()

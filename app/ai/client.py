@@ -1,4 +1,4 @@
-"""Mock 与 OpenAI-compatible 双模式 JSON 客户端。"""
+"""OpenAI-compatible JSON 客户端。"""
 
 from __future__ import annotations
 
@@ -10,9 +10,10 @@ from typing import Any
 
 import httpx
 
+from app.config import llm_provider
+
 
 JsonObject = dict[str, Any]
-FallbackFactory = Callable[[], JsonObject]
 Validator = Callable[[JsonObject], JsonObject]
 DEFAULT_CONNECT_TIMEOUT = 30.0
 DEFAULT_READ_TIMEOUT = 120.0
@@ -37,7 +38,7 @@ def get_llm_settings() -> dict[str, str]:
     """读取 LLM_* 配置，并兼容无前缀变量。"""
 
     return {
-        "provider": _first_env("LLM_PROVIDER", default="mock").lower(),
+        "provider": llm_provider(),
         "base_url": _first_env("LLM_BASE_URL", "BASE_URL"),
         "api_key": _first_env("LLM_API_KEY", "API_KEY"),
         "model": _first_env("LLM_MODEL", "MODEL"),
@@ -71,8 +72,12 @@ def _safe_error(error: Exception) -> str:
     return message[:240] or error.__class__.__name__
 
 
+class LLMConfigurationError(ValueError):
+    """可展示给管理员的配置错误。"""
+
+
 class LLMClient:
-    """同步模型客户端；仅显式 Mock 模式生成模拟结果。"""
+    """同步调用配置的模型，并验证返回的 JSON。"""
 
     def __init__(
         self,
@@ -86,7 +91,7 @@ class LLMClient:
         read_timeout: float | str | None = None,
     ) -> None:
         settings = get_llm_settings()
-        self.provider = (provider or settings["provider"] or "mock").lower()
+        self.provider = (provider or settings["provider"]).lower()
         self.base_url = (base_url if base_url is not None else settings["base_url"]).strip()
         self.api_key = api_key if api_key is not None else settings["api_key"]
         self.model = (model if model is not None else settings["model"]).strip()
@@ -103,27 +108,14 @@ class LLMClient:
         self,
         *,
         messages: list[dict[str, str]],
-        fallback: FallbackFactory,
         validator: Validator | None = None,
     ) -> dict[str, Any]:
         """返回包含 content 和调用元数据的普通 dict。"""
 
         validate = validator or self._identity_validator
-        if self.provider == "mock":
-            return {
-                "content": validate(fallback()),
-                "meta": {
-                    "requested_provider": "mock",
-                    "provider": "mock",
-                    "model": "mock",
-                    "fallback": False,
-                    "fallback_reason": None,
-                },
-            }
-
         config_error = self._configuration_error()
         if config_error:
-            raise ValueError(config_error)
+            raise LLMConfigurationError(config_error)
 
         try:
             content = validate(self._request_json(messages))
@@ -142,8 +134,10 @@ class LLMClient:
             raise ValueError(f"在线模型调用失败（{type(error).__name__}），请检查配置后重试") from error
 
     def _configuration_error(self) -> str | None:
+        if self.provider in {"disabled", "mock"}:
+            return "在线模型尚未启用，请在设置中配置模型接口"
         if self.provider not in ONLINE_PROVIDERS:
-            return f"不支持的 LLM_PROVIDER: {self.provider}"
+            return "模型提供方无效，请在设置中选择 OpenAI-compatible"
         if not self.api_key:
             return "未配置 API Key"
         if not self.base_url:

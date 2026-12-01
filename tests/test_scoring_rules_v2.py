@@ -143,7 +143,7 @@ def test_personal_contribution_in_unrelated_project_does_not_satisfy_target_job(
 def test_direct_online_service_also_requires_each_positive_claim_reference():
     data = fixture_data()
     class Stub:
-        def generate_json(self, *, messages, fallback, validator):
+        def generate_json(self, *, messages, validator):
             assert 'candidate:skills' in messages[-1]['content']
             payload = evaluation_response(data)
             for dimension in payload['dimensions']:

@@ -27,6 +27,7 @@ from app.config import (
     session_secret,
     public_integration_settings,
     public_llm_settings,
+    llm_provider,
     reload_env,
     save_app_setting,
     save_llm_settings,
@@ -821,7 +822,7 @@ def _clear_login_failures(request: Request, username: str) -> None:
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "mode": get_setting("LLM_PROVIDER", "mock")}
+    return {"status": "ok", "mode": llm_provider()}
 
 
 @app.get("/")
@@ -1284,7 +1285,7 @@ def save_llm_settings_api(
 @app.post("/api/settings/llm/clear")
 def clear_llm_settings_api(session: Session = Depends(get_db)) -> dict[str, Any]:
     settings = _clear_llm_settings(session)
-    return {"ok": True, "message": "API Key 已清空，当前回退 Mock 模式", **settings}
+    return {"ok": True, "message": "API Key 已清空，在线评估已停用", **settings}
 
 
 @app.post("/api/settings/llm/clear-key")
@@ -1299,7 +1300,7 @@ def _clear_llm_settings(session: Session) -> dict[str, Any]:
         actor="本地管理员",
         action="settings.llm_api_key_cleared",
         entity_type="settings",
-        after_data={"provider": "mock", "api_key_configured": False},
+        after_data={"provider": "disabled", "api_key_configured": False},
     )
     session.commit()
     return public_llm_settings()
@@ -1313,7 +1314,7 @@ def _save_settings(
     session: Session,
 ) -> dict[str, Any]:
     normalized_provider = provider.strip().lower()
-    if normalized_provider not in {"mock", "openai_compatible", "openai-compatible", "openai"}:
+    if normalized_provider not in {"disabled", "openai_compatible", "openai-compatible", "openai", "compatible"}:
         raise HTTPException(422, "不支持的模型提供方")
     save_llm_settings(
         provider=normalized_provider,

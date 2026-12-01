@@ -20,7 +20,7 @@ from app.ai.prompts import (
     build_structure_messages,
 )
 from app.services.redaction import extract_contact_info, redact_data, redact_text
-from app.services.imports import build_rule_parse, _contains_term, _positive_fragments, _extract_known_skills
+from app.services.imports import _positive_fragments
 
 
 EXPERIENCE_FIELDS: dict[str, tuple[str, ...]] = {
@@ -254,51 +254,6 @@ def _normalize_evaluation(raw: dict[str, Any], structured_data: dict[str, Any]) 
             "recommendation_reason": _evaluation_summary(normalized, checks)}
 
 
-def _lines(text: str) -> list[str]:
-    return [line.strip(" \t-•") for line in text.splitlines() if line.strip()]
-
-
-def _snippet(text: str, *, limit: int = 300) -> str | None:
-    compact = " ".join(text.split())
-    return compact[:limit] if compact else None
-
-
-def _find_labeled_value(text: str, labels: tuple[str, ...]) -> str | None:
-    label_pattern = "|".join(re.escape(label) for label in labels)
-    match = re.search(
-        rf"(?:^|\n)\s*(?:{label_pattern})\s*[:：]\s*([^\n]+)",
-        text,
-        re.IGNORECASE,
-    )
-    return match.group(1).strip() if match else None
-
-
-def _matching_lines(text: str, keywords: tuple[str, ...], limit: int = 8) -> list[str]:
-    result = []
-    for line in _lines(text):
-        if any(keyword.casefold() in line.casefold() for keyword in keywords):
-            result.append(line[:500])
-        if len(result) >= limit:
-            break
-    return result
-
-
-def _mock_structure(resume_text: str, chat_text: str, jd_text: str) -> dict[str, Any]:
-    title = _find_labeled_value(jd_text, ("岗位", "职位", "job title", "title"))
-    if not title:
-        title = next((line for line in _lines(jd_text) if len(line) <= 60), None)
-    result = build_rule_parse(resume_text, job_title=title, jd_text=jd_text)
-    result["chat"] = {
-        "summary": _snippet(chat_text),
-        "intent": _snippet("；".join(_matching_lines(chat_text, ("应聘", "求职", "有意", "希望")))),
-        "availability": _snippet("；".join(_matching_lines(chat_text, ("到岗", "每周", "时间")))),
-        "start_date": _find_labeled_value(chat_text, ("到岗时间", "预计到岗", "start date")),
-        "evidence": _lines(chat_text),
-    }
-    result["job"]["domain"] = _find_labeled_value(jd_text, ("业务领域", "domain"))
-    return result
-
-
 def _flatten_strings(value: Any) -> list[str]:
     if isinstance(value, str):
         return [value]
@@ -379,49 +334,6 @@ def _eligibility_checks(structured_data: dict[str, Any]) -> dict[str, Any]:
             "到岗时间": {"status": start_status, "note": start_note}}
 
 
-def _mock_evaluation(structured_data: dict[str, Any]) -> dict[str, Any]:
-    candidate = _as_dict(structured_data.get("candidate"), "candidate")
-    skills = _string_list(candidate.get("skills"))
-    job_terms = _extract_known_skills((structured_data.get("job") or {}).get("raw_jd") or "\n".join(_flatten_strings(structured_data.get("job") or {})))
-    dimensions = []
-    for definition in build_scoring_contract(structured_data):
-        name = definition["name"]
-        fields = ("project_experience", "internship_experience", "work_experience")
-        practice = list(dict.fromkeys(_text(item.get("evidence") or item.get("description"))
-                    for field in fields for item in candidate.get(field) or [] if isinstance(item, Mapping)))
-        criteria = []
-        for requirement in definition["requirements"] if definition["applicable"] else []:
-            terms = _extract_known_skills(requirement["text"])
-            matched = terms and all(any(term.casefold() == skill.casefold() for skill in skills) for term in terms)
-            score, status, evidence, implementation = (30, "self_report", "、".join(terms), "") if matched else (0, "unknown", "", "")
-            for line in practice:
-                positive = "；".join(_positive_fragments(line))
-                # shortcut: Mock只识别显式技术词和本人动作，复合要求语义留给真实模型/HR。
-                supported = terms and all(_contains_term(positive, term) for term in terms)
-                if name == "project_evidence" and "本人" in requirement["text"]:
-                    supported = bool(re.search(r"本人|独立|负责", positive)) and any(_contains_term(positive, term) for term in job_terms)
-                if supported and re.search(r"编写|实现|开发|修复|完成|负责", positive):
-                    score, status, evidence, implementation = 70, "implemented", line, line
-                    break
-            references = []
-            catalog = (structured_data.get("evidence_catalog") or {}).items()
-            if status == "self_report":
-                catalog = sorted(catalog, key=lambda item: not item[0].endswith(":skills"))
-            for quote in terms if status == "self_report" else ([evidence] if score else []):
-                reference = next(({"id": key, "quote": quote} for key, text in catalog if quote and quote in text), None)
-                if reference and reference not in references:
-                    references.append(reference)
-            criteria.append({"id": requirement["id"], "score": score, "status": status,
-                             "resume_evidence": evidence, "implementation_evidence": implementation,
-                             "verification_evidence": "", "metric_evidence": "", "references": references,
-                             "missing_or_conflicting": ["Mock仅作保守词项演示，完整条款及本人贡献仍待语义审核"]})
-        dimensions.append({"name": name, "criteria": criteria, "confidence": 0.3,
-                           "score": round(sum(row["score"] for row in criteria) / len(criteria), 2) if criteria else 0})
-    return {"evaluation_version": EVALUATION_VERSION, "dimensions": dimensions,
-            "missing_information": ["Mock未校准；0是缺证占位，不能用于断言能力不足或自动招聘决定"],
-            "recommendation_reason": "Mock未校准：按R1—R5演示0/30/70档位；完整语义和量化证据待HR核对，出勤不计分，同岗同规则才可比较。"}
-
-
 class AIService:
     """面向主线程的同步 AI 服务，所有公开结果均为普通 dict。"""
 
@@ -447,7 +359,6 @@ class AIService:
         )
         result = self.client.generate_json(
             messages=messages,
-            fallback=lambda: _mock_structure(resume_text, chat_text, jd_text),
             validator=lambda value: _normalize_structure(value, contacts),
         )
         output = result["content"]
@@ -481,7 +392,6 @@ class AIService:
         messages = build_evaluation_messages(safe_data)
         result = self.client.generate_json(
             messages=messages,
-            fallback=lambda: _mock_evaluation(safe_data),
             validator=lambda raw: _normalize_evaluation(raw, safe_data),
         )
         output = result["content"]
@@ -494,18 +404,15 @@ class AIService:
                 "prompt_version": PROMPT_VERSION,
             }
         )
-        if result["meta"]["provider"] == "mock":
-            output["recommendation_reason"] = "Mock未校准；" + output["recommendation_reason"]
-        else:
-            catalog = safe_data["evidence_catalog"]
-            for dimension in output["dimensions"]:
-                for entry in dimension["criteria"]:
-                    references = entry["references"]
-                    if (entry["score"] > 0 or entry["status"] == "conflict") and not references:
-                        raise ValueError("评分或冲突判断缺少可定位证据引用")
-                    for reference in references:
-                        if not isinstance(reference, dict) or reference.get("id") not in catalog or not reference.get("quote") or reference["quote"] not in catalog[reference["id"]]:
-                            raise ValueError("模型引用不存在或并非输入原文")
+        catalog = safe_data["evidence_catalog"]
+        for dimension in output["dimensions"]:
+            for entry in dimension["criteria"]:
+                references = entry["references"]
+                if (entry["score"] > 0 or entry["status"] == "conflict") and not references:
+                    raise ValueError("评分或冲突判断缺少可定位证据引用")
+                for reference in references:
+                    if not isinstance(reference, dict) or reference.get("id") not in catalog or not reference.get("quote") or reference["quote"] not in catalog[reference["id"]]:
+                        raise ValueError("模型引用不存在或并非输入原文")
         return output
 
     def analyze_candidate(

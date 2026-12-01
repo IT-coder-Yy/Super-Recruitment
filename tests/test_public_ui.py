@@ -25,7 +25,8 @@ def make_offer(status="sent"):
 @pytest.mark.parametrize("name,context", [
     ("login.html", {"csrf_token": "token", "registered": False}),
     ("booking.html", {"token": "booking-token", "slots": []}),
-    ("booking_success.html", {}),
+    ("booking_success.html", {"meeting_url": "https://meeting.tencent.com/dm/test"}),
+    ("booking_success.html", {"pending": True}),
     ("offer_public.html", {"token": "offer-token", "offer": make_offer()}),
 ])
 def test_public_pages_render_shared_theme_and_main_landmark(name, context):

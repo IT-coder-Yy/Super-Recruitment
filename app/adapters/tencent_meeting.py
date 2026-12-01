@@ -26,7 +26,7 @@ class MeetingError(ValueError):
 class TencentMeetingAdapter:
     def __init__(self):
         self.token = get_setting("TENCENT_MEETING_TOKEN")
-        if get_setting("MEETING_PROVIDER", "mock") != "tencent_mcp":
+        if get_setting("MEETING_PROVIDER") != "tencent_mcp":
             raise MeetingError("真实会议尚未启用，请联系管理员", uncertain=False)
         if not self.token or not self.token.isascii() or any(c.isspace() for c in self.token):
             raise MeetingError("腾讯会议 Token 未配置或格式无效", uncertain=False)

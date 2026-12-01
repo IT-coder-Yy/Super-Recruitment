@@ -41,7 +41,6 @@ ensure_runtime_dirs()
 reload_env(override=False)
 SESSION_SECRET = session_secret()
 
-from app.adapters.meeting import create_mock_tencent_meeting
 from app.adapters.tencent_meeting import MeetingError
 from app.services import meetings
 from app.ai.service import AIService
@@ -405,6 +404,7 @@ def _application_row(application: Application) -> dict[str, Any]:
         "interview_id": interview.id if interview else None,
         "interview_time": interview.confirmed_start_at if interview else None,
         "meeting_url": interview.meeting_url if interview else None,
+        "meeting_status": interview.meeting_status if interview else None,
         "updated_at": application.updated_at,
         "created_at": application.created_at,
     }
@@ -2083,44 +2083,14 @@ def confirm_booking(
         ):
             raise HTTPException(409, "该时段刚被占用，请重新选择")
 
-    provider = get_setting("MEETING_PROVIDER", "mock")
-    if provider == "tencent_mcp":
-        try:
-            meetings.create_real_booking(session, interview, slot)
-        except MeetingError as exc:
-            raise HTTPException(503, str(exc)) from None
-        except ValueError as exc:
-            raise HTTPException(409, str(exc)) from None
-        return templates.TemplateResponse(request=request, name="booking_success.html",
-            context={"meeting_url": interview.meeting_url})
-    if provider != "mock":
-        raise HTTPException(503, "会议提供方配置无效，请联系管理员")
-
     try:
-        meeting = create_mock_tencent_meeting(
-            title=f"{interview.application.job.title}面试",
-            start_at=slot.start_at,
-            end_at=slot.end_at,
-            participants=interview.interviewers or [],
-            idempotency_key=f"interview-{interview.id}-{slot.id}",
-        )
-        meeting_url = meeting["join_url"]
-        if not meeting_url:
-            raise ValueError("Mock 会议缺少链接")
-    except Exception as exc:
-        interview.meeting_status = "mock_failed"
-        write_audit_log(session, actor="会议程序", action="interview.meeting_failed", entity_type="interview", entity_id=interview.id,
-                        details={"mode": "mock", "error_type": type(exc).__name__})
-        session.commit()
-        raise HTTPException(503, "Mock 会议创建失败，预约尚未确认，请稍后使用本链接重试") from exc
-
-    meetings.complete_booking(session, interview, slot, meeting_url, mode="mock")
-    session.commit()
-    return templates.TemplateResponse(
-        request=request,
-        name="booking_success.html",
-        context={},
-    )
+        meetings.create_real_booking(session, interview, slot)
+    except MeetingError as exc:
+        raise HTTPException(503, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    return templates.TemplateResponse(request=request, name="booking_success.html",
+        context={"meeting_url": interview.meeting_url})
 
 
 @app.get("/api/follow-ups")

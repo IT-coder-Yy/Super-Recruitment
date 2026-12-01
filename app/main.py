@@ -73,7 +73,6 @@ from app.models import (
     User,
 )
 from app.schemas import EvaluationCreate, EvaluationDimension, InterviewCreate, InterviewSlotCreate
-from app.seed import seed_database
 from app.workbench import appointment_time, build_workbench_context
 from app.interview_calendar import build_interview_calendar
 from app.services.auth import current_actor, current_user_id, normalize_username, verify_password
@@ -1069,13 +1068,6 @@ def import_page(request: Request, session: Session = Depends(get_db)):
     )
 
 
-@app.get("/mock-platform")
-def mock_platform_page(request: Request, session: Session = Depends(get_db)):
-    if not demo_enabled():
-        raise HTTPException(403, "模拟招聘平台仅在显式 Demo 模式开放")
-    return _render(request, session, "mock_platform.html", "mock_platform")
-
-
 @app.get("/evaluations")
 def evaluations_page(request: Request, session: Session = Depends(get_db)):
     rows = [
@@ -1352,25 +1344,6 @@ def _save_settings(
     return public_llm_settings()
 
 
-def _capture_mock_recruitment_data(session: Session) -> dict[str, Any]:
-    if not demo_enabled():
-        raise HTTPException(403, "模拟采集仅在显式 Demo 模式开放")
-    summary = seed_database(session)
-    session.commit()
-    return {
-        "ok": True,
-        "message": "虚构候选人简历、初步聊天和岗位 JD 已采集",
-        "candidate_count": session.scalar(select(func.count(Candidate.id))) or 0,
-        "application_count": session.scalar(select(func.count(Application.id))) or 0,
-        **summary,
-    }
-
-
-@app.post("/api/import/mock")
-def import_mock(session: Session = Depends(get_db)) -> dict[str, Any]:
-    return _capture_mock_recruitment_data(session)
-
-
 @app.post("/api/import/files")
 async def upload_import_files(
     request: Request,
@@ -1511,11 +1484,6 @@ def reject_import_task_api(
     except ValueError as exc:
         session.rollback()
         raise HTTPException(422, str(exc)) from exc
-
-
-@app.post("/api/connectors/mock/capture")
-def capture_mock_connector(session: Session = Depends(get_db)) -> dict[str, Any]:
-    return _capture_mock_recruitment_data(session)
 
 
 @app.get("/api/candidates")
@@ -2043,28 +2011,6 @@ def onboarding_api(request: Request, session: Session = Depends(get_db)) -> list
         }
         for task in tasks
     ]
-
-
-@app.post("/api/sync/tencent-docs")
-def sync_tencent_docs_api(request: Request, session: Session = Depends(get_db)) -> dict[str, Any]:
-    rows = _export_rows(session, _recruitment_type(request))
-    run = record_export_run(
-        session,
-        export_type="tencent_docs",
-        status=ExportRunStatus.MOCKED,
-        row_count=len(rows),
-        sync_target="腾讯文档 Mock",
-        message="未配置腾讯文档开放能力，已保留 XLSX/CSV 稳定出口。",
-    )
-    notify_internal(
-        session,
-        title="腾讯文档同步 Mock",
-        content=f"已生成腾讯文档兼容数据视图，共 {len(rows)} 条记录；真实同步待接入。",
-        target_type="export_run",
-        target_id=run.id,
-    )
-    session.commit()
-    return {"ok": True, "run_id": run.id, "status": run.status.value, "message": run.message}
 
 
 @app.get("/schedule/{token}")

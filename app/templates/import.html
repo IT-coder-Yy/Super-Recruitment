@@ -130,23 +130,6 @@
   </aside>
 </section>
 
-{% if demo_enabled() %}
-<section class="work-surface import-section">
-  <header class="surface-header">
-    <div>
-      <h2 class="surface-title">模拟招聘平台采集</h2>
-      <p class="card-subtitle">用于演示从平台采集简历、聊天和 JD 的完整数据闭环。</p>
-    </div>
-    <a class="button button-sm" href="/mock-platform">预览模拟平台</a>
-  </header>
-  <div class="surface-body">
-    <button class="button" id="mockImportButton" type="button">
-      <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#database"/></svg>采集模拟招聘数据
-    </button>
-    <pre id="mockImportResult" class="notice mock-result" hidden aria-live="polite"></pre>
-  </div>
-</section>
-{% endif %}
 </div>
 {% endblock %}
 
@@ -351,24 +334,6 @@ document.addEventListener("DOMContentLoaded", () => {
     fetchTask(initialTaskId).catch((error) => window.AdminUI?.showToast('读取任务失败', error.message, 'error'));
   }
 
-  const mockButton = document.getElementById("mockImportButton");
-  const mockResult = document.getElementById("mockImportResult");
-  mockButton?.addEventListener("click", async () => {
-    mockButton.disabled = true;
-    try {
-      const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || "";
-      const response = await fetch("/api/import/mock", { method: "POST", headers: { Accept: "application/json", "X-CSRF-Token": csrfToken } });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.detail || "采集失败");
-      mockResult.hidden = false;
-      mockResult.textContent = `采集完成：${data.candidate_count} 名候选人，${data.application_count} 条投递。`;
-      window.AdminUI?.showToast("采集完成", data.message, "success");
-    } catch (error) {
-      window.AdminUI?.showToast("采集失败", error.message, "error");
-    } finally {
-      mockButton.disabled = false;
-    }
-  });
 });
 </script>
 {% endblock %}

@@ -117,7 +117,7 @@ def test_unauthenticated_api_is_rejected(client: TestClient) -> None:
 
 
 def test_authenticated_api_requires_csrf(authenticated_client: TestClient) -> None:
-    response = authenticated_client.post("/api/import/mock")
+    response = authenticated_client.post("/api/import/files")
     assert response.status_code == 403
     assert response.json()["detail"] == "CSRF 校验失败，请刷新页面后重试"
 
@@ -173,14 +173,6 @@ def test_logout_invalidates_session(authenticated_client: TestClient) -> None:
     protected = authenticated_client.get("/", follow_redirects=False)
     assert protected.status_code == 303
     assert protected.headers["location"] == "/login"
-
-
-def test_mock_import_is_idempotent(authenticated_client: TestClient) -> None:
-    first = authenticated_client.post("/api/import/mock", headers=_csrf_headers(authenticated_client))
-    second = authenticated_client.post("/api/import/mock", headers=_csrf_headers(authenticated_client))
-    assert first.status_code == 200
-    assert second.status_code == 200
-    assert second.json()["candidate_count"] == first.json()["candidate_count"]
 
 
 def test_local_resume_upload_parse_preview_and_confirm(
@@ -337,7 +329,6 @@ def test_local_resume_confirm_can_start_evaluation(
 def test_dashboard_summary_has_core_metrics(
     authenticated_client: TestClient,
 ) -> None:
-    authenticated_client.post("/api/import/mock", headers=_csrf_headers(authenticated_client))
     response = authenticated_client.get("/api/dashboard/summary")
     assert response.status_code == 200
     payload = response.json()
@@ -349,14 +340,15 @@ def test_dashboard_summary_has_core_metrics(
 def test_all_management_pages_render(
     authenticated_client: TestClient,
 ) -> None:
-    authenticated_client.post("/api/import/mock", headers=_csrf_headers(authenticated_client))
+    from tests.test_demo_contracts import application
+    with app_db.SessionLocal() as session:
+        candidate_id = application(session).candidate_id
     paths = [
         "/",
         "/dashboard",
         "/candidates",
-        f"/candidates/{authenticated_client.get('/api/candidates').json()[0]['candidate_id']}",
+        f"/candidates/{candidate_id}",
         "/import",
-        "/mock-platform",
         "/evaluations",
         "/exams",
         "/interviews",

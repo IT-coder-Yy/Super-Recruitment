@@ -132,10 +132,6 @@
   .interview-calendar-grid td { padding: 1px; }
   .calendar-day { min-height: 50px; }
 }
-.workflow-mock .mock-platform-logo { color: var(--primary-contrast); background: var(--primary); }
-.workflow-mock .mock-avatar, .workflow-mock .mock-tag, .workflow-mock .mock-message.is-candidate { color: var(--ink); background: var(--surface-subtle); }
-.workflow-mock .mock-section p, .workflow-mock .mock-section li, .workflow-mock .mock-message { color: var(--ink); }
-.workflow-mock .mock-disclaimer { color: var(--warning); border-color: var(--line); }
 @media (max-width: 1199px) {
   .workflow-page.offer-layout { grid-template-columns: 1fr; }
   .workflow-page.review-layout, .workflow-page.calendar-layout { grid-template-columns: 230px minmax(0, 1fr); }

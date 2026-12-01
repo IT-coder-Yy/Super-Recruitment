@@ -134,7 +134,7 @@ def test_missing_phone_rejected_then_complete_identity_is_idempotent_by_source(
 ) -> None:
     candidate_data = {"name": "缺手机号候选人", "phone": None}
     source_data = {
-        "platform": "mock-platform",
+        "platform": "file",
         "source_application_id": "application-without-phone-1",
         "raw_resume": "候选人暂未提供手机号",
     }

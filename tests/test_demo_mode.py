@@ -47,9 +47,9 @@ def production_app(tmp_path, monkeypatch):
 def test_production_rejects_mock_capture_and_hides_its_entry(production_app):
     client, factory = production_app
     headers = {"X-CSRF-Token": csrf(client, "/")}
-    for path in ("/api/import/mock", "/api/connectors/mock/capture"):
-        assert client.post(path, headers=headers).status_code == 403
-    assert client.get("/mock-platform").status_code == 403
+    for path in ("/api/import/mock", "/api/connectors/mock/capture", "/api/sync/tencent-docs"):
+        assert client.post(path, headers=headers).status_code == 404
+    assert client.get("/mock-platform").status_code == 404
     assert 'id="mockImportButton"' not in client.get("/import").text
     with factory() as session:
         assert session.scalar(select(func.count(Candidate.id))) == 0
@@ -84,29 +84,3 @@ def test_production_restart_and_seed_cli_never_inject_demo_data(tmp_path):
     assert seed.returncode != 0 and "APP_ENV=demo" in seed.stderr
 
 
-def test_explicit_demo_boot_and_capture_do_not_recreate_deleted_account(tmp_path):
-    environment = {**os.environ, "APP_ENV":"demo", "APP_DATA_DIR":str(tmp_path), "APP_RUNTIME_ENV":str(tmp_path / "runtime.env"),
-                   "DATABASE_URL":f"sqlite:///{(tmp_path / 'demo.db').as_posix()}", "FOLLOWUP_ENABLED":"false"}
-    code = """
-from app.main import startup,_capture_mock_recruitment_data
-from app.db import SessionLocal
-from app.models import User,Candidate
-from sqlalchemy import select, func
-from app.accounts import assign_data, create_account
-from app.ownership import account_scope
-startup()
-with SessionLocal.begin() as session:
-    demo = session.scalars(select(User)).one()
-    assert demo.normalized_username == "demo-admin" and demo.is_admin
-    assert session.scalar(select(func.count(Candidate.id)).where(Candidate.owner_user_id == demo.id)) == 7
-    recipient = create_account(session, "successor", "synthetic-review-password")
-    recipient_id = recipient.id
-    assign_data(session, recipient, source=demo)
-    session.delete(demo)
-with account_scope(recipient_id), SessionLocal() as session:
-    _capture_mock_recruitment_data(session)
-    assert session.scalars(select(User.id)).all() == [recipient_id]
-    assert session.scalar(select(func.count(Candidate.id))) == 7
-"""
-    result = subprocess.run([sys.executable,"-X","utf8","-B","-c",code],env=environment,capture_output=True,text=True,encoding="utf-8",timeout=45)
-    assert result.returncode == 0, result.stderr

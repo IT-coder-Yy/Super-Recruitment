@@ -191,7 +191,7 @@ def public_integration_settings(user_id: int | None = None) -> dict[str, str | b
         "meeting_provider": get_setting("MEETING_PROVIDER", "disabled"),
         "meeting_token_configured": bool(get_setting("TENCENT_MEETING_TOKEN")),
         "wecom_webhook_hint": f"••••{webhook[-6:]}" if webhook else "",
-        "smtp_configured": bool(smtp["SMTP_HOST"]),
+        "smtp_configured": bool(smtp["SMTP_HOST"].strip() and smtp["SMTP_FROM"].strip()),
         "smtp_source": smtp["source"],
         "smtp_effective_from": smtp["SMTP_FROM"],
         "smtp_host": smtp["SMTP_HOST"],

@@ -981,3 +981,45 @@ def test_fresh_process_restart_preserves_business_records_and_can_continue(env, 
         confirmed=imports.confirm_import_task(session,task.id); session.commit()
         assert session.get(Application,assess.id).status==ApplicationStatus.WRITTEN_PENDING
         assert confirmed.candidate.email=="restart@example.test"
+
+@pytest.mark.parametrize("missing_setting", ["SMTP_HOST", "SMTP_FROM"])
+def test_unconfigured_mail_keeps_offer_approved_and_retry_sends_once(env, monkeypatch, missing_setting):
+    client, headers, factory = env
+    with factory() as session:
+        offer, _ = ready_offer(session)
+    path = f"/api/offers/{offer.id}/send"
+    with monkeypatch.context() as missing:
+        missing.setenv(missing_setting, "")
+        assert not config.public_integration_settings()["smtp_configured"]
+        result = client.post(path, headers=headers)
+        assert result.status_code == 422 and "SMTP" in result.json()["detail"]
+    with factory() as session:
+        assert session.get(Offer, offer.id).status == OfferStatus.APPROVED
+        assert session.scalar(select(func.count(Notification.id)).where(Notification.channel == "email")) == 0
+    sent = post(client, headers, path)
+    assert sent["ok"] and sent["status"] == "sent"
+    assert post(client, headers, path)["notification_id"] == sent["notification_id"]
+
+
+def test_historical_simulated_exam_requires_explicit_real_delivery(env):
+    from app.services.exams import delivered_dispatch_for_decision
+    from app.services.periodic import recover_inflight
+    client, headers, factory = env
+    with factory() as session:
+        app = application(session, ApplicationStatus.ASSESSMENT_PENDING)
+        paper = resource(session)
+        legacy = send_exam(session, app.id, paper.id, candidate_revision=1)
+        legacy.status = NotificationStatus.MOCKED
+        legacy.provider_response = {"mode": "mock"}
+        session.commit()
+        recover_inflight(session)
+        assert delivered_dispatch_for_decision(session, app.id, "assessment", paper.id) is None
+        assert session.scalar(select(func.count(Notification.id))) == 1
+    assert "历史模拟发送" in client.get("/notifications").text
+    path = f"/api/applications/{app.id}/exams/send"
+    sent = post(client, headers, path, resource_id=paper.id, candidate_revision=1)
+    assert sent["status"] == "sent" and sent["notification_id"] != legacy.id
+    assert post(client, headers, path, resource_id=paper.id, candidate_revision=1)["notification_id"] == sent["notification_id"]
+    with factory() as session:
+        assert session.get(Notification, legacy.id).status == NotificationStatus.MOCKED
+        assert delivered_dispatch_for_decision(session, app.id, "assessment", paper.id)

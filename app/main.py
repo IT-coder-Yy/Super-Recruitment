@@ -581,7 +581,7 @@ def _dashboard_data(session: Session, recruitment_type: str = "all") -> dict[str
     later_stages = {"interview_pending", "scheduling", "interview_confirmed", "interviewed", "feedback_pending", "next_round", "offer_pending", "offer_sent", "offer_accepted", "offer_declined", "onboarding", "joined", "onboarding_withdrawn"}
     for kind in ("assessment", "written"):
         sent = {d.application_id for d in session.scalars(select(ExamDispatch).where(ExamDispatch.kind == kind, ExamDispatch.application_id.in_(application_ids)))
-                if (n := exams.dispatch_notification(session, d.id)) and n.status in exams.DELIVERED}
+                if (n := exams.dispatch_notification(session, d.id)) and n.status == NotificationStatus.SENT}
         exam_counts[kind] = {
             "sent": len(sent),
             **{result: sum(row["exam_decisions"].get(kind, {}).get("result") == result for row in rows) for result in ("passed", "failed", "skipped")},
@@ -1797,11 +1797,11 @@ def send_interview_invite_api(
     except ValueError as exc:
         session.rollback()
         raise HTTPException(409, str(exc)) from exc
-    if result.status in {NotificationStatus.SENT, NotificationStatus.MOCKED}:
+    if result.status == NotificationStatus.SENT:
         notify_internal(
             session,
             title="面试预约链接已生成",
-            content=f"{candidate.name or '候选人'} 的预约链接已发送/记录：{booking_url}",
+            content=f"{candidate.name or '候选人'} 的预约链接已发送：{booking_url}",
             target_type="interview",
             target_id=interview.id,
             dedupe_template=f"interview_invite_{result.id}",
@@ -1809,7 +1809,7 @@ def send_interview_invite_api(
     write_audit_log(
         session,
         actor="排期Agent",
-        action="interview.invite_sent",
+        action="interview.invite_sent" if result.status == NotificationStatus.SENT else "interview.invite_attempted",
         entity_type="interview",
         entity_id=interview.id,
         after_data={
@@ -2365,8 +2365,8 @@ def decide_exam_api(application_id: int, kind: str = Form(...), result: str = Fo
 
 def notification_result(notification: Notification) -> dict:
     channel = "内部通知" if notification.channel == "wecom" else "邮件"
-    return {"ok": notification.status in exams.DELIVERED, "notification_id": notification.id, "status": notification.status.value,
-            "message": {"mocked": f"已生成 Mock {channel}记录（未真实发送）", "sent": f"{channel}已发送", "failed": f"{channel}发送失败，可检查配置后重试",
+    return {"ok": notification.status == NotificationStatus.SENT, "notification_id": notification.id, "status": notification.status.value,
+            "message": {"mocked": f"历史模拟{channel}记录，未实际发送", "sent": f"{channel}已发送", "failed": f"{channel}发送失败，可检查配置后重试",
                         "sending": "发送处理中，请勿重复提交", "unknown": "送达结果未知，请先在通知中心核实"}.get(notification.status.value, notification.status.value)}
 
 

@@ -11,7 +11,6 @@ from app.services.workflow import lock_record, transition_application, write_aud
 
 KINDS = {"assessment": ("测评", ApplicationStatus.ASSESSMENT_PENDING, ApplicationStatus.WRITTEN_PENDING),
          "written": ("笔试", ApplicationStatus.WRITTEN_PENDING, ApplicationStatus.INTERVIEW_PENDING)}
-DELIVERED = {NotificationStatus.SENT, NotificationStatus.MOCKED}
 
 
 def advance_screening(session: Session, application_id: int, *, reason: str) -> Application:
@@ -79,7 +78,7 @@ def send_exam(session: Session, application_id: int, resource_id: int, *, candid
         if dispatch and other.id == dispatch.id:
             continue
         latest = dispatch_notification(session, other.id)
-        if latest and latest.status != NotificationStatus.FAILED:
+        if latest and latest.status not in {NotificationStatus.FAILED, NotificationStatus.MOCKED}:
             raise ValueError("已有发放记录已发送或待核实，不能重复发放其他试卷")
     if dispatch is None:
         dispatch = ExamDispatch(application_id=application.id, resource_id=resource.id, kind=resource.kind, snapshot=snapshot)
@@ -107,7 +106,7 @@ def delivered_dispatch_for_decision(session: Session, application_id: int, kind:
     matches = session.scalars(query.limit(2)).all()
     if len(matches) == 1:
         latest = dispatch_notification(session, matches[0].id)
-        if latest and latest.status in DELIVERED:
+        if latest and latest.status == NotificationStatus.SENT:
             return matches[0]
     return None
 

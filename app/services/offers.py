@@ -211,7 +211,7 @@ def save_offer_terms(session: Session, offer_id: int, values: dict, *, version: 
     if version != current:
         raise ValueError("Offer 条款已更新，请刷新后再保存")
     delivery = session.scalar(select(Notification).where(Notification.target_type == "offer", Notification.target_id == offer.id,
-        Notification.channel == "email", Notification.status.in_([NotificationStatus.SENDING, NotificationStatus.UNKNOWN, NotificationStatus.SENT, NotificationStatus.MOCKED])).limit(1))
+        Notification.channel == "email", Notification.status.in_([NotificationStatus.SENDING, NotificationStatus.UNKNOWN, NotificationStatus.SENT])).limit(1))
     if delivery:
         raise ValueError("邮件已发送或送达待核实，不能改写条款")
     before = offer_snapshot(offer)
@@ -265,7 +265,7 @@ def return_offer(session: Session, offer_id: int, *, version: int, reason: str) 
     offer = lock_record(session, Offer, offer_id)
     if offer.status not in {OfferStatus.PENDING_APPROVAL, OfferStatus.APPROVED} or version != (offer.terms or {}).get("revision", 0) or not reason.strip():
         raise ValueError("请在当前条款版本下填写退回原因")
-    if session.scalar(select(Notification.id).where(Notification.target_type == "offer", Notification.target_id == offer.id, Notification.channel == "email", Notification.status != NotificationStatus.FAILED).limit(1)):
+    if session.scalar(select(Notification.id).where(Notification.target_type == "offer", Notification.target_id == offer.id, Notification.channel == "email", Notification.status.not_in([NotificationStatus.FAILED, NotificationStatus.MOCKED])).limit(1)):
         raise ValueError("发送结果待核实或已送达，不能退回")
     offer.status = OfferStatus.DRAFT
     session.add(OfferApproval(offer_id=offer.id, status=OfferApprovalStatus.REJECTED, approver=current_actor.get() or "HR",
@@ -296,7 +296,7 @@ def send_offer(session: Session, offer_id: int, *, actor: str = "本地管理员
         subject=f"欢迎加入 {offer.company_name}｜{offer.job_title} 录用通知",
         content=f"{offer.content}\n\n请打开确认链接：{public_url('/offer/' + offer.candidate_token)}",
         target_type="offer", target_id=offer.id, template=f"offer_email_v{(offer.terms or {}).get('revision', 0)}")
-    if result.status in {NotificationStatus.SENT, NotificationStatus.MOCKED}:
+    if result.status == NotificationStatus.SENT:
         offer = record_offer_delivery(session, offer_id, result, actor=actor)
     session.flush()
     return offer
@@ -495,10 +495,14 @@ def send_email_notification(
     previous = session.scalar(select(Notification).where(
         Notification.channel == "email", Notification.target_type == target_type,
         Notification.target_id == target_id, Notification.template == template,
+        Notification.status != NotificationStatus.MOCKED,
     ).order_by(Notification.id.desc())) if target_id is not None else None
     if previous and previous.status != NotificationStatus.FAILED:
         return previous
     smtp_config = smtp_settings(current_user_id.get())
+    smtp_host = smtp_config["SMTP_HOST"].strip()
+    if not smtp_host or not smtp_config["SMTP_FROM"].strip():
+        raise ValueError("发件邮箱尚未配置，请先在设置中填写 SMTP 服务器和发件地址")
     sender = _smtp_sender(smtp_config)
     metadata = (previous.provider_response or {}) if previous else {}
     handover_id = previous.current_handover_audit_id if previous else None
@@ -528,38 +532,34 @@ def send_email_notification(
         session.flush()
         previous.provider_response = {**metadata, "retry_id": notification.id}
     session.commit()
-    smtp_host = smtp_config["SMTP_HOST"].strip()
-    notification.status = NotificationStatus.MOCKED
-    notification.provider_response = {**delivery, "mode": "mock", "reason": "SMTP 未配置"}
-    if smtp_host:
-        sending_data, accepted = False, False
-        try:
-            message = EmailMessage()
-            message["Subject"] = subject
-            message["From"] = smtp_config["SMTP_FROM"]
-            message["To"] = recipient
-            message.set_content(content)
-            use_ssl = smtp_config["SMTP_SSL"].lower() in {"true", "1", "yes"}
-            port = int(smtp_config["SMTP_PORT"])
-            factory = smtplib.SMTP_SSL if use_ssl else smtplib.SMTP
-            tls_options = {"context": ssl.create_default_context()}
-            with factory(smtp_host, port, timeout=10, **(tls_options if use_ssl else {})) as smtp:
-                if not use_ssl:
-                    smtp.starttls(**tls_options)
-                if smtp_config["SMTP_USERNAME"]:
-                    smtp.login(smtp_config["SMTP_USERNAME"], smtp_config["SMTP_PASSWORD"])
-                sending_data = True
-                refused = smtp.send_message(message)
-                if refused:
-                    raise smtplib.SMTPRecipientsRefused(refused)
-                accepted = True
-            notification.status = NotificationStatus.SENT
-        except Exception as exc:
-            definitive = isinstance(exc, (smtplib.SMTPRecipientsRefused, smtplib.SMTPDataError, smtplib.SMTPSenderRefused))
-            notification.status = NotificationStatus.SENT if accepted else (
-                NotificationStatus.UNKNOWN if sending_data and not definitive else NotificationStatus.FAILED)
-            notification.error_message = f"SMTP {type(exc).__name__}；" + ("送达结果待 HR 核实" if notification.status == NotificationStatus.UNKNOWN else "请检查设置后重试")
-        notification.provider_response = {**delivery, "mode": "smtp", "transport": "ssl" if smtp_config["SMTP_SSL"].lower() in {"true", "1", "yes"} else "starttls"}
+    sending_data, accepted = False, False
+    try:
+        message = EmailMessage()
+        message["Subject"] = subject
+        message["From"] = smtp_config["SMTP_FROM"]
+        message["To"] = recipient
+        message.set_content(content)
+        use_ssl = smtp_config["SMTP_SSL"].lower() in {"true", "1", "yes"}
+        port = int(smtp_config["SMTP_PORT"])
+        factory = smtplib.SMTP_SSL if use_ssl else smtplib.SMTP
+        tls_options = {"context": ssl.create_default_context()}
+        with factory(smtp_host, port, timeout=10, **(tls_options if use_ssl else {})) as smtp:
+            if not use_ssl:
+                smtp.starttls(**tls_options)
+            if smtp_config["SMTP_USERNAME"]:
+                smtp.login(smtp_config["SMTP_USERNAME"], smtp_config["SMTP_PASSWORD"])
+            sending_data = True
+            refused = smtp.send_message(message)
+            if refused:
+                raise smtplib.SMTPRecipientsRefused(refused)
+            accepted = True
+        notification.status = NotificationStatus.SENT
+    except Exception as exc:
+        definitive = isinstance(exc, (smtplib.SMTPRecipientsRefused, smtplib.SMTPDataError, smtplib.SMTPSenderRefused))
+        notification.status = NotificationStatus.SENT if accepted else (
+            NotificationStatus.UNKNOWN if sending_data and not definitive else NotificationStatus.FAILED)
+        notification.error_message = f"SMTP {type(exc).__name__}；" + ("送达结果待 HR 核实" if notification.status == NotificationStatus.UNKNOWN else "请检查设置后重试")
+    notification.provider_response = {**delivery, "mode": "smtp", "transport": "ssl" if smtp_config["SMTP_SSL"].lower() in {"true", "1", "yes"} else "starttls"}
     write_audit_log(session, actor="通知程序", action="notification.attempted", entity_type="notification", entity_id=notification.id,
                     after_data={"status": notification.status.value, "target_type": target_type, "target_id": target_id})
     session.commit()

@@ -16,7 +16,7 @@
   </section>
   <section class="work-surface interview-calendar" id="interview-calendar" aria-labelledby="interview-calendar-title" data-interview-calendar>{% include "interview_calendar.html" %}</section>
   {% if recruitment_type != 'internship' %}
-  <section class="work-surface"><header class="surface-header"><h2>测评与笔试</h2><p class="card-subtitle">发放与结论分别统计；Mock 发放计入，历史未记录不视为通过</p></header><div class="table-wrap"><table class="data-table"><thead><tr><th>阶段</th><th>已发放</th><th>通过</th><th>不通过</th><th>跳过</th><th>历史未记录</th></tr></thead><tbody>{% for kind,label in [('assessment','测评'),('written','笔试')] %}<tr><td>{{ label }}</td>{% for result in ['sent','passed','failed','skipped','historical_unrecorded'] %}<td data-exam-kind="{{ kind }}" data-exam-result="{{ result }}">{{ summary.exam_counts[kind][result] }}</td>{% endfor %}</tr>{% endfor %}</tbody></table></div></section>
+  <section class="work-surface"><header class="surface-header"><h2>测评与笔试</h2><p class="card-subtitle">发放与结论分别统计；邮件实际发送后计入发放，结论由 HR 单独确认</p></header><div class="table-wrap"><table class="data-table"><thead><tr><th>阶段</th><th>已发放</th><th>通过</th><th>不通过</th><th>跳过</th><th>历史未记录</th></tr></thead><tbody>{% for kind,label in [('assessment','测评'),('written','笔试')] %}<tr><td>{{ label }}</td>{% for result in ['sent','passed','failed','skipped','historical_unrecorded'] %}<td data-exam-kind="{{ kind }}" data-exam-result="{{ result }}">{{ summary.exam_counts[kind][result] }}</td>{% endfor %}</tr>{% endfor %}</tbody></table></div></section>
   {% endif %}
   <section class="dashboard-grid">
     <article class="work-surface"><header class="surface-header"><div><h2 class="surface-title">招聘漏斗</h2><p class="card-subtitle">按投递统计曾到达阶段；实习自动跳过测评与笔试</p></div></header><div class="surface-body">

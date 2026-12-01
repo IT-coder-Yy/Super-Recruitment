@@ -1,5 +1,7 @@
 # TalentFlow AI 招聘自动化系统 — 功能演示说明
 
+> 这份说明记录早期演示版本。当前版本的配置、账号和招聘流程请参阅 [README](README.md)。
+
 > **项目定位**：基于大语言模型的智能招聘全流程自动化管理平台  
 > **技术架构**：FastAPI + SQLAlchemy + Jinja2 + HTMX · 全栈 Python  
 > **运行模式**：Mock 模式零成本闭环 / 接入真实 LLM API 完整运行

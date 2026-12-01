@@ -1,4 +1,4 @@
-"""正式空库、显式演示和旧默认账号恢复的隔离回归。"""
+"""正式空库与旧默认账号恢复的隔离回归。"""
 import os
 import re
 import subprocess
@@ -74,13 +74,16 @@ def test_default_account_disabled_and_password_reset_revokes_session(production_
         assert public.get("/api/candidates").status_code == 200
 
 
-def test_production_restart_and_seed_cli_never_inject_demo_data(tmp_path):
+def test_production_restart_keeps_new_database_empty(tmp_path):
     environment = {**os.environ, "APP_ENV":"production", "APP_DATA_DIR":str(tmp_path), "APP_RUNTIME_ENV":str(tmp_path / "runtime.env"),
                    "DATABASE_URL":f"sqlite:///{(tmp_path / 'boot.db').as_posix()}", "FOLLOWUP_ENABLED":"false"}
     code = "from app.main import startup; from app.db import SessionLocal; from app.models import User,Candidate; from sqlalchemy import select,func; startup(); startup(); s=SessionLocal(); assert s.scalar(select(func.count(User.id)))==0; assert s.scalar(select(func.count(Candidate.id)))==0"
     result = subprocess.run([sys.executable,"-X","utf8","-B","-c",code],env=environment,capture_output=True,text=True,encoding="utf-8",timeout=45)
     assert result.returncode == 0, result.stderr
-    seed = subprocess.run([sys.executable,"-X","utf8","-B","-m","app.seed"],env=environment,capture_output=True,text=True,encoding="utf-8",timeout=30)
-    assert seed.returncode != 0 and "APP_ENV=demo" in seed.stderr
 
 
+def test_retired_demo_mode_requests_deployment_configuration(monkeypatch):
+    from app.config import session_secret
+    monkeypatch.setenv("APP_ENV", "demo")
+    with pytest.raises(ValueError, match="APP_ENV"):
+        session_secret()

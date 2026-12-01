@@ -24,7 +24,6 @@ from app.config import (
     clear_llm_api_key,
     ensure_runtime_dirs,
     get_setting,
-    demo_enabled,
     session_secret,
     public_integration_settings,
     public_llm_settings,
@@ -151,14 +150,13 @@ async def lifespan(application):
 
 app = FastAPI(
     lifespan=lifespan,
-    title="AI 招聘自动化 Demo",
+    title="AI 招聘自动化",
     description="低成本、本地运行、人工审批优先的 AI 招聘工作流。",
     version="1.0.0",
 )
 app.mount("/static", StaticFiles(directory=ROOT_DIR / "app" / "static"), name="static")
 templates = Jinja2Templates(directory=ROOT_DIR / "app" / "templates")
 templates.env.filters["appointment_time"] = appointment_time
-templates.env.globals["demo_enabled"] = demo_enabled
 
 PUBLIC_EXACT_PATHS = {"/health", "/login", "/register", "/favicon.ico"}
 PUBLIC_PATH_PREFIXES = ("/static/", "/schedule/", "/offer/")
@@ -222,17 +220,12 @@ def _followup_scope(application_ids):
 
 def startup() -> None:
     init_db()
-    is_demo = demo_enabled()
-    if is_demo:
-        from app.seed import initialize_demo
-        initialize_demo(SessionLocal)
     with account_scope(None), session_scope(SessionLocal) as session:
-        if not is_demo:
-            demo_user = session.scalar(select(User).where(User.normalized_username == "demo-admin"))
-            if demo_user and demo_user.is_active and verify_password("demo123456", demo_user.password_hash):
-                demo_user.is_active = False
-                session.add(AuditLog(owner_user_id=demo_user.id, actor="系统启动", action="account.default_password_disabled",
-                                     entity_type="user", entity_id=demo_user.id))
+        demo_user = session.scalar(select(User).where(User.normalized_username == "demo-admin"))
+        if demo_user and demo_user.is_active and verify_password("demo123456", demo_user.password_hash):
+            demo_user.is_active = False
+            session.add(AuditLog(owner_user_id=demo_user.id, actor="系统启动", action="account.default_password_disabled",
+                                 entity_type="user", entity_id=demo_user.id))
         user_ids = session.scalars(select(User.id)).all()
     for user_id in user_ids:
         with account_scope(user_id), session_scope(SessionLocal) as session:

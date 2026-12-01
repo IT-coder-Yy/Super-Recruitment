@@ -41,7 +41,7 @@ ensure_runtime_dirs()
 reload_env(override=False)
 SESSION_SECRET = session_secret()
 
-from app.adapters.tencent_meeting import MeetingError
+from app.adapters.tencent_meeting import MeetingError, TencentMeetingAdapter
 from app.services import meetings
 from app.ai.service import AIService
 from app.ai.prompts import EVALUATION_VERSION
@@ -1780,6 +1780,7 @@ def send_interview_invite_api(
         raise HTTPException(422, "候选人邮箱缺失，请先在候选人详情补充邮箱")
     booking_url = public_url(f"/schedule/{interview.booking_token}")
     try:
+        TencentMeetingAdapter()  # 在发出预约链接前校验建会配置。
         result = send_email_notification(
             session,
             recipient=candidate.email,

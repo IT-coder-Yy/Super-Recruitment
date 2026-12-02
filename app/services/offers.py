@@ -306,15 +306,20 @@ def send_offer(session: Session, offer_id: int, *, actor: str = "本地管理员
 def record_offer_delivery(session: Session, offer_id: int, notification: Notification, *, actor: str = "HR") -> Offer:
     """记录已核实的历史发送事实；即使核实时过期，也不再发信或复活已终止投递。"""
     offer = lock_record(session, Offer, offer_id)
+    if notification.channel != "email" or notification.status != NotificationStatus.SENT:
+        return offer
     if offer.status == OfferStatus.APPROVED:
-        offer.status, offer.sent_at = OfferStatus.SENT, notification.created_at
+        offer.status = OfferStatus.SENT
         if offer.application.status == ApplicationStatus.OFFER_PENDING:
             transition_application(session, offer.application_id, ApplicationStatus.OFFER_SENT, actor=actor,
                                    is_human_action=True, reason="Offer 送达已确认")
         if offer.expires_at and _as_utc_aware(offer.expires_at) <= utc_now():
             offer.status = OfferStatus.EXPIRED
-        write_audit_log(session, actor=actor, action="offer.sent", entity_type="offer", entity_id=offer.id,
-                        after_data={"notification_id": notification.id, "email_status": notification.status.value, "offer_status":offer.status.value})
+    elif offer.sent_at is not None or offer.status not in (OfferStatus.ACCEPTED, OfferStatus.DECLINED, OfferStatus.EXPIRED):
+        return offer
+    offer.sent_at = notification.created_at
+    write_audit_log(session, actor=actor, action="offer.sent", entity_type="offer", entity_id=offer.id,
+                    after_data={"notification_id": notification.id, "email_status": notification.status.value, "offer_status": offer.status.value})
     return offer
 
 

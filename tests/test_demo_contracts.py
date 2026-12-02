@@ -948,6 +948,58 @@ def test_unknown_offer_delivery_verified_after_expiry_never_resends(env, monkeyp
         assert session.scalar(select(func.count(Notification.id)).where(Notification.channel=="email"))==1
 
 
+@pytest.mark.parametrize("receipt,accepted", [
+    ("smtp", True), ("verified", False), ("failed", False), ("restart_after_reply", True), ("restart_before_reply", True),
+])
+def test_legacy_offer_reply_before_resend_receipt(env, monkeypatch, receipt, accepted):
+    client, headers, factory = env
+    with factory() as session:
+        offer, _, _ = legacy_sent_offer(session)
+        session.connection().exec_driver_sql("DELETE FROM app_schema_versions WHERE version = 8")
+        session.commit()
+        init_db(session.get_bind())
+
+    def reply(*, delivery_recorded=False):
+        response = client.post(f"/offer/{offer.candidate_token}/respond",
+                               data={"accepted": str(accepted).lower()}, follow_redirects=False)
+        assert response.status_code == 303
+        with factory() as session:
+            assert (session.get(Offer, offer.id).sent_at is not None) == delivery_recorded
+
+    def smtp_receipt(mailbox, message):
+        if receipt != "smtp":
+            raise TimeoutError("邮件服务器尚未返回送达结果")
+        reply()  # 候选人在 SMTP 返回成功前通过原链接答复。
+        return {}
+
+    monkeypatch.setattr(offers.smtplib.SMTP_SSL, "send_message", smtp_receipt)
+    sent = post(client, headers, f"/api/offers/{offer.id}/send")
+    mail_id = sent["notification_id"]
+    if receipt not in {"smtp", "restart_before_reply"}:
+        reply()
+    if receipt in {"restart_before_reply", "restart_after_reply"}:
+        with factory.begin() as session:
+            # 旧版本已提交真实的邮件回执，但漏写了 Offer 的发送时间。
+            session.get(Notification, mail_id).status = NotificationStatus.SENT
+        with factory.begin() as session:
+            recover_inflight(session)
+    elif receipt in {"verified", "failed"}:
+        post(client, headers, f"/api/notifications/{mail_id}/verify",
+             delivered="false" if receipt == "failed" else "true", note="HR 已核对邮件服务记录")
+    if receipt == "restart_before_reply":
+        reply(delivery_recorded=True)
+    with factory() as session:
+        stored, mail = session.get(Offer, offer.id), session.get(Notification, mail_id)
+        assert mail.status == (NotificationStatus.FAILED if receipt == "failed" else NotificationStatus.SENT)
+        assert stored.sent_at == (None if receipt == "failed" else mail.created_at)
+        assert stored.status == (OfferStatus.ACCEPTED if accepted else OfferStatus.DECLINED)
+        assert stored.application.status == (ApplicationStatus.ONBOARDING if accepted else ApplicationStatus.OFFER_DECLINED)
+        recover_inflight(session)
+        session.commit()
+        records = session.scalars(select(AuditLog.after_data).where(AuditLog.action == "offer.sent", AuditLog.entity_id == offer.id))
+        assert sum(record["notification_id"] == mail_id for record in records) == (receipt != "failed")
+
+
 def test_fresh_process_restart_preserves_business_records_and_can_continue(env, tmp_path):
     import os
     import subprocess
@@ -1037,7 +1089,8 @@ def legacy_sent_offer(session):
     legacy = Notification(**mail, status=NotificationStatus.MOCKED)
     session.add(legacy)
     session.flush()
-    offers.record_offer_delivery(session, offer.id, legacy)  # 旧版对模拟发送也执行此步骤。
+    offer.status, offer.sent_at = OfferStatus.SENT, legacy.created_at  # 旧版把模拟邮件记为已发送。
+    offer.application.status = ApplicationStatus.OFFER_SENT
     return offer, mail, legacy
 
 

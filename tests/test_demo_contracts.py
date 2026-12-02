@@ -296,7 +296,7 @@ def test_resource_download_auth_type_and_unused_delete(env):
 
 
 def test_offer_version_reapproval_smtp_failure_retry_and_freeze(env, monkeypatch):
-    _, _, factory = env
+    client, _, factory = env
     with factory() as session:
         offer, values = ready_offer(session)
         offers.return_offer(session, offer.id, version=1, reason="修订薪资")
@@ -313,6 +313,9 @@ def test_offer_version_reapproval_smtp_failure_retry_and_freeze(env, monkeypatch
         offers.send_offer(session, offer.id); session.commit()
         assert offer.status == OfferStatus.APPROVED and offer.application.status == ApplicationStatus.OFFER_PENDING
         assert session.scalar(select(Notification).where(Notification.channel == "email")).status == NotificationStatus.FAILED
+        path = f"/offer/{offer.candidate_token}"
+        assert f'action="{path}/respond"' not in client.get(path).text
+        assert client.post(path + "/respond", data={"accepted": "true"}).status_code == 422
         monkeypatch.setenv("SMTP_SSL", "true")
         offers.send_offer(session, offer.id); session.commit()
         assert offer.status == OfferStatus.SENT and offer.application.status == ApplicationStatus.OFFER_SENT
@@ -1025,19 +1028,24 @@ def test_historical_simulated_exam_requires_explicit_real_delivery(env):
         assert delivered_dispatch_for_decision(session, app.id, "assessment", paper.id)
 
 
+def legacy_sent_offer(session):
+    offer, _ = ready_offer(session)
+    offer.candidate_token = uuid.uuid4().hex
+    mail = dict(channel="email", target_type="offer", target_id=offer.id, template="offer_email_v1",
+                recipient=offer.candidate_email, subject="录用通知",
+                content=f"{offer.content}\n{config.public_url('/offer/' + offer.candidate_token)}")
+    legacy = Notification(**mail, status=NotificationStatus.MOCKED)
+    session.add(legacy)
+    session.flush()
+    offers.record_offer_delivery(session, offer.id, legacy)  # 旧版对模拟发送也执行此步骤。
+    return offer, mail, legacy
+
+
 @pytest.mark.parametrize("history", ["mocked", "failed", "sent", "sending", "unknown", "accepted", "expired", "rejected"])
 def test_upgrade_only_reopens_undelivered_active_offers(env, history):
     client, headers, factory = env
     with factory() as session:
-        offer, _ = ready_offer(session)
-        offer.status, offer.sent_at = OfferStatus.SENT, utc_now()
-        offer.candidate_token = uuid.uuid4().hex
-        offer.application.status = ApplicationStatus.OFFER_SENT
-        mail = dict(channel="email", target_type="offer", target_id=offer.id, template="offer_email_v1",
-                    recipient=offer.candidate_email, subject="录用通知",
-                    content=f"{offer.content}\n{config.public_url('/offer/' + offer.candidate_token)}")
-        legacy = Notification(**mail, status=NotificationStatus.MOCKED)
-        session.add(legacy)
+        offer, mail, legacy = legacy_sent_offer(session)
         if history in {"failed", "sent", "sending", "unknown"}:
             session.add(Notification(**mail, status=NotificationStatus(history)))
         elif history == "accepted":
@@ -1068,3 +1076,39 @@ def test_upgrade_only_reopens_undelivered_active_offers(env, history):
             init_db(session.get_bind())
             assert session.get(Offer, offer.id).application.status == ApplicationStatus.OFFER_SENT
             assert received["offer_url"] in session.get(Notification, received["notification_id"]).content
+
+
+@pytest.mark.parametrize("choice", ["accept", "decline", "return_and_reapprove"])
+@pytest.mark.parametrize("existing_v8", [False, True])
+def test_previously_issued_offer_link_after_upgrade(env, choice, existing_v8):
+    client, headers, factory = env
+    with factory() as session:
+        offer, _, _ = legacy_sent_offer(session)
+        path = f"/offer/{offer.candidate_token}"
+        session.connection().exec_driver_sql("DELETE FROM app_schema_versions WHERE version = 8")
+        session.commit()
+        assert f'action="{path}/respond"' in client.get(path).text
+        init_db(session.get_bind())
+        if existing_v8:
+            change = session.scalar(select(AuditLog).where(AuditLog.action == "offer.delivery_corrected"))
+            change.after_data = {"status": "approved", "application_status": "offer_pending"}
+            session.commit()
+    if choice == "return_and_reapprove":
+        post(client, headers, f"/api/offers/{offer.id}/return", version=1, reason="收回已发的链接")
+        post(client, headers, f"/api/offers/{offer.id}/approve", version=1)
+        assert f'action="{path}/respond"' not in client.get(path).text
+        assert client.post(path + "/respond", data={"accepted": "true"}).status_code == 422
+        return
+    page = client.get(path)
+    assert page.status_code == 200 and f'action="{path}/respond"' in page.text
+    data = {"accepted": "true" if choice == "accept" else "false"}
+    for _ in range(2):
+        assert client.post(path + "/respond", data=data, follow_redirects=False).status_code == 303
+    with factory() as session:
+        stored = session.get(Offer, offer.id)
+        if choice == "accept":
+            assert (stored.status, stored.application.status) == (OfferStatus.ACCEPTED, ApplicationStatus.ONBOARDING)
+        else:
+            assert (stored.status, stored.application.status) == (OfferStatus.DECLINED, ApplicationStatus.OFFER_DECLINED)
+        emails = session.scalars(select(Notification.status).where(Notification.channel == "email")).all()
+        assert emails == [NotificationStatus.MOCKED]

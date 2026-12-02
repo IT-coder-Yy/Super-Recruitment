@@ -190,19 +190,20 @@ def _reopen_simulated_offers(connection) -> None:
     now = utc_now()
     mail = select(Notification.id).where(Notification.channel == "email", Notification.target_type == "offer",
                                           Notification.target_id == Offer.id)
-    retryable = select(Offer.id, Offer.application_id, Offer.owner_user_id).join(Offer.application).where(
+    retryable = select(Offer.id, Offer.application_id, Offer.owner_user_id, Offer.candidate_token).join(Offer.application).where(
         Offer.status == "sent", Offer.responded_at.is_(None), Offer.expires_at > now,
         Application.status == "offer_sent", mail.where(Notification.status == "mocked").exists(),
         ~mail.where(Notification.status.not_in(["mocked", "failed"])).exists(),
     )
-    for offer_id, application_id, owner_id in connection.execute(retryable).all():
+    for offer_id, application_id, owner_id, token in connection.execute(retryable).all():
         connection.execute(Offer.__table__.update().where(Offer.id == offer_id).values(status="approved", sent_at=None))
         connection.execute(Application.__table__.update().where(Application.id == application_id).values(
             status="offer_pending", status_changed_at=now, decision_reason="历史模拟邮件未送达，等待 HR 发放"))
         connection.execute(AuditLog.__table__.insert().values(owner_user_id=owner_id, actor="版本升级",
             action="offer.delivery_corrected", entity_type="offer", entity_id=offer_id,
             before_data={"status": "sent", "application_status": "offer_sent"},
-            after_data={"status": "approved", "application_status": "offer_pending"}))
+            after_data={"status": "approved", "application_status": "offer_pending",
+                        "candidate_link_sha256": hashlib.sha256(token.encode()).hexdigest() if token else None}))
 
 
 def finish_upgrade(engine: Engine) -> list[dict]:

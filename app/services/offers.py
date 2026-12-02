@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import secrets
 import smtplib
@@ -317,6 +318,29 @@ def record_offer_delivery(session: Session, offer_id: int, notification: Notific
     return offer
 
 
+def has_active_legacy_link(session: Session, offer: Offer) -> bool:
+    if (offer.status != OfferStatus.APPROVED or not offer.candidate_token
+            or offer.application.status != ApplicationStatus.OFFER_PENDING
+            or (offer.expires_at and _as_utc_aware(offer.expires_at) <= utc_now())):
+        return False
+    # 退回或修改条款会终止旧链接，即使 HR 随后重新审批。
+    last_change = session.scalar(select(AuditLog).where(
+        AuditLog.entity_type == "offer", AuditLog.entity_id == offer.id,
+        AuditLog.action.in_(["offer.delivery_corrected", "offer.returned", "offer.terms_revised"]),
+    ).order_by(AuditLog.id.desc()).limit(1))
+    if last_change is None or last_change.action != "offer.delivery_corrected":
+        return False
+    correction = last_change.after_data or {}
+    if "candidate_link_sha256" in correction:
+        return correction["candidate_link_sha256"] == hashlib.sha256(offer.candidate_token.encode()).hexdigest()
+    # 已执行过 v8 迁移的库没有链接指纹，旧版邮件末尾保留了当时的链接。
+    contents = session.scalars(select(Notification.content).where(
+        Notification.target_type == "offer", Notification.target_id == offer.id,
+        Notification.channel == "email", Notification.status == NotificationStatus.MOCKED,
+    ))
+    return any(content.endswith(f"/offer/{offer.candidate_token}") for content in contents)
+
+
 def respond_offer(
     session: Session,
     token: str,
@@ -328,9 +352,11 @@ def respond_offer(
     if offer is None:
         raise ValueError("Offer 链接无效")
     offer = lock_record(session, Offer, offer.id)
+    if offer.candidate_token != token:
+        raise ValueError("Offer 链接无效")
     if offer.status == (OfferStatus.ACCEPTED if accepted else OfferStatus.DECLINED):
         return offer
-    if offer.status != OfferStatus.SENT:
+    if offer.status != OfferStatus.SENT and not has_active_legacy_link(session, offer):
         raise ValueError("当前 Offer 状态不允许该确认")
     if offer.expires_at and _as_utc_aware(offer.expires_at) < utc_now():
         offer.status = OfferStatus.EXPIRED
@@ -345,6 +371,9 @@ def respond_offer(
         session.flush()
         return offer
 
+    if offer.status == OfferStatus.APPROVED:
+        transition_application(session, offer.application_id, ApplicationStatus.OFFER_SENT, actor="候选人",
+                               is_human_action=True, reason="候选人通过升级前已发放的 Offer 链接答复")
     offer.responded_at = utc_now()
     offer.response_note = note
     if accepted:

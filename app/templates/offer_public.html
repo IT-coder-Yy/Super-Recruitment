@@ -12,7 +12,7 @@
         <dt>报到地址</dt><dd>{{ offer.report_location or '待 HR 确认' }}</dd>
         <dt>办公地址</dt><dd>{{ offer.office_location or '待 HR 确认' }}</dd>
       </dl>
-      {% if offer.status.value == 'sent' %}
+      {% if offer.status.value == 'sent' or legacy_link_active %}
       <section class="public-offer-response" aria-labelledby="offer-response-title">
         <h2 id="offer-response-title">确认你的答复</h2><p>请仔细阅读录用内容。提交后如需调整，请联系 HR。</p>
         <form class="button-row" method="post" action="/offer/{{ token }}/respond" data-public-form>

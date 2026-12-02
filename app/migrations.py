@@ -77,7 +77,7 @@ def prepare_upgrade(engine: Engine) -> Path | None:
     backup = None
     with engine.connect() as connection:
         version_pending = ("app_schema_versions" not in tables or
-                           connection.scalar(text("SELECT COUNT(*) FROM app_schema_versions WHERE version BETWEEN 1 AND 7")) != 7)
+                           connection.scalar(text("SELECT COUNT(*) FROM app_schema_versions WHERE version BETWEEN 1 AND 8")) != 8)
     if (pending or version_pending) and engine.dialect.name == "sqlite" and engine.url.database not in (None, ":memory:"):
         backup = backup_database(engine)
     with engine.begin() as connection:
@@ -184,6 +184,28 @@ def _repair_legacy_mail_history(connection) -> None:
             confirmed_links[mail_id, next_id] = context
 
 
+def _reopen_simulated_offers(connection) -> None:
+    from app.models import Application, AuditLog, Notification, Offer, utc_now
+
+    now = utc_now()
+    mail = select(Notification.id).where(Notification.channel == "email", Notification.target_type == "offer",
+                                          Notification.target_id == Offer.id)
+    retryable = select(Offer.id, Offer.application_id, Offer.owner_user_id, Offer.candidate_token).join(Offer.application).where(
+        Offer.status == "sent", Offer.responded_at.is_(None), Offer.expires_at > now,
+        Application.status == "offer_sent", mail.where(Notification.status == "mocked").exists(),
+        ~mail.where(Notification.status.not_in(["mocked", "failed"])).exists(),
+    )
+    for offer_id, application_id, owner_id, token in connection.execute(retryable).all():
+        connection.execute(Offer.__table__.update().where(Offer.id == offer_id).values(status="approved", sent_at=None))
+        connection.execute(Application.__table__.update().where(Application.id == application_id).values(
+            status="offer_pending", status_changed_at=now, decision_reason="历史模拟邮件未送达，等待 HR 发放"))
+        connection.execute(AuditLog.__table__.insert().values(owner_user_id=owner_id, actor="版本升级",
+            action="offer.delivery_corrected", entity_type="offer", entity_id=offer_id,
+            before_data={"status": "sent", "application_status": "offer_sent"},
+            after_data={"status": "approved", "application_status": "offer_pending",
+                        "candidate_link_sha256": hashlib.sha256(token.encode()).hexdigest() if token else None}))
+
+
 def finish_upgrade(engine: Engine) -> list[dict]:
     from app.db import Base
     upgrade_account_constraints(engine)
@@ -230,6 +252,9 @@ def finish_upgrade(engine: Engine) -> list[dict]:
                 ["owner_user_id", "actor", "action", "entity_type", "entity_id", "before_data", "after_data"], changes))
             connection.execute(users.update().where(granted).values(can_approve_offers=False))
             connection.execute(text("INSERT INTO app_schema_versions(version) VALUES (4)"))
+        if not connection.scalar(text("SELECT 1 FROM app_schema_versions WHERE version=8")):
+            _reopen_simulated_offers(connection)
+            connection.execute(text("INSERT INTO app_schema_versions(version) VALUES (8)"))
         if engine.dialect.name == "sqlite" and connection.exec_driver_sql("PRAGMA foreign_key_check").fetchone():
             raise ValueError("迁移后的外键检查未通过，请保留失败副本并从备份恢复")
     return duplicates

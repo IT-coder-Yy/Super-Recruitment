@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import select, text
 
 from app.adapters import tencent_meeting as adapter
-from app.models import ApplicationStatus, AuditLog, Interview, InterviewSlot, InterviewStatus, Notification
+from app.models import Application, ApplicationStatus, AuditLog, Interview, InterviewSlot, InterviewStatus, Notification
 from app.services import meetings
 from app.services.periodic import recover_inflight
 from tests.test_demo_contracts import env, application, enter_interview, post
@@ -254,14 +254,21 @@ def test_partial_create_keeps_id_and_query_does_not_create_again(env, wire):
     assert [p["name"] for p in calls] == ["schedule_meeting", "get_meeting"]
 
 
-def test_mock_is_default_even_with_token_and_invalid_provider_fails_closed(env, wire, monkeypatch):
+@pytest.mark.parametrize("provider", [None, "mock", "typo"])
+def test_unsupported_meeting_configuration_preserves_invitation(env, wire, monkeypatch, provider):
     calls, _ = wire
-    monkeypatch.delenv("MEETING_PROVIDER")
-    _, booking = invite(env)
-    assert confirm(env, booking).status_code == 200 and not calls
-    monkeypatch.setenv("MEETING_PROVIDER", "typo")
-    _, another = invite(env)
-    assert confirm(env, another).status_code == 503 and not calls
+    if provider is None:
+        monkeypatch.delenv("MEETING_PROVIDER")
+    else:
+        monkeypatch.setenv("MEETING_PROVIDER", provider)
+    record, booking = invite(env)
+    assert confirm(env, booking).status_code == 503 and not calls
+    with env[2]() as session:
+        interview = session.get(Interview, booking["interview_id"])
+        assert interview.booking_token and interview.confirmed_start_at is None
+        assert session.get(Application, record.id).status == ApplicationStatus.SCHEDULING
+    monkeypatch.setenv("MEETING_PROVIDER", "tencent_mcp")
+    assert confirm(env, booking).status_code == 200 and len(calls) == 1
 
 
 def test_migration_backs_up_old_interview_data_and_is_repeatable(tmp_path):

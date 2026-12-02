@@ -13,14 +13,14 @@ TEST_ROOT = Path(os.environ["TALENTFLOW_TEST_ROOT"]) if os.environ.get("TALENTFL
 )
 TEST_ROOT.mkdir(parents=True, exist_ok=True)
 os.environ.update({
-    "APP_ENV": "demo",
+    "APP_ENV": "production",
     "APP_DATA_DIR": str(TEST_ROOT / "data"),
     "APP_RUNTIME_ENV": str(TEST_ROOT / "data" / "runtime.env"),
     "DATABASE_URL": "sqlite:///:memory:",
-    "LLM_PROVIDER": "mock", "LLM_API_KEY": "", "LLM_BASE_URL": "", "LLM_MODEL": "",
+    "LLM_PROVIDER": "disabled", "LLM_API_KEY": "", "LLM_BASE_URL": "", "LLM_MODEL": "",
     "LLM_CONNECT_TIMEOUT_SECONDS": "30", "LLM_READ_TIMEOUT_SECONDS": "120",
     "SMTP_HOST": "", "SMTP_PASSWORD": "", "WECOM_WEBHOOK_URL": "",
-    "MEETING_PROVIDER": "mock", "TENCENT_MEETING_TOKEN": "",
+    "MEETING_PROVIDER": "disabled", "TENCENT_MEETING_TOKEN": "",
     "APP_SECRET_KEY": "isolated-test-secret-not-for-deployment",
     "APP_PUBLIC_BASE_URL": "http://testserver", "FOLLOWUP_ENABLED": "false",
 })

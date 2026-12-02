@@ -125,12 +125,11 @@ a { text-underline-offset: 3px; }
 .status-primary { color: var(--info); background: var(--info-soft); }
 .status-primary::before { background: var(--info); }
 .notice { color: var(--info); border-color: var(--info-line); background: var(--info-soft); }
-.notice-warning, .mock-disclaimer { color: var(--warning); border-color: var(--warning-line); background: var(--warning-soft); }
+.notice-warning { color: var(--warning); border-color: var(--warning-line); background: var(--warning-soft); }
 .notice-danger, .danger-zone, .auth-alert-error { color: var(--danger); border-color: var(--danger-line); background: var(--danger-soft); }
 .button-danger { border-color: var(--danger-line); }
-.button-success, .step.is-complete .step-number, .mock-platform-logo, .notification-count { color: var(--primary-contrast); }
-.summary-list, .mock-section p, .mock-section li, .mock-message, .offer-copy { color: var(--ink); }
-.mock-tag, .mock-message.is-candidate { color: var(--success); }
+.button-success, .step.is-complete .step-number, .notification-count { color: var(--primary-contrast); }
+.summary-list, .offer-copy { color: var(--ink); }
 .offer-banner { color: var(--info); border-color: var(--info-line); background: var(--info-soft); }
 .bar-track, .progress { background: var(--surface-subtle); }
 .funnel-bar { color: var(--primary-contrast); }

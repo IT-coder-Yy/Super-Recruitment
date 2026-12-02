@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 import app.main as main
 from app import config
+from tests.workflow_support import install_transports, provision_account
 from app.ai.client import LLMClient
 from app.ai.service import AIService
 from app.db import create_db_engine, get_db, init_db
@@ -39,28 +40,20 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "SessionLocal", factory)
     monkeypatch.setattr(main, "startup", lambda: init_db(engine))
     monkeypatch.setattr(imports, "UPLOAD_DIR", tmp_path / "uploads")
-    monkeypatch.setenv("LLM_PROVIDER", "mock")
-    monkeypatch.setenv("SMTP_HOST", "")
-    monkeypatch.setenv("WECOM_WEBHOOK_URL", "")
+    install_transports(monkeypatch)
     monkeypatch.setenv("APP_PUBLIC_BASE_URL", "http://testserver")
     def database():
         with factory() as session:
             yield session
     main.app.dependency_overrides[get_db] = database
     with TestClient(main.app) as client:
-        html = client.get("/register").text
-        token = re.search(r'name="csrf_token" value="([^"]+)"', html)[1]
-        client.post("/register", data={"username": "demo-hr", "password": "password123", "csrf_token": token})
+        user_id = provision_account(factory, "demo-hr", "workflow-password", admin=True, approve_offers=True)
         html = client.get("/login").text
         token = re.search(r'name="csrf_token" value="([^"]+)"', html)[1]
-        response = client.post("/login", data={"username": "demo-hr", "password": "password123", "csrf_token": token})
+        response = client.post("/login", data={"username": "demo-hr", "password": "workflow-password", "csrf_token": token})
         assert response.status_code == 200
         csrf = re.search(r'name="csrf-token" content="([^"]+)"', response.text)[1]
         from app.ownership import account_scope
-        with factory.begin() as session:
-            user = session.scalar(select(User).where(User.normalized_username == "demo-hr"))
-            user.is_admin = user.can_approve_offers = True
-            user_id = user.id
         factory.configure(info={"account_id": user_id})
         with account_scope(user_id):
             yield client, {"X-CSRF-Token": csrf}, factory
@@ -195,7 +188,8 @@ def test_manual_facts_evaluation_failure_retry_and_job_chat_isolation(env, monke
         assert app.status == status
         assert session.scalar(select(func.count(Evaluation.id))) == 1
         assert session.scalars(select(EvaluationAttempt.status).order_by(EvaluationAttempt.id)).all() == ["succeeded", "failed"]
-        monkeypatch.setenv("LLM_PROVIDER", "mock")
+        monkeypatch.setenv("LLM_PROVIDER", "openai_compatible")
+        monkeypatch.setenv("LLM_API_KEY", "workflow-test-key")
         result = evaluate_application_record(session, app)
         assert session.get(Evaluation, result["evaluation_id"]).input_snapshot["candidate"]["skills"] == ["Rust"]
         assert app.candidate.structured_data == before and app.status == status
@@ -205,13 +199,13 @@ def test_manual_facts_evaluation_failure_retry_and_job_chat_isolation(env, monke
 
 
 @pytest.mark.parametrize("failure", ["config", "timeout", "malformed"])
-def test_online_failure_never_calls_mock(monkeypatch, failure):
+def test_online_failure_is_reported(monkeypatch, failure):
     client = LLMClient(provider="openai", base_url="https://example.test/v1", api_key="" if failure == "config" else "test", model="test")
     def fail(messages):
         raise TimeoutError() if failure == "timeout" else ValueError("bad JSON")
     monkeypatch.setattr(client, "_request_json", fail)
     with pytest.raises(ValueError):
-        client.generate_json(messages=[], fallback=lambda: pytest.fail("在线失败不能降级 Mock"))
+        client.generate_json(messages=[])
 
 
 @pytest.mark.parametrize("kind", ["assessment", "written"])
@@ -222,7 +216,7 @@ def test_exam_delivery_is_separate_from_decision_and_freezes_resource(env, kind)
         paper = resource(session, kind)
         first = send_exam(session, app.id, paper.id, candidate_revision=1)
         second = send_exam(session, app.id, paper.id, candidate_revision=1)
-        assert first.id == second.id and first.status == NotificationStatus.MOCKED
+        assert first.id == second.id and first.status == NotificationStatus.SENT
         assert app.status in {ApplicationStatus.ASSESSMENT_PENDING, ApplicationStatus.WRITTEN_PENDING}
         assert delete_or_disable(session, paper.id) == "disabled"
         session.commit()
@@ -302,7 +296,7 @@ def test_resource_download_auth_type_and_unused_delete(env):
 
 
 def test_offer_version_reapproval_smtp_failure_retry_and_freeze(env, monkeypatch):
-    _, _, factory = env
+    client, _, factory = env
     with factory() as session:
         offer, values = ready_offer(session)
         offers.return_offer(session, offer.id, version=1, reason="修订薪资")
@@ -319,7 +313,10 @@ def test_offer_version_reapproval_smtp_failure_retry_and_freeze(env, monkeypatch
         offers.send_offer(session, offer.id); session.commit()
         assert offer.status == OfferStatus.APPROVED and offer.application.status == ApplicationStatus.OFFER_PENDING
         assert session.scalar(select(Notification).where(Notification.channel == "email")).status == NotificationStatus.FAILED
-        monkeypatch.setenv("SMTP_HOST", "")
+        path = f"/offer/{offer.candidate_token}"
+        assert f'action="{path}/respond"' not in client.get(path).text
+        assert client.post(path + "/respond", data={"accepted": "true"}).status_code == 422
+        monkeypatch.setenv("SMTP_SSL", "true")
         offers.send_offer(session, offer.id); session.commit()
         assert offer.status == OfferStatus.SENT and offer.application.status == ApplicationStatus.OFFER_SENT
         count = session.scalar(select(func.count(Notification.id)))
@@ -424,6 +421,7 @@ def test_recovery_and_scheduler_without_visiting_pages(env, monkeypatch):
 
 def test_upgrade_backup_is_reentrant_and_restorable(tmp_path, monkeypatch):
     from scripts.restore_backup import restore
+    install_transports(monkeypatch)
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(config, "UPLOAD_DIR", tmp_path / "uploads")
     monkeypatch.setattr(config, "ENV_FILE", tmp_path / "active-settings.env")
@@ -581,11 +579,12 @@ def test_s06_concurrent_booking_confirms_only_one(env, monkeypatch, same_invitat
         other.start_at, other.end_at = source.start_at, source.end_at
         session.commit()
     count = []
-    original = main.create_mock_tencent_meeting
-    def meeting(**kwargs):
-        count.append(kwargs["idempotency_key"])
-        return original(**kwargs)
-    monkeypatch.setattr(main, "create_mock_tencent_meeting", meeting)
+    from app.adapters.tencent_meeting import TencentMeetingAdapter
+    original = TencentMeetingAdapter.create_meeting
+    def meeting(adapter, snapshot):
+        count.append(snapshot["attempt_id"])
+        return original(adapter, snapshot)
+    monkeypatch.setattr(TencentMeetingAdapter, "create_meeting", meeting)
     barrier = Barrier(2)
     def confirm(index):
         booking = bookings[0 if same_invitation else index]
@@ -594,7 +593,7 @@ def test_s06_concurrent_booking_confirms_only_one(env, monkeypatch, same_invitat
             return anonymous.post(booking["booking_url"]+"/confirm", data={"slot_id": booking["slots"][0]["id"]}).status_code
     with ThreadPoolExecutor(2) as executor:
         statuses = sorted(executor.map(confirm, [0, 1]))
-    assert statuses[0] == 200 and statuses[1] in {404, 409}
+    assert 200 in statuses and len([s for s in statuses if s in {202, 404, 409}]) == 1
     assert len(count) == 1
     with factory() as session:
         assert session.scalar(select(func.count(Interview.id)).where(Interview.status == InterviewStatus.CONFIRMED)) == 1
@@ -736,10 +735,9 @@ def test_csrf_and_two_users_real_audit_actors(env):
     assert client.post(f"/api/applications/{app.id}/decision", headers={"X-CSRF-Token":"fake"}, data={"status":"on_hold"}).status_code == 403
     post(client, headers, f"/api/applications/{app.id}/decision", status="on_hold", reason="第一位HR")
     with TestClient(main.app) as second:
-        token = re.search(r'name="csrf_token" value="([^"]+)"', second.get("/register").text)[1]
-        second.post("/register", data={"username":"second-hr", "password":"password123", "csrf_token":token})
+        provision_account(factory, "second-hr", "workflow-password")
         token = re.search(r'name="csrf_token" value="([^"]+)"', second.get("/login").text)[1]
-        second.post("/login", data={"username":"second-hr", "password":"password123", "csrf_token":token})
+        second.post("/login", data={"username":"second-hr", "password":"workflow-password", "csrf_token":token})
         csrf = re.search(r'name="csrf-token" content="([^"]+)"', second.get("/").text)[1]
         assert second.post(f"/api/applications/{app.id}/decision", headers={"X-CSRF-Token": csrf}, data={"status": "assessment_pending"}).status_code == 403
         from app.ownership import account_scope
@@ -806,7 +804,7 @@ def test_concurrent_resource_delete_and_send_preserves_references(env):
         dispatch = session.scalar(select(ExamDispatch))
         if dispatch:
             assert saved is not None and saved.active is False
-            assert session.scalar(select(Notification)).status == NotificationStatus.MOCKED
+            assert session.scalar(select(Notification)).status == NotificationStatus.SENT
         else:
             assert saved is None
 
@@ -837,14 +835,14 @@ def test_configuration_persists_across_a_fresh_process(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "ENV_FILE", tmp_path/"runtime.env")
     monkeypatch.setattr(config, "EXPORT_DIR", tmp_path/"exports")
     monkeypatch.setattr(config, "UPLOAD_DIR", tmp_path/"uploads")
-    config.save_llm_settings(provider="mock", base_url="https://model.example.test/v1", model="synthetic-model", api_key="synthetic-only-key")
+    config.save_llm_settings(provider="openai_compatible", base_url="https://model.example.test/v1", model="synthetic-model", api_key="synthetic-only-key")
     environment={**os.environ,"APP_DATA_DIR":str(tmp_path),"APP_RUNTIME_ENV":str(tmp_path/"runtime.env"),"LLM_MODEL":"stale-environment"}
     code="from app.config import reload_env,get_setting; reload_env(); print(get_setting('LLM_MODEL'))"
     result=subprocess.check_output([sys.executable,"-B","-c",code],env=environment,text=True)
     assert result.strip() == "synthetic-model"
     # 恢复父进程配置，避免合成密钥影响其他测试。
     for name in config.EDITABLE_KEYS:
-        monkeypatch.setenv(name, "mock" if name == "LLM_PROVIDER" else "")
+        monkeypatch.setenv(name, "disabled" if name == "LLM_PROVIDER" else "")
 
 
 def test_exam_metrics_separate_delivery_decision_and_legacy(env):
@@ -865,7 +863,7 @@ def test_exam_metrics_separate_delivery_decision_and_legacy(env):
 
 @pytest.mark.parametrize("invalid", [None, "missing", "unknown", "invented"])
 def test_online_evidence_references_are_validated_and_persisted(env, monkeypatch, invalid):
-    from app.ai.service import _mock_evaluation
+    from tests.workflow_support import evaluation_response
     _, _, factory = env
     monkeypatch.setenv("LLM_PROVIDER", "openai_compatible")
     monkeypatch.setenv("LLM_BASE_URL", "https://synthetic.example.test/v1")
@@ -875,7 +873,7 @@ def test_online_evidence_references_are_validated_and_persisted(env, monkeypatch
         app = application(session, ApplicationStatus.OFFER_PENDING)
         snapshot = matching_input(app)
         evidence_id, quote = next((key,value) for key,value in snapshot["evidence_catalog"].items() if "项目：" in value)
-        payload = _mock_evaluation(snapshot)
+        payload = evaluation_response(snapshot)
         for dimension in payload["dimensions"]:
             dimension["score"], dimension["references"] = 0, []
             for criterion in dimension["criteria"]:
@@ -950,6 +948,58 @@ def test_unknown_offer_delivery_verified_after_expiry_never_resends(env, monkeyp
         assert session.scalar(select(func.count(Notification.id)).where(Notification.channel=="email"))==1
 
 
+@pytest.mark.parametrize("receipt,accepted", [
+    ("smtp", True), ("verified", False), ("failed", False), ("restart_after_reply", True), ("restart_before_reply", True),
+])
+def test_legacy_offer_reply_before_resend_receipt(env, monkeypatch, receipt, accepted):
+    client, headers, factory = env
+    with factory() as session:
+        offer, _, _ = legacy_sent_offer(session)
+        session.connection().exec_driver_sql("DELETE FROM app_schema_versions WHERE version = 8")
+        session.commit()
+        init_db(session.get_bind())
+
+    def reply(*, delivery_recorded=False):
+        response = client.post(f"/offer/{offer.candidate_token}/respond",
+                               data={"accepted": str(accepted).lower()}, follow_redirects=False)
+        assert response.status_code == 303
+        with factory() as session:
+            assert (session.get(Offer, offer.id).sent_at is not None) == delivery_recorded
+
+    def smtp_receipt(mailbox, message):
+        if receipt != "smtp":
+            raise TimeoutError("邮件服务器尚未返回送达结果")
+        reply()  # 候选人在 SMTP 返回成功前通过原链接答复。
+        return {}
+
+    monkeypatch.setattr(offers.smtplib.SMTP_SSL, "send_message", smtp_receipt)
+    sent = post(client, headers, f"/api/offers/{offer.id}/send")
+    mail_id = sent["notification_id"]
+    if receipt not in {"smtp", "restart_before_reply"}:
+        reply()
+    if receipt in {"restart_before_reply", "restart_after_reply"}:
+        with factory.begin() as session:
+            # 旧版本已提交真实的邮件回执，但漏写了 Offer 的发送时间。
+            session.get(Notification, mail_id).status = NotificationStatus.SENT
+        with factory.begin() as session:
+            recover_inflight(session)
+    elif receipt in {"verified", "failed"}:
+        post(client, headers, f"/api/notifications/{mail_id}/verify",
+             delivered="false" if receipt == "failed" else "true", note="HR 已核对邮件服务记录")
+    if receipt == "restart_before_reply":
+        reply(delivery_recorded=True)
+    with factory() as session:
+        stored, mail = session.get(Offer, offer.id), session.get(Notification, mail_id)
+        assert mail.status == (NotificationStatus.FAILED if receipt == "failed" else NotificationStatus.SENT)
+        assert stored.sent_at == (None if receipt == "failed" else mail.created_at)
+        assert stored.status == (OfferStatus.ACCEPTED if accepted else OfferStatus.DECLINED)
+        assert stored.application.status == (ApplicationStatus.ONBOARDING if accepted else ApplicationStatus.OFFER_DECLINED)
+        recover_inflight(session)
+        session.commit()
+        records = session.scalars(select(AuditLog.after_data).where(AuditLog.action == "offer.sent", AuditLog.entity_id == offer.id))
+        assert sum(record["notification_id"] == mail_id for record in records) == (receipt != "failed")
+
+
 def test_fresh_process_restart_preserves_business_records_and_can_continue(env, tmp_path):
     import os
     import subprocess
@@ -986,3 +1036,145 @@ def test_fresh_process_restart_preserves_business_records_and_can_continue(env, 
         confirmed=imports.confirm_import_task(session,task.id); session.commit()
         assert session.get(Application,assess.id).status==ApplicationStatus.WRITTEN_PENDING
         assert confirmed.candidate.email=="restart@example.test"
+
+@pytest.mark.parametrize("missing_setting", ["SMTP_HOST", "SMTP_FROM"])
+def test_unconfigured_mail_keeps_offer_approved_and_retry_sends_once(env, monkeypatch, missing_setting):
+    client, headers, factory = env
+    with factory() as session:
+        offer, _ = ready_offer(session)
+    path = f"/api/offers/{offer.id}/send"
+    with monkeypatch.context() as missing:
+        missing.setenv(missing_setting, "")
+        assert not config.public_integration_settings()["smtp_configured"]
+        result = client.post(path, headers=headers)
+        assert result.status_code == 422 and "SMTP" in result.json()["detail"]
+    with factory() as session:
+        assert session.get(Offer, offer.id).status == OfferStatus.APPROVED
+        assert session.scalar(select(func.count(Notification.id)).where(Notification.channel == "email")) == 0
+    sent = post(client, headers, path)
+    assert sent["ok"] and sent["status"] == "sent"
+    assert post(client, headers, path)["notification_id"] == sent["notification_id"]
+
+
+def test_historical_simulated_exam_requires_explicit_real_delivery(env):
+    from app.services.exams import delivered_dispatch_for_decision
+    from app.services.periodic import recover_inflight
+    client, headers, factory = env
+    with factory() as session:
+        app = application(session, ApplicationStatus.ASSESSMENT_PENDING)
+        paper = resource(session)
+        legacy = send_exam(session, app.id, paper.id, candidate_revision=1)
+        legacy.status = NotificationStatus.MOCKED
+        legacy.provider_response = {"mode": "mock"}
+        session.commit()
+        recover_inflight(session)
+        assert delivered_dispatch_for_decision(session, app.id, "assessment", paper.id) is None
+        assert session.scalar(select(func.count(Notification.id))) == 1
+    assert "历史模拟发送" in client.get("/notifications").text
+    path = f"/api/applications/{app.id}/exams/send"
+    sent = post(client, headers, path, resource_id=paper.id, candidate_revision=1)
+    assert sent["status"] == "sent" and sent["notification_id"] != legacy.id
+    assert post(client, headers, path, resource_id=paper.id, candidate_revision=1)["notification_id"] == sent["notification_id"]
+    with factory() as session:
+        assert session.get(Notification, legacy.id).status == NotificationStatus.MOCKED
+        assert delivered_dispatch_for_decision(session, app.id, "assessment", paper.id)
+
+
+def legacy_sent_offer(session):
+    offer, _ = ready_offer(session)
+    offer.candidate_token = uuid.uuid4().hex
+    mail = dict(channel="email", target_type="offer", target_id=offer.id, template="offer_email_v1",
+                recipient=offer.candidate_email, subject="录用通知",
+                content=f"{offer.content}\n{config.public_url('/offer/' + offer.candidate_token)}")
+    legacy = Notification(**mail, status=NotificationStatus.MOCKED)
+    session.add(legacy)
+    session.flush()
+    offer.status, offer.sent_at = OfferStatus.SENT, legacy.created_at  # 旧版把模拟邮件记为已发送。
+    offer.application.status = ApplicationStatus.OFFER_SENT
+    return offer, mail, legacy
+
+
+@pytest.mark.parametrize("history", ["mocked", "failed", "sent", "sending", "unknown", "accepted", "expired", "rejected"])
+def test_upgrade_only_reopens_undelivered_active_offers(env, history):
+    client, headers, factory = env
+    with factory() as session:
+        offer, mail, legacy = legacy_sent_offer(session)
+        if history in {"failed", "sent", "sending", "unknown"}:
+            session.add(Notification(**mail, status=NotificationStatus(history)))
+        elif history == "accepted":
+            offer.status, offer.responded_at = OfferStatus.ACCEPTED, utc_now()
+            offer.application.status = ApplicationStatus.ONBOARDING
+        elif history == "expired":
+            offer.expires_at = utc_now() - timedelta(days=1)
+        elif history == "rejected":
+            offer.application.status = ApplicationStatus.REJECTED
+        before = offer.status, offer.application.status
+        session.connection().exec_driver_sql("DELETE FROM app_schema_versions WHERE version = 8")
+        session.commit()
+        init_db(session.get_bind())
+    path = f"/api/offers/{offer.id}/send"
+    retryable = history in {"mocked", "failed"}
+    with factory() as session:
+        stored = session.get(Offer, offer.id)
+        expected = (OfferStatus.APPROVED, ApplicationStatus.OFFER_PENDING) if retryable else before
+        assert (stored.status, stored.application.status) == expected
+        assert (stored.sent_at is None) == retryable
+        assert session.get(Notification, legacy.id).status == NotificationStatus.MOCKED
+    assert (f'action="{path}"' in client.get(f"/offers?offer_id={offer.id}").text) == retryable
+    if retryable:
+        received = post(client, headers, path)
+        assert received["ok"] and received["status"] == "sent" and received["notification_id"] != legacy.id
+        assert post(client, headers, path)["notification_id"] == received["notification_id"]
+        with factory() as session:
+            init_db(session.get_bind())
+            assert session.get(Offer, offer.id).application.status == ApplicationStatus.OFFER_SENT
+            assert received["offer_url"] in session.get(Notification, received["notification_id"]).content
+
+
+@pytest.mark.parametrize("choice", ["accept", "decline", "return_and_reapprove", "expired"])
+@pytest.mark.parametrize("existing_v8", [False, True])
+def test_previously_issued_offer_link_after_upgrade(env, monkeypatch, choice, existing_v8):
+    client, headers, factory = env
+    with factory() as session:
+        offer, _, _ = legacy_sent_offer(session)
+        path = f"/offer/{offer.candidate_token}"
+        session.connection().exec_driver_sql("DELETE FROM app_schema_versions WHERE version = 8")
+        session.commit()
+        assert f'action="{path}/respond"' in client.get(path).text
+        init_db(session.get_bind())
+        if existing_v8:
+            change = session.scalar(select(AuditLog).where(AuditLog.action == "offer.delivery_corrected"))
+            change.after_data = {"status": "approved", "application_status": "offer_pending"}
+            session.commit()
+    if choice == "expired":
+        deadline = offer.expires_at.replace(tzinfo=timezone.utc)
+        monkeypatch.setattr(offers, "utc_now", lambda: deadline)
+        page = client.get(path)
+        reply = client.post(path + "/respond", data={"accepted": "true"}, follow_redirects=False)
+        with factory() as session:
+            stored = session.get(Offer, offer.id)
+            label = re.search(r"当前状态：([^<]+)", page.text)
+            assert (label and label[1], reply.status_code, stored.status) == ("已过期", 303, OfferStatus.EXPIRED)
+            assert f'action="{path}/respond"' not in page.text
+            assert stored.responded_at is None and stored.application.status == ApplicationStatus.OFFER_PENDING
+            assert session.scalar(select(func.count(AuditLog.id)).where(AuditLog.action == "offer.expired")) == 1
+        return
+    if choice == "return_and_reapprove":
+        post(client, headers, f"/api/offers/{offer.id}/return", version=1, reason="收回已发的链接")
+        post(client, headers, f"/api/offers/{offer.id}/approve", version=1)
+        assert f'action="{path}/respond"' not in client.get(path).text
+        assert client.post(path + "/respond", data={"accepted": "true"}).status_code == 422
+        return
+    page = client.get(path)
+    assert page.status_code == 200 and f'action="{path}/respond"' in page.text
+    data = {"accepted": "true" if choice == "accept" else "false"}
+    for _ in range(2):
+        assert client.post(path + "/respond", data=data, follow_redirects=False).status_code == 303
+    with factory() as session:
+        stored = session.get(Offer, offer.id)
+        if choice == "accept":
+            assert (stored.status, stored.application.status) == (OfferStatus.ACCEPTED, ApplicationStatus.ONBOARDING)
+        else:
+            assert (stored.status, stored.application.status) == (OfferStatus.DECLINED, ApplicationStatus.OFFER_DECLINED)
+        emails = session.scalars(select(Notification.status).where(Notification.channel == "email")).all()
+        assert emails == [NotificationStatus.MOCKED]

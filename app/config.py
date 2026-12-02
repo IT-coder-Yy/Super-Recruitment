@@ -43,7 +43,7 @@ def ensure_runtime_dirs() -> None:
         for name in EDITABLE_KEYS:
             if name in SMTP_KEYS:
                 continue
-            value = os.getenv(name, legacy.get(name) or ("mock" if name == "LLM_PROVIDER" else ""))
+            value = os.getenv(name, legacy.get(name) or ("disabled" if name == "LLM_PROVIDER" else ""))
             set_key(str(ENV_FILE), name, value)
 
 
@@ -60,17 +60,10 @@ def get_setting(name: str, default: str = "") -> str:
     return os.getenv(name, default)
 
 
-def demo_enabled() -> bool:
-    mode = get_setting("APP_ENV", "production").strip().lower()
-    if mode not in {"production", "local", "demo"}:
-        raise ValueError("APP_ENV 必须为 production、local 或显式演示模式 demo")
-    return mode == "demo"
-
-
 def session_secret() -> str:
     key = get_setting("APP_SECRET_KEY").strip()
-    if demo_enabled():
-        return key or "explicit-demo-only-not-for-deployment"
+    if get_setting("APP_ENV", "production").strip().lower() not in {"production", "local"}:
+        raise ValueError("请将 APP_ENV 设为 production 或 local，并配置正式会话密钥")
     if not key.strip() or key in {"change-this-local-secret", "explicit-demo-only-not-for-deployment"} or len(key) < 32:
         raise ValueError("请配置至少 32 字符的随机 APP_SECRET_KEY；正式/本地模式不接受空值或示例密钥")
     return key
@@ -104,7 +97,7 @@ def save_llm_settings(
 def clear_llm_api_key() -> None:
     ensure_runtime_dirs()
     set_key(str(ENV_FILE), "LLM_API_KEY", "")
-    set_key(str(ENV_FILE), "LLM_PROVIDER", "mock")
+    set_key(str(ENV_FILE), "LLM_PROVIDER", "disabled")
     reload_env()
 
 
@@ -169,12 +162,17 @@ def save_smtp_settings(
         temporary.unlink(missing_ok=True)
 
 
+def llm_provider() -> str:
+    provider = get_setting("LLM_PROVIDER").strip().lower()
+    return "disabled" if provider in {"", "mock"} else provider
+
+
 def public_llm_settings() -> dict[str, str | bool]:
     ensure_runtime_dirs()
     values = {name: get_setting(name) for name in EDITABLE_KEYS}
     key = values.get("LLM_API_KEY") or ""
     return {
-        "provider": values.get("LLM_PROVIDER") or "mock",
+        "provider": llm_provider(),
         "base_url": values.get("LLM_BASE_URL") or "",
         "model": values.get("LLM_MODEL") or "",
         "api_key_configured": bool(key),
@@ -190,10 +188,10 @@ def public_integration_settings(user_id: int | None = None) -> dict[str, str | b
     personal = smtp["source"] == "personal"
     return {
         "wecom_webhook_configured": bool(webhook),
-        "meeting_provider": get_setting("MEETING_PROVIDER", "mock"),
+        "meeting_provider": get_setting("MEETING_PROVIDER", "disabled"),
         "meeting_token_configured": bool(get_setting("TENCENT_MEETING_TOKEN")),
         "wecom_webhook_hint": f"••••{webhook[-6:]}" if webhook else "",
-        "smtp_configured": bool(smtp["SMTP_HOST"]),
+        "smtp_configured": bool(smtp["SMTP_HOST"].strip() and smtp["SMTP_FROM"].strip()),
         "smtp_source": smtp["source"],
         "smtp_effective_from": smtp["SMTP_FROM"],
         "smtp_host": smtp["SMTP_HOST"],

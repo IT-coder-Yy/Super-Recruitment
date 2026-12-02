@@ -10,7 +10,6 @@ from openpyxl import load_workbook
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.ai.client import LLMClient
 from app.ai.prompts import SCORING_DIMENSIONS
 from app.ai.service import AIService
 from app.db import Base, create_db_engine
@@ -135,7 +134,7 @@ def test_missing_phone_rejected_then_complete_identity_is_idempotent_by_source(
 ) -> None:
     candidate_data = {"name": "缺手机号候选人", "phone": None}
     source_data = {
-        "platform": "mock-platform",
+        "platform": "file",
         "source_application_id": "application-without-phone-1",
         "raw_resume": "候选人暂未提供手机号",
     }
@@ -208,8 +207,10 @@ def test_human_decision_status_requires_human_action(
     assert transitioned.decision_reason == "人工审批进入面试"
 
 
-def test_mock_ai_returns_five_dimensions_and_correct_weighted_total() -> None:
-    service = AIService(LLMClient(provider="mock"))
+def test_online_ai_returns_five_dimensions_and_correct_weighted_total(monkeypatch) -> None:
+    from tests.workflow_support import install_transports
+    install_transports(monkeypatch)
+    service = AIService()
     result = service.evaluate_candidate(
         {
             "candidate": {
@@ -260,11 +261,10 @@ class _RecordingClient:
         self,
         *,
         messages: list[dict[str, str]],
-        fallback: Callable[[], dict[str, Any]],
         validator: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         self.messages = messages
-        content = fallback()
+        content = {"candidate": {"skills": ["Python"]}, "chat": {}, "job": {}, "quality": {"confidence": 0.5}}
         if validator is not None:
             content = validator(content)
         return {

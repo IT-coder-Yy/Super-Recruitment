@@ -8,8 +8,8 @@ import httpx
 
 
 BASE_URL = os.getenv("SMOKE_BASE_URL", "http://127.0.0.1:8000")
-USERNAME = os.getenv("SMOKE_USERNAME", "smoke-test-user")
-PASSWORD = os.getenv("SMOKE_PASSWORD", "smoke-test-password")
+USERNAME = os.getenv("SMOKE_USERNAME")
+PASSWORD = os.getenv("SMOKE_PASSWORD")
 
 
 def csrf_token(client: httpx.Client, path: str = "/") -> str:
@@ -28,21 +28,14 @@ def csrf_headers(client: httpx.Client) -> dict[str, str]:
 
 
 def main() -> None:
+    if not USERNAME or not PASSWORD:
+        raise SystemExit("请设置隔离验收账号 SMOKE_USERNAME 和 SMOKE_PASSWORD")
     with httpx.Client(base_url=BASE_URL, timeout=15) as client:
         health = client.get("/health")
         health.raise_for_status()
 
-        registration = client.post(
-            "/register",
-            data={
-                "username": USERNAME,
-                "password": PASSWORD,
-                "csrf_token": csrf_token(client, "/register"),
-            },
-            follow_redirects=False,
-        )
-        if registration.status_code not in {303, 409}:
-            registration.raise_for_status()
+        if health.headers.get("X-TalentFlow-Test") != "workflow":
+            raise RuntimeError("此脚本会确认预约，只能在 tests/serve_workflow.py 的隔离实例上运行")
 
         login = client.post(
             "/login",
@@ -53,12 +46,12 @@ def main() -> None:
             },
             follow_redirects=False,
         )
-        if login.status_code != 303:
-            login.raise_for_status()
+        if login.status_code != 303 or login.headers.get("location") != "/":
+            raise RuntimeError("隔离验收账号登录失败")
 
         applications = client.get("/api/candidates").json()
         target = next(
-            (item for item in applications if item["status"] == "evaluation_review"),
+            (item for item in applications if item["status"] == "evaluation_review" and item["recruitment_type"] == "internship"),
             None,
         )
         needs_decision = target is not None
@@ -74,10 +67,10 @@ def main() -> None:
             "authentication": "ok",
             "adapter_boundaries": {
                 "database": "SQLite is the source of truth",
-                "ai": "mock by default; OpenAI-compatible key is optional",
-                "meeting": "Mock Tencent Meeting without open-platform credentials",
-                "wecom": "Webhook when configured, otherwise mock internal notifications",
-                "tencent_docs": "XLSX/CSV export or mock sync record, not the database",
+                "ai": "OpenAI-compatible endpoint when configured",
+                "meeting": "Tencent Meeting MCP when configured",
+                "wecom": "configured WeCom webhook",
+                "tencent_docs": "XLSX/CSV file export",
             },
         }
 
@@ -116,6 +109,10 @@ def main() -> None:
                 data={"slot_id": match.group(1)},
             )
             confirm.raise_for_status()
+            candidate = client.get(f"/api/candidates/{target['candidate_id']}").raise_for_status().json()
+            booked = next(item for item in candidate["applications"] if item["id"] == target["id"])
+            if booked["status"] != "interview_confirmed" or booked["meeting_status"] != "real_created":
+                raise RuntimeError("预约尚未确认，请检查会议服务与排期记录")
             workflow.update(
                 {
                     "target_application_id": target["id"],
@@ -125,10 +122,7 @@ def main() -> None:
                 }
             )
         else:
-            workflow["note"] = (
-                "No evaluation_review or interview_pending application; "
-                "state-changing loop skipped."
-            )
+            raise RuntimeError("没有可预约的投递。请在隔离实例中导入实习简历并完成评估，或准备一条待面试投递后重跑。")
 
         xlsx = client.get("/api/exports/recruitment.xlsx")
         csv = client.get("/api/exports/recruitment.csv")

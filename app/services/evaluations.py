@@ -4,6 +4,7 @@ import json
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.ai.client import LLMConfigurationError
 from app.ai.service import AIService
 from app.models import Application, ApplicationStatus, Candidate, EvaluationAttempt, JobVersion
 from app.services.candidates import candidate_facts
@@ -103,7 +104,9 @@ def evaluate_application_record(session: Session, application: Application) -> d
                 "reason": evaluation.reason, "provider": result["provider"], "fallback": False, "is_stale": evaluation.is_stale}
     except Exception as exc:
         session.rollback()
-        attempt.status, attempt.error = "failed", f"岗位匹配失败（{type(exc).__name__}），检查模型配置后可重试"
+        attempt.status = "failed"
+        attempt.error = (f"岗位匹配失败：{exc}" if isinstance(exc, LLMConfigurationError)
+                         else f"岗位匹配失败（{type(exc).__name__}），检查模型配置后可重试")
         write_audit_log(session, actor="岗位匹配Agent", action="evaluation.failed", entity_type="application", entity_id=application.id,
                         details={"attempt_id": attempt.id, "error": attempt.error})
         session.commit()

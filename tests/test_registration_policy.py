@@ -1,4 +1,4 @@
-"""自由注册默认关闭，本机受控创建与 Demo 注册分别验证。"""
+"""验证本机受控创建账号与关闭自由注册。"""
 import re
 import sys
 import pytest
@@ -42,16 +42,6 @@ def test_production_register_get_and_post_are_closed(registration_env):
     assert client.post("/register",data={"username":"outsider","password":"synthetic-password-123","csrf_token":token}).status_code==403
     with factory() as session:
         assert session.scalar(select(func.count(User.id)))==0
-
-
-def test_demo_registration_requires_explicit_mode(registration_env,monkeypatch):
-    client,factory,engine=registration_env
-    monkeypatch.setenv("APP_ENV","demo")
-    assert 'href="/register"' in client.get("/login").text
-    response=client.post("/register",data={"username":"demo-employee","password":"synthetic-password-123","csrf_token":csrf(client,"/register")},follow_redirects=False)
-    assert response.status_code==303
-    with factory() as session:
-        assert session.scalar(select(func.count(User.id)))==1
 
 
 def test_controlled_create_validates_identity_and_password(registration_env):

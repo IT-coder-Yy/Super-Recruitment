@@ -23,7 +23,7 @@ from sqlalchemy import func, select
 from tests.test_demo_contracts import env, application, ready_offer, post, enter_interview
 import app.main as main
 from app.ai.client import LLMClient
-from app.ai.service import _mock_evaluation
+from tests.workflow_support import evaluation_response
 from app.models import *
 from app.ownership import account_scope
 from app.services import imports, offers
@@ -206,7 +206,7 @@ def test_online_fault_matrix_retains_old_evaluation_and_retries(env, monkeypatch
         old = evaluate_application_record(session, record)
         facts = deepcopy(record.candidate.structured_data)
         snapshot = matching_input(record)
-    payload = _mock_evaluation(snapshot)
+    payload = evaluation_response(snapshot)
     for dimension in payload['dimensions']:
         dimension.update(score=0, references=[])
         for criterion in dimension['criteria']:
@@ -220,7 +220,6 @@ def test_online_fault_matrix_retains_old_evaluation_and_retries(env, monkeypatch
         if failure in {'401', '429'}: return httpx.Response(int(failure), request=httpx.Request('POST', url))
         return httpx.Response(200, json={'choices': [{'message': {'content': 'bad json' if failure == 'json' else '{}'}}]}, request=httpx.Request('POST', url))
     monkeypatch.setattr('app.ai.client.httpx.post', request)
-    monkeypatch.setattr('app.ai.service._mock_evaluation', lambda *a, **k: pytest.fail('在线失败不得回退 Mock'))
     failed = client.post(f'/api/applications/{record.id}/evaluate', headers=headers)
     assert failed.status_code >= 400 and len(calls) == 1
     with factory() as session:
@@ -349,33 +348,13 @@ def test_exam_failure_restart_retry_disable_and_snapshot(env, monkeypatch, tmp_p
         assert session.get(ExamDispatch, dispatch.id).snapshot == snapshot
     if outcome != 'sent':
         new = paper(client, headers, record.job_id, kind, 'docx', title='更换虚构试卷')
-        monkeypatch.setenv('SMTP_HOST', '')
-        assert post(client, headers, endpoint, resource_id=new, candidate_revision=1)['status'] == 'mocked'
+        monkeypatch.setenv('SMTP_SSL', 'true')
+        assert post(client, headers, endpoint, resource_id=new, candidate_revision=1)['status'] == 'sent'
         with factory() as session:
             assert session.scalar(select(func.count(ExamDispatch.id))) == 2
             assert session.get(ExamDispatch, dispatch.id).snapshot == snapshot
         post(client, headers, f'/api/applications/{record.id}/exams/decision', kind=kind, resource_id=new,
              result='passed', note='HR 核实', version=0 if kind == 'assessment' else 1)
-
-
-@pytest.mark.parametrize('failure', ['timeout', 'refused'])
-def test_meeting_failure_is_traced_and_same_invite_can_retry(env, monkeypatch, failure):
-    client, headers, factory = env
-    with factory() as session: record = application(session)
-    enter_interview(client, headers, record.id)
-    schedule = post(client, headers, f'/api/applications/{record.id}/schedule')
-    original = main.create_mock_tencent_meeting
-    def failing(**kwargs): raise (TimeoutError if failure == 'timeout' else ValueError)('synthetic meeting failure')
-    monkeypatch.setattr(main, 'create_mock_tencent_meeting', failing)
-    response = client.post(schedule['booking_url']+'/confirm', data={'slot_id': schedule['slots'][0]['id']})
-    assert response.status_code == 503
-    with factory() as session:
-        interview = session.get(Interview, schedule['interview_id'])
-        assert interview.confirmed_start_at is None and interview.booking_token
-        assert interview.meeting_status == 'mock_failed'
-        assert session.scalar(select(AuditLog).where(AuditLog.action == 'interview.meeting_failed'))
-    monkeypatch.setattr(main, 'create_mock_tencent_meeting', original)
-    assert client.post(schedule['booking_url']+'/confirm', data={'slot_id': schedule['slots'][0]['id']}).status_code == 200
 
 
 @pytest.mark.parametrize('failure', ['timeout', 'refused'])
@@ -423,18 +402,18 @@ def test_wecom_transport_errors_do_not_expose_webhook_key(monkeypatch, failure):
         assert result['response']['status_code'] == 500
 
 
-def login(client, username):
-    token = re.search(r'name="csrf_token" value="([^"]+)"', client.get('/register').text)[1]
-    assert client.post('/register', data={'username': username, 'password': 'password123', 'csrf_token': token}).status_code == 200
+def login(client, username, factory):
+    from tests.workflow_support import provision_account
+    provision_account(factory, username, "workflow-password")
     token = re.search(r'name="csrf_token" value="([^"]+)"', client.get('/login').text)[1]
-    response = client.post('/login', data={'username': username, 'password': 'password123', 'csrf_token': token})
+    response = client.post('/login', data={'username': username, 'password': 'workflow-password', 'csrf_token': token})
     return {'X-CSRF-Token': re.search(r'name="csrf-token" content="([^"]+)"', response.text)[1]}
 
 
 def test_both_hr_users_all_business_audit_actions(env):
     first, headers, factory = env
     with TestClient(main.app) as second:
-        second_headers = login(second, 'second-hr')
+        second_headers = login(second, 'second-hr', factory)
         for client, csrf, name in [(first, headers, 'demo-hr'), (second, second_headers, 'second-hr')]:
             with factory.begin() as session:
                 user = session.scalar(select(User).where(User.normalized_username == name))
@@ -490,7 +469,7 @@ def test_every_internal_route_auth_and_csrf_no_writes(env):
             assert client.post(path).status_code == 403, path
             assert client.post(path, headers={'X-CSRF-Token': 'forged'}).status_code == 403, path
     for path in ['/settings', '/settings/wecom', '/settings/llm/clear']:
-        assert client.post(path, data={'provider': 'mock', 'csrf_token': 'forged'}).status_code == 403
+        assert client.post(path, data={'provider': 'openai_compatible', 'csrf_token': 'forged'}).status_code == 403
     assert snapshot() == before
     post(client, headers, f'/api/applications/{record.id}/decision', status='on_hold', reason='合法 CSRF')
 
@@ -696,9 +675,9 @@ def test_exam_same_resource_definite_failure_retry(env, monkeypatch, kind):
     monkeypatch.setattr(offers.smtplib, 'SMTP', lambda *a, **k: (_ for _ in ()).throw(ConnectionRefusedError('synthetic')))
     first = post(client, headers, endpoint, resource_id=rid, candidate_revision=1)
     assert first['status'] == 'failed'
-    monkeypatch.setenv('SMTP_HOST', '')
+    monkeypatch.setenv('SMTP_SSL', 'true')
     second = post(client, headers, endpoint, resource_id=rid, candidate_revision=1)
-    assert second['status'] == 'mocked' and second['notification_id'] != first['notification_id']
+    assert second['status'] == 'sent' and second['notification_id'] != first['notification_id']
     assert post(client, headers, endpoint, resource_id=rid, candidate_revision=1)['notification_id'] == second['notification_id']
     with factory() as session:
         assert session.scalar(select(func.count(ExamDispatch.id))) == 1
@@ -787,7 +766,7 @@ def test_s05_from_import_repeat_source_manual_facts_and_reassessment(env, target
 def test_s04_from_import_model_invite_mail_recovery_and_restart(env, monkeypatch, tmp_path):
     client, headers, factory = env
     record = import_sample(env, 4)
-    with factory() as session: payload = _mock_evaluation(matching_input(session.get(Application, record.id)))
+    with factory() as session: payload = evaluation_response(matching_input(session.get(Application, record.id)))
     for dimension in payload['dimensions']:
         for criterion in dimension['criteria']:
             criterion.update(score=0, status='unknown', references=[])
@@ -796,7 +775,7 @@ def test_s04_from_import_model_invite_mail_recovery_and_restart(env, monkeypatch
     assert client.post(f'/api/applications/{record.id}/evaluate', headers=headers).status_code >= 400
     monkeypatch.setattr('app.ai.client.httpx.post', lambda url, **kwargs: httpx.Response(200, json={'choices': [{'message': {'content': json.dumps(payload)}}]}, request=httpx.Request('POST', url)))
     post(client, headers, f'/api/applications/{record.id}/evaluate')
-    monkeypatch.setenv('LLM_PROVIDER', 'mock')
+    monkeypatch.setenv('LLM_PROVIDER', 'openai_compatible')
     enter_interview(client, headers, record.id)
     first = post(client, headers, f'/api/applications/{record.id}/schedule')
     with factory() as session:

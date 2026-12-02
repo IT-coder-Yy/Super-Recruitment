@@ -4,9 +4,9 @@ import json
 
 import pytest
 
-from app.ai.client import LLMClient
 from app.ai.prompts import build_scoring_contract, EVALUATION_VERSION
-from app.ai.service import AIService, _mock_evaluation, _normalize_evaluation
+from app.ai.service import AIService, _normalize_evaluation
+from tests.workflow_support import evaluation_response
 from app.services.imports import build_rule_parse
 
 
@@ -15,7 +15,7 @@ def fixture_data():
 
 
 def normalized(data):
-    return _normalize_evaluation(_mock_evaluation(data), data)
+    return _normalize_evaluation(evaluation_response(data), data)
 
 
 def test_jd_applicability_and_missing_candidate_evidence_are_different():
@@ -33,7 +33,7 @@ def test_jd_applicability_and_missing_candidate_evidence_are_different():
 
 
 def test_one_missing_requirement_does_not_zero_the_whole_dimension():
-    data = fixture_data(); payload = _mock_evaluation(data)
+    data = fixture_data(); payload = evaluation_response(data)
     entries = payload['dimensions'][0]['criteria']
     entries[0].update(score=30, status='self_report')
     entries[1].update(score=0, status='unknown')
@@ -44,7 +44,7 @@ def test_one_missing_requirement_does_not_zero_the_whole_dimension():
 
 @pytest.mark.parametrize('bad_score', [10, 60, 85])
 def test_unapproved_score_anchors_are_rejected(bad_score):
-    data = fixture_data(); payload = _mock_evaluation(data)
+    data = fixture_data(); payload = evaluation_response(data)
     payload['dimensions'][0]['criteria'][0].update(score=bad_score, status='implemented')
     with pytest.raises(ValueError, match='档位'):
         _normalize_evaluation(payload, data)
@@ -52,7 +52,7 @@ def test_unapproved_score_anchors_are_rejected(bad_score):
 
 @pytest.mark.parametrize('metric,accepted', [('延迟降低40%', True), ('无量化指标', False), ('实习3个月', False), ('Python3.12', False)])
 def test_100_requires_implementation_verification_and_quantified_result(metric, accepted):
-    data = fixture_data(); payload = _mock_evaluation(data)
+    data = fixture_data(); payload = evaluation_response(data)
     entry = payload['dimensions'][0]['criteria'][0]
     entry.update(score=100, status='quantified', implementation_evidence='本人实现接口',
                  verification_evidence='回归验证', metric_evidence=metric,
@@ -69,10 +69,14 @@ def test_100_requires_implementation_verification_and_quantified_result(metric, 
 
 def test_course_project_can_support_required_practice_without_employer_bonus():
     data = build_rule_parse('项目：本人使用Python开发接口', jd_text='要求：Python开发经验')
-    course = normalized(data)
+    reply = evaluation_response(data)
+    practice = next(item for item in reply["dimensions"] if item["name"] == "relevant_experience")
+    for row in practice["criteria"]:
+        row.update(score=70, status="implemented", resume_evidence="本人使用Python开发接口", implementation_evidence="本人使用Python开发接口")
+    course = _normalize_evaluation(reply, data)
     changed = deepcopy(data)
     changed['candidate']['internship_experience'] = changed['candidate']['project_experience']
-    assert normalized(changed)['total_score'] == course['total_score']
+    assert _normalize_evaluation(reply, changed)['total_score'] == course['total_score']
     experience = next(item for item in course['dimensions'] if item['name'] == 'relevant_experience')
     assert experience['score'] == 70
 
@@ -92,7 +96,7 @@ def test_attendance_and_unknown_start_date_never_change_total():
 
 
 def test_model_cannot_drop_unknown_jd_clause_or_set_its_own_weights():
-    data = fixture_data(); payload = _mock_evaluation(data)
+    data = fixture_data(); payload = evaluation_response(data)
     baseline = _normalize_evaluation(payload, data)
     payload['dimensions'][0].update(weight=0, applicable=False, score=100)
     assert _normalize_evaluation(payload, data)['total_score'] == baseline['total_score']
@@ -116,7 +120,7 @@ def test_explicit_start_date_is_separate_from_score(text, status):
 def test_empty_technical_jd_cannot_produce_a_comparable_score():
     data = build_rule_parse('技能：Python', jd_text='每周四天')
     with pytest.raises(ValueError, match='JD未提供'):
-        AIService(LLMClient(provider='mock')).evaluate_candidate(data)
+        _normalize_evaluation(evaluation_response(data), data)
 
 
 def test_model_or_candidate_cannot_claim_hr_verified():
@@ -139,9 +143,9 @@ def test_personal_contribution_in_unrelated_project_does_not_satisfy_target_job(
 def test_direct_online_service_also_requires_each_positive_claim_reference():
     data = fixture_data()
     class Stub:
-        def generate_json(self, *, messages, fallback, validator):
+        def generate_json(self, *, messages, validator):
             assert 'candidate:skills' in messages[-1]['content']
-            payload = fallback()
+            payload = evaluation_response(data)
             for dimension in payload['dimensions']:
                 for criterion in dimension['criteria']:
                     criterion['references'] = []
@@ -169,7 +173,7 @@ def test_conflicting_start_dates_remain_unknown_even_with_structured_date():
 @pytest.mark.parametrize('quote', ['团队共处理1000次请求', '1000次'])
 @pytest.mark.parametrize('separator', ['；', '，', ','])
 def test_team_metric_cannot_become_personal_result_by_shortening_reference(quote, separator):
-    data = fixture_data(); payload = _mock_evaluation(data)
+    data = fixture_data(); payload = evaluation_response(data)
     data['evidence_catalog'] = {'project:1': f'本人实现接口并回归验证{separator}团队共处理1000次请求'}
     entry = payload['dimensions'][0]['criteria'][0]
     entry.update(score=100, status='quantified', implementation_evidence='本人实现接口',
@@ -179,32 +183,10 @@ def test_team_metric_cannot_become_personal_result_by_shortening_reference(quote
         _normalize_evaluation(payload, data)
 
 
-def test_mock_references_point_to_catalog_and_keep_confirmed_skills_priority():
-    data = fixture_data()
-    data['candidate']['skills'] = ['Java']
-    data['job']['raw_jd'] = '要求：Java'
-    data['evidence_catalog'] = {'source:1:line:1': '技能：Python、SQL', 'facts:2:skills': '["Java"]'}
-    result = AIService(LLMClient(provider='mock')).evaluate_candidate(data)
-    criterion = result['dimensions'][0]['criteria'][0]
-    assert criterion['score'] == 30
-    assert criterion['references'] == [{'id': 'facts:2:skills', 'quote': 'Java'}]
-
-
-def test_direct_mock_can_reference_implementation_without_inventing_quotes():
-    data = fixture_data()
-    result = AIService(LLMClient(provider='mock')).evaluate_candidate(data)
-    implemented = next(c for dim in result['dimensions'] for c in dim['criteria'] if c['score'] == 70)
-    assert implemented['references']
-    reference = implemented['references'][0]
-    assert reference['id'].startswith('candidate:')
-    assert reference['quote'] in json.dumps(data['candidate'][reference['id'].split(':', 1)[1]], ensure_ascii=False)
-    assert reference['quote'] == implemented['implementation_evidence']
-
-
 def test_irrelevant_model_entries_cannot_change_scores_or_attendance():
     data = fixture_data()
     data['chat'] = {'summary': '每周四天'}
-    raw = _mock_evaluation(data)
+    raw = evaluation_response(data)
     baseline = _normalize_evaluation(raw, data)
     for dim in raw['dimensions'][2:]:
         dim.update(criteria=[{'id': 'invented', 'score': 100, 'status': 'quantified', 'references': [{'id':'fake', 'quote':'fake'}]}],
@@ -220,7 +202,7 @@ def test_irrelevant_model_entries_cannot_change_scores_or_attendance():
 
 @pytest.mark.parametrize('field', ['implementation_evidence', 'verification_evidence', 'metric_evidence'])
 def test_scored_evidence_cannot_be_stitched_across_separate_quotes(field):
-    data = fixture_data(); raw = _mock_evaluation(data)
+    data = fixture_data(); raw = evaluation_response(data)
     entry = raw['dimensions'][0]['criteria'][0]
     entry.update(score=100, status='quantified', implementation_evidence='本人实现接口',
                  verification_evidence='回归验证', metric_evidence='降低40%',

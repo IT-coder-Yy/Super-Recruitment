@@ -24,10 +24,10 @@ from app.config import (
     clear_llm_api_key,
     ensure_runtime_dirs,
     get_setting,
-    demo_enabled,
     session_secret,
     public_integration_settings,
     public_llm_settings,
+    llm_provider,
     reload_env,
     save_app_setting,
     save_llm_settings,
@@ -41,8 +41,7 @@ ensure_runtime_dirs()
 reload_env(override=False)
 SESSION_SECRET = session_secret()
 
-from app.adapters.meeting import create_mock_tencent_meeting
-from app.adapters.tencent_meeting import MeetingError
+from app.adapters.tencent_meeting import MeetingError, TencentMeetingAdapter
 from app.services import meetings
 from app.ai.service import AIService
 from app.ai.prompts import EVALUATION_VERSION
@@ -73,10 +72,9 @@ from app.models import (
     User,
 )
 from app.schemas import EvaluationCreate, EvaluationDimension, InterviewCreate, InterviewSlotCreate
-from app.seed import seed_database
 from app.workbench import appointment_time, build_workbench_context
 from app.interview_calendar import build_interview_calendar
-from app.services.auth import current_actor, current_user_id, hash_password, normalize_username, verify_password
+from app.services.auth import current_actor, current_user_id, normalize_username, verify_password
 from app.ownership import AccountAccessDenied, account_scope
 from app.services.candidates import normalize_name, normalize_phone, revise_candidate
 from app.services.exporter import export_recruitment_csv, export_recruitment_xlsx
@@ -94,6 +92,7 @@ from app.services.imports import (
 from app.services.offers import (
     authorize_handover_resend,
     approve_offer,
+    offer_reply_status,
     save_offer_terms,
     return_offer,
     missing_offer_terms,
@@ -152,14 +151,13 @@ async def lifespan(application):
 
 app = FastAPI(
     lifespan=lifespan,
-    title="AI 招聘自动化 Demo",
+    title="AI 招聘自动化",
     description="低成本、本地运行、人工审批优先的 AI 招聘工作流。",
     version="1.0.0",
 )
 app.mount("/static", StaticFiles(directory=ROOT_DIR / "app" / "static"), name="static")
 templates = Jinja2Templates(directory=ROOT_DIR / "app" / "templates")
 templates.env.filters["appointment_time"] = appointment_time
-templates.env.globals["demo_enabled"] = demo_enabled
 
 PUBLIC_EXACT_PATHS = {"/health", "/login", "/register", "/favicon.ico"}
 PUBLIC_PATH_PREFIXES = ("/static/", "/schedule/", "/offer/")
@@ -223,17 +221,12 @@ def _followup_scope(application_ids):
 
 def startup() -> None:
     init_db()
-    is_demo = demo_enabled()
-    if is_demo:
-        from app.seed import initialize_demo
-        initialize_demo(SessionLocal)
     with account_scope(None), session_scope(SessionLocal) as session:
-        if not is_demo:
-            demo_user = session.scalar(select(User).where(User.normalized_username == "demo-admin"))
-            if demo_user and demo_user.is_active and verify_password("demo123456", demo_user.password_hash):
-                demo_user.is_active = False
-                session.add(AuditLog(owner_user_id=demo_user.id, actor="系统启动", action="account.default_password_disabled",
-                                     entity_type="user", entity_id=demo_user.id))
+        demo_user = session.scalar(select(User).where(User.normalized_username == "demo-admin"))
+        if demo_user and demo_user.is_active and verify_password("demo123456", demo_user.password_hash):
+            demo_user.is_active = False
+            session.add(AuditLog(owner_user_id=demo_user.id, actor="系统启动", action="account.default_password_disabled",
+                                 entity_type="user", entity_id=demo_user.id))
         user_ids = session.scalars(select(User.id)).all()
     for user_id in user_ids:
         with account_scope(user_id), session_scope(SessionLocal) as session:
@@ -412,6 +405,7 @@ def _application_row(application: Application) -> dict[str, Any]:
         "interview_id": interview.id if interview else None,
         "interview_time": interview.confirmed_start_at if interview else None,
         "meeting_url": interview.meeting_url if interview else None,
+        "meeting_status": interview.meeting_status if interview else None,
         "updated_at": application.updated_at,
         "created_at": application.created_at,
     }
@@ -588,7 +582,7 @@ def _dashboard_data(session: Session, recruitment_type: str = "all") -> dict[str
     later_stages = {"interview_pending", "scheduling", "interview_confirmed", "interviewed", "feedback_pending", "next_round", "offer_pending", "offer_sent", "offer_accepted", "offer_declined", "onboarding", "joined", "onboarding_withdrawn"}
     for kind in ("assessment", "written"):
         sent = {d.application_id for d in session.scalars(select(ExamDispatch).where(ExamDispatch.kind == kind, ExamDispatch.application_id.in_(application_ids)))
-                if (n := exams.dispatch_notification(session, d.id)) and n.status in exams.DELIVERED}
+                if (n := exams.dispatch_notification(session, d.id)) and n.status == NotificationStatus.SENT}
         exam_counts[kind] = {
             "sent": len(sent),
             **{result: sum(row["exam_decisions"].get(kind, {}).get("result") == result for row in rows) for result in ("passed", "failed", "skipped")},
@@ -734,7 +728,6 @@ def login_page(request: Request):
         request=request,
         name="login.html",
         context={
-            "registered": request.query_params.get("registered") == "1",
             "csrf_token": _csrf_token(request),
         },
     )
@@ -756,7 +749,6 @@ def login(
             context={
                 "error": "登录尝试过多，请稍后再试",
                 "username": username.strip(),
-                "registered": False,
                 "csrf_token": _csrf_token(request),
             },
             status_code=429,
@@ -774,7 +766,6 @@ def login(
             context={
                 "error": "用户名或密码错误",
                 "username": username.strip(),
-                "registered": False,
                 "csrf_token": _csrf_token(request),
             },
             status_code=401,
@@ -787,89 +778,9 @@ def login(
     return RedirectResponse("/", status_code=303)
 
 
-@app.get("/register")
-def register_page(request: Request):
-    if not demo_enabled():
-        raise HTTPException(403, "当前部署由管理员创建账号，未开放自由注册")
-    if request.session.get("user_id"):
-        return RedirectResponse("/", status_code=303)
-    return templates.TemplateResponse(
-        request=request,
-        name="register.html",
-        context={"csrf_token": _csrf_token(request)},
-    )
-
-
-@app.post("/register")
-def register(
-    request: Request,
-    username: str = Form(...),
-    password: str = Form(...),
-    csrf_token: str = Form(""),
-    session: Session = Depends(get_db),
-):
-    if not demo_enabled():
-        raise HTTPException(403, "当前部署由管理员创建账号，未开放自由注册")
-    _ensure_csrf_form(request, csrf_token)
-    display_username = username.strip()
-    normalized_username = normalize_username(username)
-    error = None
-    if len(display_username) < 3:
-        error = "用户名至少需要 3 个字符"
-    elif len(display_username) > 100:
-        error = "用户名不能超过 100 个字符"
-    elif len(password) < 6:
-        error = "密码至少需要 6 个字符"
-
-    if error:
-        return templates.TemplateResponse(
-            request=request,
-            name="register.html",
-            context={
-                "error": error,
-                "username": display_username,
-                "csrf_token": _csrf_token(request),
-            },
-            status_code=422,
-        )
-
-    existing_user = session.scalar(
-        select(User).where(User.normalized_username == normalized_username)
-    )
-    if existing_user is not None:
-        return templates.TemplateResponse(
-            request=request,
-            name="register.html",
-            context={
-                "error": "该用户名已被注册",
-                "username": display_username,
-                "csrf_token": _csrf_token(request),
-            },
-            status_code=409,
-        )
-
-    session.add(
-        User(
-            username=display_username,
-            normalized_username=normalized_username,
-            password_hash=hash_password(password),
-        )
-    )
-    try:
-        session.commit()
-    except IntegrityError:
-        session.rollback()
-        return templates.TemplateResponse(
-            request=request,
-            name="register.html",
-            context={
-                "error": "该用户名已被注册",
-                "username": display_username,
-                "csrf_token": _csrf_token(request),
-            },
-            status_code=409,
-        )
-    return RedirectResponse("/login?registered=1", status_code=303)
+@app.api_route("/register", methods=["GET", "POST"], include_in_schema=False)
+def registration_closed():
+    raise HTTPException(403, "当前部署由管理员创建账号，未开放自由注册")
 
 
 @app.post("/logout")
@@ -912,7 +823,7 @@ def _clear_login_failures(request: Request, username: str) -> None:
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "mode": get_setting("LLM_PROVIDER", "mock")}
+    return {"status": "ok", "mode": llm_provider()}
 
 
 @app.get("/")
@@ -1152,13 +1063,6 @@ def import_page(request: Request, session: Session = Depends(get_db)):
     )
 
 
-@app.get("/mock-platform")
-def mock_platform_page(request: Request, session: Session = Depends(get_db)):
-    if not demo_enabled():
-        raise HTTPException(403, "模拟招聘平台仅在显式 Demo 模式开放")
-    return _render(request, session, "mock_platform.html", "mock_platform")
-
-
 @app.get("/evaluations")
 def evaluations_page(request: Request, session: Session = Depends(get_db)):
     rows = [
@@ -1245,7 +1149,8 @@ def notifications_page(request: Request, before_id: int | None = None, session: 
         older_id=notifications[200][0].id if len(notifications) > 200 else None,
         exports=exports,
         smtp_sender=smtp_settings(request.state.current_user["id"])["SMTP_FROM"],
-        latest_mail_ids=set(session.scalars(select(func.max(Notification.id)).where(Notification.channel == "email")
+        latest_mail_ids=set(session.scalars(select(func.max(Notification.id)).where(
+            Notification.channel == "email", Notification.status != NotificationStatus.MOCKED)
             .group_by(Notification.target_type, Notification.target_id, Notification.template))),
     )
 
@@ -1382,7 +1287,7 @@ def save_llm_settings_api(
 @app.post("/api/settings/llm/clear")
 def clear_llm_settings_api(session: Session = Depends(get_db)) -> dict[str, Any]:
     settings = _clear_llm_settings(session)
-    return {"ok": True, "message": "API Key 已清空，当前回退 Mock 模式", **settings}
+    return {"ok": True, "message": "API Key 已清空，在线评估已停用", **settings}
 
 
 @app.post("/api/settings/llm/clear-key")
@@ -1397,7 +1302,7 @@ def _clear_llm_settings(session: Session) -> dict[str, Any]:
         actor="本地管理员",
         action="settings.llm_api_key_cleared",
         entity_type="settings",
-        after_data={"provider": "mock", "api_key_configured": False},
+        after_data={"provider": "disabled", "api_key_configured": False},
     )
     session.commit()
     return public_llm_settings()
@@ -1411,7 +1316,7 @@ def _save_settings(
     session: Session,
 ) -> dict[str, Any]:
     normalized_provider = provider.strip().lower()
-    if normalized_provider not in {"mock", "openai_compatible", "openai-compatible", "openai"}:
+    if normalized_provider not in {"disabled", "openai_compatible", "openai-compatible", "openai", "compatible"}:
         raise HTTPException(422, "不支持的模型提供方")
     save_llm_settings(
         provider=normalized_provider,
@@ -1433,25 +1338,6 @@ def _save_settings(
     )
     session.commit()
     return public_llm_settings()
-
-
-def _capture_mock_recruitment_data(session: Session) -> dict[str, Any]:
-    if not demo_enabled():
-        raise HTTPException(403, "模拟采集仅在显式 Demo 模式开放")
-    summary = seed_database(session)
-    session.commit()
-    return {
-        "ok": True,
-        "message": "虚构候选人简历、初步聊天和岗位 JD 已采集",
-        "candidate_count": session.scalar(select(func.count(Candidate.id))) or 0,
-        "application_count": session.scalar(select(func.count(Application.id))) or 0,
-        **summary,
-    }
-
-
-@app.post("/api/import/mock")
-def import_mock(session: Session = Depends(get_db)) -> dict[str, Any]:
-    return _capture_mock_recruitment_data(session)
 
 
 @app.post("/api/import/files")
@@ -1594,11 +1480,6 @@ def reject_import_task_api(
     except ValueError as exc:
         session.rollback()
         raise HTTPException(422, str(exc)) from exc
-
-
-@app.post("/api/connectors/mock/capture")
-def capture_mock_connector(session: Session = Depends(get_db)) -> dict[str, Any]:
-    return _capture_mock_recruitment_data(session)
 
 
 @app.get("/api/candidates")
@@ -1901,6 +1782,7 @@ def send_interview_invite_api(
         raise HTTPException(422, "候选人邮箱缺失，请先在候选人详情补充邮箱")
     booking_url = public_url(f"/schedule/{interview.booking_token}")
     try:
+        TencentMeetingAdapter()  # 在发出预约链接前校验建会配置。
         result = send_email_notification(
             session,
             recipient=candidate.email,
@@ -1918,11 +1800,11 @@ def send_interview_invite_api(
     except ValueError as exc:
         session.rollback()
         raise HTTPException(409, str(exc)) from exc
-    if result.status in {NotificationStatus.SENT, NotificationStatus.MOCKED}:
+    if result.status == NotificationStatus.SENT:
         notify_internal(
             session,
             title="面试预约链接已生成",
-            content=f"{candidate.name or '候选人'} 的预约链接已发送/记录：{booking_url}",
+            content=f"{candidate.name or '候选人'} 的预约链接已发送：{booking_url}",
             target_type="interview",
             target_id=interview.id,
             dedupe_template=f"interview_invite_{result.id}",
@@ -1930,7 +1812,7 @@ def send_interview_invite_api(
     write_audit_log(
         session,
         actor="排期Agent",
-        action="interview.invite_sent",
+        action="interview.invite_sent" if result.status == NotificationStatus.SENT else "interview.invite_attempted",
         entity_type="interview",
         entity_id=interview.id,
         after_data={
@@ -2066,7 +1948,7 @@ def public_offer_page(token: str, request: Request, session: Session = Depends(g
     return templates.TemplateResponse(
         request=request,
         name="offer_public.html",
-        context={"offer": offer, "token": token},
+        context={"offer": offer, "token": token, "public_status": (offer_reply_status(session, offer) or offer.status).value},
     )
 
 
@@ -2126,28 +2008,6 @@ def onboarding_api(request: Request, session: Session = Depends(get_db)) -> list
         }
         for task in tasks
     ]
-
-
-@app.post("/api/sync/tencent-docs")
-def sync_tencent_docs_api(request: Request, session: Session = Depends(get_db)) -> dict[str, Any]:
-    rows = _export_rows(session, _recruitment_type(request))
-    run = record_export_run(
-        session,
-        export_type="tencent_docs",
-        status=ExportRunStatus.MOCKED,
-        row_count=len(rows),
-        sync_target="腾讯文档 Mock",
-        message="未配置腾讯文档开放能力，已保留 XLSX/CSV 稳定出口。",
-    )
-    notify_internal(
-        session,
-        title="腾讯文档同步 Mock",
-        content=f"已生成腾讯文档兼容数据视图，共 {len(rows)} 条记录；真实同步待接入。",
-        target_type="export_run",
-        target_id=run.id,
-    )
-    session.commit()
-    return {"ok": True, "run_id": run.id, "status": run.status.value, "message": run.message}
 
 
 @app.get("/schedule/{token}")
@@ -2226,44 +2086,14 @@ def confirm_booking(
         ):
             raise HTTPException(409, "该时段刚被占用，请重新选择")
 
-    provider = get_setting("MEETING_PROVIDER", "mock")
-    if provider == "tencent_mcp":
-        try:
-            meetings.create_real_booking(session, interview, slot)
-        except MeetingError as exc:
-            raise HTTPException(503, str(exc)) from None
-        except ValueError as exc:
-            raise HTTPException(409, str(exc)) from None
-        return templates.TemplateResponse(request=request, name="booking_success.html",
-            context={"meeting_url": interview.meeting_url})
-    if provider != "mock":
-        raise HTTPException(503, "会议提供方配置无效，请联系管理员")
-
     try:
-        meeting = create_mock_tencent_meeting(
-            title=f"{interview.application.job.title}面试",
-            start_at=slot.start_at,
-            end_at=slot.end_at,
-            participants=interview.interviewers or [],
-            idempotency_key=f"interview-{interview.id}-{slot.id}",
-        )
-        meeting_url = meeting["join_url"]
-        if not meeting_url:
-            raise ValueError("Mock 会议缺少链接")
-    except Exception as exc:
-        interview.meeting_status = "mock_failed"
-        write_audit_log(session, actor="会议程序", action="interview.meeting_failed", entity_type="interview", entity_id=interview.id,
-                        details={"mode": "mock", "error_type": type(exc).__name__})
-        session.commit()
-        raise HTTPException(503, "Mock 会议创建失败，预约尚未确认，请稍后使用本链接重试") from exc
-
-    meetings.complete_booking(session, interview, slot, meeting_url, mode="mock")
-    session.commit()
-    return templates.TemplateResponse(
-        request=request,
-        name="booking_success.html",
-        context={},
-    )
+        meetings.create_real_booking(session, interview, slot)
+    except MeetingError as exc:
+        raise HTTPException(503, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    return templates.TemplateResponse(request=request, name="booking_success.html",
+        context={"meeting_url": interview.meeting_url})
 
 
 @app.get("/api/follow-ups")
@@ -2538,8 +2368,8 @@ def decide_exam_api(application_id: int, kind: str = Form(...), result: str = Fo
 
 def notification_result(notification: Notification) -> dict:
     channel = "内部通知" if notification.channel == "wecom" else "邮件"
-    return {"ok": notification.status in exams.DELIVERED, "notification_id": notification.id, "status": notification.status.value,
-            "message": {"mocked": f"已生成 Mock {channel}记录（未真实发送）", "sent": f"{channel}已发送", "failed": f"{channel}发送失败，可检查配置后重试",
+    return {"ok": notification.status == NotificationStatus.SENT, "notification_id": notification.id, "status": notification.status.value,
+            "message": {"mocked": f"历史模拟{channel}记录，未实际发送", "sent": f"{channel}已发送", "failed": f"{channel}发送失败，可检查配置后重试",
                         "sending": "发送处理中，请勿重复提交", "unknown": "送达结果未知，请先在通知中心核实"}.get(notification.status.value, notification.status.value)}
 
 

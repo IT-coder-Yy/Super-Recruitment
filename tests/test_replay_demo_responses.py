@@ -5,7 +5,8 @@ import json
 import pytest
 
 from app.ai.prompts import PROMPT_VERSION, EVALUATION_VERSION, build_evaluation_messages
-from app.ai.service import _mock_evaluation, AIService
+from app.ai.service import AIService
+from tests.workflow_support import evaluation_response
 from app.services.imports import build_rule_parse
 from app.services.redaction import redact_data
 from scripts.replay_demo_responses import replay_results
@@ -16,7 +17,7 @@ def recording():
     text = '技能：Python\n项目：本人使用Python实现接口'
     data = build_rule_parse(text, jd_text='要求：Python；说明本人负责的实现；每周四天')
     data['evidence_catalog'] = {'source:1': text}
-    raw = _mock_evaluation(data)
+    raw = evaluation_response(data)
     raw['evaluation_version'] = '2.0-r1-r5'
     raw['dimensions'][-1]['criteria'] = [{'id':'communication_intent:1','score':0,'status':'self_report'}]
     source = {'scoring_rules': '2.0-r1-r5', 'results': [{'sample_id':'sample','job_id':'role','model':'recorded-model','input_snapshot':data,

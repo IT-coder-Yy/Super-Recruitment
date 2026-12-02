@@ -39,19 +39,19 @@ def occupied_intervals(session: Session, *, exclude_id: int | None = None) -> li
     return intervals
 
 
-def complete_booking(session: Session, interview: Interview, slot: InterviewSlot, url: str, *, mode: str):
+def complete_booking(session: Session, interview: Interview, slot: InterviewSlot, url: str):
     for item in interview.slots:
         item.status = InterviewSlotStatus.CONFIRMED if item.id == slot.id else InterviewSlotStatus.RELEASED
     interview.confirmed_start_at, interview.confirmed_end_at = slot.start_at, slot.end_at
     interview.status, interview.meeting_url = InterviewStatus.CONFIRMED, url
-    interview.meeting_status = "real_created" if mode == "real" else "mock_created"
-    interview.calendar_status = "local_created" if mode == "real" else "demo_created"
+    interview.meeting_status = "real_created"
+    interview.calendar_status = "local_created"
     interview.booking_token = None
     if interview.application.status == ApplicationStatus.SCHEDULING:
         transition_application(session, interview.application_id, ApplicationStatus.INTERVIEW_CONFIRMED,
                                actor="候选人预约")
     write_audit_log(session, actor="候选人", action="interview.confirmed", entity_type="interview",
-                    entity_id=interview.id, after_data={"start_at": slot.start_at.isoformat(), "meeting_mode": mode})
+                    entity_id=interview.id, after_data={"start_at": slot.start_at.isoformat(), "meeting_mode": "real"})
 
 
 def _audit(session, interview, action, **details):
@@ -136,7 +136,7 @@ def _accept_result(session, interview_id, snapshot, result, *, remember_id=False
     if slot is None or slot.interview_id != interview.id or interview.application.status != ApplicationStatus.SCHEDULING:
         raise ValueError("预约资料已变化，请人工核实")
     interview.meeting_id = meeting_id
-    complete_booking(session, interview, slot, url, mode="real")
+    complete_booking(session, interview, slot, url)
     _audit(session, interview, "confirmed", meeting_id=meeting_id)
     session.commit()
     return interview

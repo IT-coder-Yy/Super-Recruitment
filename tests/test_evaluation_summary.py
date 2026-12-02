@@ -3,14 +3,14 @@ from copy import deepcopy
 
 import pytest
 
-from app.ai.client import LLMClient
-from app.ai.service import AIService, _evaluation_summary, _mock_evaluation, _normalize_evaluation
+from app.ai.service import _evaluation_summary, _normalize_evaluation
+from tests.workflow_support import evaluation_response
 from app.services.imports import build_rule_parse
 
 
 def test_model_narrative_cannot_upgrade_self_report_or_change_scoring():
     data = build_rule_parse("技能：Python、PyTorch\n项目：训练图片分类模型", jd_text="要求：Python；说明本人负责的实现")
-    raw = _mock_evaluation(data)
+    raw = evaluation_response(data)
     original = _normalize_evaluation(raw, data)
     raw["recommendation_reason"] = "已经用Python/PyTorch完成项目并通过HR核验" * 30
     snapshot = deepcopy(raw)
@@ -29,7 +29,7 @@ def test_model_narrative_cannot_upgrade_self_report_or_change_scoring():
 def test_summary_attendance_uses_existing_verification_status(text, status):
     data = build_rule_parse("技能：Python", jd_text="要求：Python；每周四天")
     data["chat"] = {"summary": text, "summary_source": "hr_manual"}
-    result = _normalize_evaluation(_mock_evaluation(data), data)
+    result = _normalize_evaluation(evaluation_response(data), data)
     assert f"每周出勤{status}" in result["recommendation_reason"]
     assert "到岗时间未知（均不计分）" in result["recommendation_reason"]
 
@@ -46,15 +46,9 @@ def test_summary_keeps_every_evidence_status_and_excludes_inapplicable_dimension
     assert (dimensions, checks) == snapshot
 
 
-def test_mock_summary_still_discloses_uncalibrated_scores():
-    data = build_rule_parse("技能：Python", jd_text="要求：Python")
-    result = AIService(LLMClient(provider="mock")).evaluate_candidate(data)
-    assert result["recommendation_reason"].startswith("Mock未校准；条款证据：")
-
-
 def test_global_gaps_use_criterion_evidence_and_verified_attendance_only():
     data = build_rule_parse("技能：Python\n意向：每周可实习四天", jd_text="要求：Python；SQL；每周四天")
-    raw = _mock_evaluation(data)
+    raw = evaluation_response(data)
     criterion = raw["dimensions"][0]["criteria"][0]
     criterion["missing_or_conflicting"] = ["Python仅技能自述，实际使用待核实"]
     original = _normalize_evaluation(raw, data)
@@ -71,7 +65,7 @@ def test_global_gaps_use_criterion_evidence_and_verified_attendance_only():
 @pytest.mark.parametrize("applicable", [False, True])
 def test_only_inapplicable_confidence_can_be_ignored(applicable):
     data = build_rule_parse("技能：Python", jd_text="要求：Python")
-    raw = _mock_evaluation(data)
+    raw = evaluation_response(data)
     raw["dimensions"][0 if applicable else 2]["confidence"] = None
     if applicable:
         with pytest.raises(ValueError, match="confidence"):
@@ -86,7 +80,7 @@ def test_only_inapplicable_confidence_can_be_ignored(applicable):
 def test_displayed_evidence_uses_quotes_without_model_reinterpretation(has_reference):
     text = "项目：训练图片分类模型，记录验证集精度；未部署 Web 服务。"
     data = build_rule_parse(text, jd_text="要求：Python接口开发；说明本人负责的实现")
-    raw = _mock_evaluation(data)
+    raw = evaluation_response(data)
     entry = raw["dimensions"][1]["criteria"][0]
     references = [{"id": "source:1", "quote": text}] if has_reference else []
     entry.update(score=0, status="unknown", resume_evidence="未说明本人具体动作", references=references,

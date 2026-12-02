@@ -170,15 +170,7 @@
     });
   });
 
-  document.querySelectorAll("form[data-demo-submit]").forEach((form) => {
-    form.addEventListener("submit", (event) => {
-      if (form.dataset.nativeSubmit === "true") return;
-      event.preventDefault();
-      showToast("操作已提交", form.dataset.demoSubmit || "请求已进入处理队列。", "success");
-    });
-  });
-
-  document.querySelectorAll("form[action^='/api/']:not([data-demo-submit])").forEach((form) => {
+  document.querySelectorAll("form[action^='/api/']").forEach((form) => {
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       const submitButton = form.querySelector('[type="submit"]');

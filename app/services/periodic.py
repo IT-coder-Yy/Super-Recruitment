@@ -5,7 +5,7 @@ from sqlalchemy import select, update
 
 from app.models import Application, ApplicationStatus, EvaluationAttempt, FollowUpStatus, FollowUpTask, Notification, NotificationStatus, Offer, OfferStatus, OnboardingTask, OnboardingStatus, InterviewStatus, utc_now
 from app.services.followups import DEFAULT_FOLLOWUP_RULES, FollowUpRule, scan_followups
-from app.services.offers import notify_internal
+from app.services.offers import notify_internal, record_offer_delivery
 from app.services.workflow import get_or_create_follow_up, write_audit_log
 
 RULES = DEFAULT_FOLLOWUP_RULES + (
@@ -46,6 +46,13 @@ def recover_inflight(session):
     for item in session.scalars(select(Notification).where(Notification.status == NotificationStatus.SENDING)):
         item.status, item.error_message = NotificationStatus.UNKNOWN, "上次发送中断，需人工核实送达后才能重试"
         write_audit_log(session, actor="系统恢复", action="notification.interrupted", entity_type="notification", entity_id=item.id)
+    receipts = select(Notification).join(Offer, Notification.target_id == Offer.id).where(
+        Notification.channel == "email", Notification.target_type == "offer", Notification.status == NotificationStatus.SENT,
+        Offer.sent_at.is_(None),
+        Offer.status.in_((OfferStatus.APPROVED, OfferStatus.ACCEPTED, OfferStatus.DECLINED, OfferStatus.EXPIRED)),
+    ).order_by(Notification.created_at, Notification.id)
+    for mail in session.scalars(receipts):
+        record_offer_delivery(session, mail.target_id, mail, actor="系统恢复")
     session.execute(update(EvaluationAttempt).where(EvaluationAttempt.status == "running").values(status="failed", error="上次评估中断，可重新评估"))
 
 

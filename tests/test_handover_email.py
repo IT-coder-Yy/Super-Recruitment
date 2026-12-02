@@ -61,6 +61,8 @@ def handover(secure_env, monkeypatch):
             else:
                 record = application(session, ApplicationStatus.INTERVIEW_PENDING)
         if kind == "interview":
+            monkeypatch.setenv("MEETING_PROVIDER", "tencent_mcp")
+            monkeypatch.setenv("TENCENT_MEETING_TOKEN", "handover-test-token")
             booked = a.post(f"/api/applications/{record.id}/schedule", headers=ha)
             assert booked.status_code == 200, booked.text
             target_id = booked.json()["interview_id"]
@@ -85,6 +87,32 @@ def handover(secure_env, monkeypatch):
 def confirm(case, **changes):
     values = {"sender": config.smtp_settings(case["bid"])["SMTP_FROM"], "reason": "职责交接后继续处理失败邮件", **changes}
     return case["b"].post(f"/api/notifications/{case['nid']}/authorize-resend", headers=case["hb"], data=values)
+
+
+def test_handover_exam_retry_ignores_later_simulated_mail(handover):
+    case = handover("exam", transfer=False)
+    with case["factory"].begin() as session:
+        failed = session.get(Notification, case["nid"])
+        simulated = Notification(owner_user_id=case["aid"], channel="email", status=NotificationStatus.MOCKED,
+            target_type=failed.target_type, target_id=failed.target_id, template=failed.template,
+            recipient=failed.recipient, subject=failed.subject, content=failed.content,
+            provider_response={"mode": "mock", "retry_of": failed.id})
+        session.add(simulated)
+        session.flush()
+        failed.provider_response = {**failed.provider_response, "retry_id": simulated.id}
+        assign_data(session, session.get(User, case["bid"]), source=session.get(User, case["aid"]))
+    def send():
+        return case["b"].post(case["url"], headers=case["hb"], data=case["values"])
+    assert send().status_code == 409
+    assert f'/api/notifications/{case["nid"]}/authorize-resend' in case["b"].get("/notifications").text
+    assert confirm(case).status_code == 200
+    case["delivery"][0] = True
+    result = send().json()
+    assert result["status"] == "sent" and send().json()["notification_id"] == result["notification_id"]
+    assert len(case["messages"]) == 1
+    with case["factory"]() as session:
+        assert session.get(Notification, simulated.id).status == NotificationStatus.MOCKED
+        assert session.get(Notification, result["notification_id"]).provider_response["retry_of"] == failed.id
 
 
 @pytest.mark.parametrize("kind", ["offer", "exam", "interview"])

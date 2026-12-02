@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import pytest
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from app.workbench import appointment_time
-from app.config import demo_enabled
 
 
 templates = Environment(
@@ -13,7 +12,6 @@ templates = Environment(
     autoescape=select_autoescape(["html"]),
 )
 templates.filters["appointment_time"] = appointment_time
-templates.globals["demo_enabled"] = demo_enabled
 
 
 def make_offer(status="sent"):
@@ -26,9 +24,9 @@ def make_offer(status="sent"):
 
 @pytest.mark.parametrize("name,context", [
     ("login.html", {"csrf_token": "token", "registered": False}),
-    ("register.html", {"csrf_token": "token"}),
     ("booking.html", {"token": "booking-token", "slots": []}),
-    ("booking_success.html", {}),
+    ("booking_success.html", {"meeting_url": "https://meeting.tencent.com/dm/test"}),
+    ("booking_success.html", {"pending": True}),
     ("offer_public.html", {"token": "offer-token", "offer": make_offer()}),
 ])
 def test_public_pages_render_shared_theme_and_main_landmark(name, context):
@@ -42,7 +40,6 @@ def test_public_pages_render_shared_theme_and_main_landmark(name, context):
 
 @pytest.mark.parametrize("name,action,autocomplete", [
     ("login.html", "/login", "current-password"),
-    ("register.html", "/register", "new-password"),
 ])
 def test_auth_forms_preserve_csrf_credentials_and_safe_error_rendering(name, action, autocomplete):
     html = templates.get_template(name).render(

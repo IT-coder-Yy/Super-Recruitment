@@ -1078,9 +1078,9 @@ def test_upgrade_only_reopens_undelivered_active_offers(env, history):
             assert received["offer_url"] in session.get(Notification, received["notification_id"]).content
 
 
-@pytest.mark.parametrize("choice", ["accept", "decline", "return_and_reapprove"])
+@pytest.mark.parametrize("choice", ["accept", "decline", "return_and_reapprove", "expired"])
 @pytest.mark.parametrize("existing_v8", [False, True])
-def test_previously_issued_offer_link_after_upgrade(env, choice, existing_v8):
+def test_previously_issued_offer_link_after_upgrade(env, monkeypatch, choice, existing_v8):
     client, headers, factory = env
     with factory() as session:
         offer, _, _ = legacy_sent_offer(session)
@@ -1093,6 +1093,19 @@ def test_previously_issued_offer_link_after_upgrade(env, choice, existing_v8):
             change = session.scalar(select(AuditLog).where(AuditLog.action == "offer.delivery_corrected"))
             change.after_data = {"status": "approved", "application_status": "offer_pending"}
             session.commit()
+    if choice == "expired":
+        deadline = offer.expires_at.replace(tzinfo=timezone.utc)
+        monkeypatch.setattr(offers, "utc_now", lambda: deadline)
+        page = client.get(path)
+        reply = client.post(path + "/respond", data={"accepted": "true"}, follow_redirects=False)
+        with factory() as session:
+            stored = session.get(Offer, offer.id)
+            label = re.search(r"当前状态：([^<]+)", page.text)
+            assert (label and label[1], reply.status_code, stored.status) == ("已过期", 303, OfferStatus.EXPIRED)
+            assert f'action="{path}/respond"' not in page.text
+            assert stored.responded_at is None and stored.application.status == ApplicationStatus.OFFER_PENDING
+            assert session.scalar(select(func.count(AuditLog.id)).where(AuditLog.action == "offer.expired")) == 1
+        return
     if choice == "return_and_reapprove":
         post(client, headers, f"/api/offers/{offer.id}/return", version=1, reason="收回已发的链接")
         post(client, headers, f"/api/offers/{offer.id}/approve", version=1)

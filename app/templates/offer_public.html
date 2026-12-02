@@ -12,7 +12,8 @@
         <dt>报到地址</dt><dd>{{ offer.report_location or '待 HR 确认' }}</dd>
         <dt>办公地址</dt><dd>{{ offer.office_location or '待 HR 确认' }}</dd>
       </dl>
-      {% if offer.status.value == 'sent' or legacy_link_active %}
+      {% set status = public_status|default(offer.status.value) %}
+      {% if status == 'sent' %}
       <section class="public-offer-response" aria-labelledby="offer-response-title">
         <h2 id="offer-response-title">确认你的答复</h2><p>请仔细阅读录用内容。提交后如需调整，请联系 HR。</p>
         <form class="button-row" method="post" action="/offer/{{ token }}/respond" data-public-form>
@@ -22,7 +23,7 @@
       </section>
       {% else %}
       {% set offer_status_labels = {'draft': '草稿', 'pending_approval': '待审批', 'approved': '已审批', 'sent': '待答复', 'accepted': '已接受', 'declined': '已拒绝', 'expired': '已过期'} %}
-      <div class="notice" role="status"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#info"/></svg><div><strong>当前状态：{{ offer_status_labels.get(offer.status.value, offer.status.value) }}</strong><p>如需调整，请联系 HR。</p></div></div>
+      <div class="notice" role="status"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#info"/></svg><div><strong>当前状态：{{ offer_status_labels.get(status, status) }}</strong><p>如需调整，请联系 HR。</p></div></div>
       {% endif %}
     </div>
   </article>

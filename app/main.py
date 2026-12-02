@@ -92,7 +92,7 @@ from app.services.imports import (
 from app.services.offers import (
     authorize_handover_resend,
     approve_offer,
-    has_active_legacy_link,
+    offer_reply_status,
     save_offer_terms,
     return_offer,
     missing_offer_terms,
@@ -1948,7 +1948,7 @@ def public_offer_page(token: str, request: Request, session: Session = Depends(g
     return templates.TemplateResponse(
         request=request,
         name="offer_public.html",
-        context={"offer": offer, "token": token, "legacy_link_active": has_active_legacy_link(session, offer)},
+        context={"offer": offer, "token": token, "public_status": (offer_reply_status(session, offer) or offer.status).value},
     )
 
 

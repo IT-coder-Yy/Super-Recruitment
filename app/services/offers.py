@@ -318,10 +318,9 @@ def record_offer_delivery(session: Session, offer_id: int, notification: Notific
     return offer
 
 
-def has_active_legacy_link(session: Session, offer: Offer) -> bool:
+def _has_issued_legacy_link(session: Session, offer: Offer) -> bool:
     if (offer.status != OfferStatus.APPROVED or not offer.candidate_token
-            or offer.application.status != ApplicationStatus.OFFER_PENDING
-            or (offer.expires_at and _as_utc_aware(offer.expires_at) <= utc_now())):
+            or offer.application.status != ApplicationStatus.OFFER_PENDING):
         return False
     # 退回或修改条款会终止旧链接，即使 HR 随后重新审批。
     last_change = session.scalar(select(AuditLog).where(
@@ -341,6 +340,15 @@ def has_active_legacy_link(session: Session, offer: Offer) -> bool:
     return any(content.endswith(f"/offer/{offer.candidate_token}") for content in contents)
 
 
+def offer_reply_status(session: Session, offer: Offer) -> OfferStatus | None:
+    """返回已发放且尚未答复的链接在当前时刻的状态。"""
+    if offer.status != OfferStatus.SENT and not _has_issued_legacy_link(session, offer):
+        return None
+    if offer.expires_at and _as_utc_aware(offer.expires_at) <= utc_now():
+        return OfferStatus.EXPIRED
+    return OfferStatus.SENT
+
+
 def respond_offer(
     session: Session,
     token: str,
@@ -356,9 +364,10 @@ def respond_offer(
         raise ValueError("Offer 链接无效")
     if offer.status == (OfferStatus.ACCEPTED if accepted else OfferStatus.DECLINED):
         return offer
-    if offer.status != OfferStatus.SENT and not has_active_legacy_link(session, offer):
+    reply_status = offer_reply_status(session, offer)
+    if reply_status is None:
         raise ValueError("当前 Offer 状态不允许该确认")
-    if offer.expires_at and _as_utc_aware(offer.expires_at) < utc_now():
+    if reply_status == OfferStatus.EXPIRED:
         offer.status = OfferStatus.EXPIRED
         write_audit_log(
             session,

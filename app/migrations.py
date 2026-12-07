@@ -1,13 +1,16 @@
 """旧库先备份；补充账号归属并重建唯一约束，保留历史记录与关联。"""
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
 import uuid
 import json
 import hashlib
+import re
 import shutil
+import warnings
 
 from sqlalchemy import Engine, inspect, literal, select, text
 from sqlalchemy.schema import CreateTable
@@ -28,6 +31,43 @@ ADDED_COLUMNS = {
 }
 
 
+def expire_backups(engine: Engine) -> None:
+    try:
+        days = int(config.get_setting("BACKUP_RETENTION_DAYS", "7"))
+        if days < 1:
+            raise ValueError
+    except ValueError as exc:
+        raise ValueError("BACKUP_RETENTION_DAYS 必须为正整数") from exc
+    if engine.dialect.name != "sqlite" or engine.url.database in (None, ":memory:"):
+        return
+    database = Path(engine.url.database).resolve()
+    folder = database.parent / "backups"
+    if not folder.is_dir() or folder.resolve() != folder:
+        return
+    pattern = re.compile(re.escape(database.stem) + r"-(\d{8}T\d{6}Z)-[0-9a-f]{8}\.json")
+    now = datetime.now(timezone.utc)
+    for manifest in folder.glob("*.json"):
+        match = pattern.fullmatch(manifest.name)
+        if not match or manifest.resolve() != manifest:
+            continue
+        try:
+            created = datetime.strptime(match[1], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+            if (now - created).days < days:
+                continue
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            backup, assets = manifest.with_suffix(".db"), manifest.with_suffix(".files")
+            if (not isinstance(data, dict) or data.get("database") != backup.name or data.get("created_at") != match[1]
+                    or data.get("original_database") != str(database) or assets.resolve() != assets or backup.resolve() != backup):
+                continue
+            if assets.is_dir():
+                shutil.rmtree(assets)
+            backup.unlink(missing_ok=True)
+            manifest.with_suffix(".partial").unlink(missing_ok=True)
+            manifest.unlink(missing_ok=True)
+        except (OSError, ValueError) as exc:
+            warnings.warn(f"保留未能清理的备份 {manifest.name}，下次重试：{exc}", stacklevel=2)
+
+
 def backup_database(engine: Engine) -> Path | None:
     """本机维护与结构迁移共用同一份数据库、附件及运行配置备份。"""
     if engine.dialect.name != "sqlite" or engine.url.database in (None, ":memory:"):
@@ -39,23 +79,32 @@ def backup_database(engine: Engine) -> Path | None:
     folder.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     backup = folder / f"{path.stem}-{stamp}-{uuid.uuid4().hex[:8]}.db"
-    with sqlite3.connect(path) as source, sqlite3.connect(backup) as destination:
-        source.backup(destination)
     assets = backup.with_suffix(".files")
-    assets.mkdir()
-    for name, original in (("uploads", config.UPLOAD_DIR), ("runtime.env", config.ENV_FILE), ("users", config.DATA_DIR / "users")):
-        if original.is_dir():
-            shutil.copytree(original, assets / name)
-        elif original.is_file():
-            shutil.copy2(original, assets / name)
-    with sqlite3.connect(backup) as source:
+    manifest_path = backup.with_suffix(".json")
+    manifest = {"database": backup.name, "created_at": stamp, "original_database": str(path), "sha256": None}
+    # 先登记归属，使复制中断留下的数据库和附件同样能到期清理。
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    # 数据库快照与附件复制期间保持同一个写锁，避免清除操作移走快照引用的原件。
+    with closing(sqlite3.connect(path)) as guard:
+        guard.execute("BEGIN IMMEDIATE")
+        with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(backup)) as destination:
+            source.backup(destination)
+        assets.mkdir()
+        for name, original in (("uploads", config.UPLOAD_DIR), ("runtime.env", config.ENV_FILE), ("users", config.DATA_DIR / "users")):
+            if original.is_dir():
+                shutil.copytree(original, assets / name)
+            elif original.is_file():
+                shutil.copy2(original, assets / name)
+    with closing(sqlite3.connect(backup)) as source:
         tables = [row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")]
         counts = {name: source.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0] for name in tables if name.replace("_", "").isalnum()}
-    manifest = {"database": backup.name, "sha256": hashlib.sha256(backup.read_bytes()).hexdigest(),
-                "created_at": stamp, "original_database": str(path), "counts": counts,
-                "original_uploads": str(config.UPLOAD_DIR.resolve()),
-                "assets": {str(item.relative_to(assets)): hashlib.sha256(item.read_bytes()).hexdigest() for item in assets.rglob("*") if item.is_file()}}
-    backup.with_suffix(".json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    manifest.update(sha256=hashlib.sha256(backup.read_bytes()).hexdigest(), counts=counts,
+                    original_uploads=str(config.UPLOAD_DIR.resolve()),
+                    assets={str(item.relative_to(assets)): hashlib.sha256(item.read_bytes()).hexdigest() for item in assets.rglob("*") if item.is_file()})
+    staged = manifest_path.with_suffix(".partial")
+    staged.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    staged.replace(manifest_path)
+    expire_backups(engine)
     return backup
 
 

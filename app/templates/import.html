@@ -93,6 +93,11 @@
                     <button class="button button-sm" type="button" data-import-action="parse" data-task-id="{{ task.id }}">开始解析</button>
                     {% endif %}
                     <button class="button button-sm" type="button" data-import-action="view" data-task-id="{{ task.id }}">查看预览</button>
+                    {% if task.status == 'confirmed' and not task.confirmed_application_id %}
+                    <form method="post" action="/api/import/tasks/{{ task.id }}/purge">
+                      <input class="input" name="confirm" aria-label="输入 DELETE 清除遗留导入" placeholder="输入 DELETE">
+                      <button class="button button-danger" type="submit" data-confirm="永久清除这次遗留导入的原件、解析结果和关联审计快照？">清除遗留导入</button>
+                    </form>{% endif %}
                   </div>
                 </td>
               </tr>

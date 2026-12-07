@@ -181,6 +181,11 @@ class User(TimestampMixin, Base):
     can_approve_offers: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
 
 
+class PendingUploadRemoval(Base):
+    __tablename__ = "pending_upload_removals"
+    filename: Mapped[str] = mapped_column(String(255), primary_key=True)
+
+
 class Candidate(AccountOwned, TimestampMixin, Base):
     __tablename__ = "candidates"
     __table_args__ = (

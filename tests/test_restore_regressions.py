@@ -4,11 +4,75 @@ import json
 from pathlib import Path
 import shutil
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from app.services.imports import build_rule_parse, extract_text_from_file
 from scripts.restore_backup import restore
+
+
+def test_retention_uses_configured_days_and_only_our_backup_sets(tmp_path, monkeypatch):
+    from app.db import create_db_engine
+    from app.migrations import expire_backups
+    database = tmp_path / "recruitment.db"
+    engine = create_db_engine("sqlite:///" + database.as_posix())
+    folder = tmp_path / "backups"
+    folder.mkdir()
+    def backup(age, origin):
+        stamp = (datetime.now(timezone.utc) - timedelta(days=age)).strftime("%Y%m%dT%H%M%SZ")
+        db = folder / f"recruitment-{stamp}-abcdef01.db"
+        db.touch()
+        db.with_suffix(".files").mkdir()
+        db.with_suffix(".json").write_text(json.dumps({"database": db.name, "created_at": stamp,
+                                                      "original_database": str(origin)}), encoding="utf-8")
+        return db
+    expired = backup(8, database)
+    recent = backup(6, database)
+    foreign = backup(12, tmp_path / "unrelated.db")
+    monkeypatch.setenv("BACKUP_RETENTION_DAYS", "14")
+    expire_backups(engine)
+    assert expired.is_file()
+    monkeypatch.delenv("BACKUP_RETENTION_DAYS")
+    expire_backups(engine)
+    assert all(not expired.with_suffix(suffix).exists() for suffix in (".db", ".files", ".json"))
+    assert recent.is_file() and foreign.is_file()
+    engine.dispose()
+
+
+def test_interrupted_backup_expires_with_its_attachments(tmp_path, monkeypatch):
+    from app import migrations
+    from app.db import create_db_engine
+    database = tmp_path / "instance.db"
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TABLE sample (id INTEGER)")
+    db.close()
+    engine = create_db_engine("sqlite:///" + database.as_posix())
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    class LastWeek(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) - timedelta(days=8)
+    def interrupted(source, destination):
+        destination.mkdir()
+        (destination / "resume.txt").write_text("test")
+        raise OSError("copy interrupted")
+    with monkeypatch.context() as patch:
+        patch.setattr(migrations, "datetime", LastWeek)
+        patch.setattr(migrations.config, "UPLOAD_DIR", uploads)
+        patch.setattr(shutil, "copytree", interrupted)
+        with pytest.raises(OSError, match="copy interrupted"):
+            migrations.backup_database(engine)
+    folder = tmp_path / "backups"
+    backup, = folder.glob("*.db")
+    assert (backup.with_suffix(".files") / "uploads" / "resume.txt").is_file()
+    with pytest.raises(ValueError, match="哈希不匹配"):
+        restore(backup, tmp_path / "restored")
+    monkeypatch.setenv("BACKUP_RETENTION_DAYS", "7")
+    migrations.expire_backups(engine)
+    assert not list(folder.iterdir())
+    engine.dispose()
 
 
 def backup_with_attachments(tmp_path):

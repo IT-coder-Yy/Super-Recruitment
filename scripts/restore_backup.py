@@ -53,8 +53,10 @@ def restore(backup: Path, destination: Path) -> Path:
             shutil.copytree(item, destination / item.name)
         else:
             shutil.copy2(item, destination / item.name)
-    # 只重定位备份所含上传文件；不修改业务状态、条款和审计证据。
+    # 恢复历史库后重新登录，避免恢复已经撤销的会话。
     with sqlite3.connect(restored) as target:
+        if "login_sessions" in tables:
+            target.execute("DELETE FROM login_sessions")
         for table, record_id, replacement in relocations:
             target.execute(f'UPDATE "{table}" SET file_path=? WHERE id=?', (replacement, record_id))
     return restored

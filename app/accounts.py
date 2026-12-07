@@ -9,10 +9,10 @@ from app.config import ensure_runtime_dirs, reload_env
 ensure_runtime_dirs()
 reload_env()
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from app.db import Base, SessionLocal, engine, init_db
 from app.migrations import backup_database
-from app.models import AuditLog, Notification, NotificationStatus, User
+from app.models import AuditLog, LoginSession, Notification, NotificationStatus, User
 from app.ownership import account_scope
 from app.services.auth import hash_password, normalize_username
 
@@ -41,6 +41,7 @@ def reset_password(session, username: str, password: str) -> None:
     if user is None:
         raise ValueError("指定账号不存在")
     user.password_hash, user.is_active = hash_password(password), True
+    session.execute(delete(LoginSession).where(LoginSession.user_id == user.id))
     session.add(AuditLog(owner_user_id=user.id, actor="本机账号管理", action="account.password_reset", entity_type="user", entity_id=user.id))
 
 
@@ -102,6 +103,7 @@ def main() -> None:
         change.add_argument("--" + flag, choices=["yes", "no"])
     reset = commands.add_parser("reset-password", help="重置密码并启用账号")
     reset.add_argument("username")
+    commands.add_parser("logout-all", help="撤销指定账号在所有设备的登录").add_argument("username")
     legacy = commands.add_parser("assign-legacy", help="将尚无归属的历史数据交给指定账号")
     legacy.add_argument("username")
     legacy.add_argument("--confirm-assigned-mail", type=int, action="append", default=[],
@@ -131,12 +133,18 @@ def main() -> None:
                         raise ValueError("来源账号不存在")
                 counts = assign_data(session, user, source=source,
                                      confirmed_mail_ids=args.confirm_assigned_mail if args.command == "assign-legacy" else None)
+            elif args.command == "logout-all":
+                session.execute(delete(LoginSession).where(LoginSession.user_id == user.id))
+                session.add(AuditLog(owner_user_id=user.id, actor="本机账号管理", action="account.sessions_revoked",
+                                     entity_type="user", entity_id=user.id))
             else:
                 changes = {key: value == "yes" for key, value in {"is_active": args.active, "is_admin": args.admin,
                            "can_approve_offers": args.approve_offers}.items() if value is not None}
                 before = {key: getattr(user, key) for key in changes}
                 for key, value in changes.items():
                     setattr(user, key, value)
+                if changes.get("is_active") is False:
+                    session.execute(delete(LoginSession).where(LoginSession.user_id == user.id))
                 session.add(AuditLog(owner_user_id=user.id, actor="本机账号管理", action="account.permissions_updated",
                                      entity_type="user", entity_id=user.id, before_data=before, after_data=changes))
     if counts is not None:

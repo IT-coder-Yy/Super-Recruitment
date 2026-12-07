@@ -81,6 +81,45 @@ def upload(client, headers, *, name="隔离测试人", phone="13900008881"):
 
 
 
+def test_paged_candidates_and_workbench_use_bounded_queries(secure_env):
+    from sqlalchemy import event
+    from app.models import JobVersion
+    client, other, _, _, factory, (owner, _) = secure_env
+    same_time = utc_now()
+    with account_scope(owner), factory.begin() as db:
+        job = Job(title="研发岗位", platform="test", source_job_id="paging")
+        version = JobVersion(job=job, version_number=1, version_hash="paging", jd_raw="测试")
+        for number in range(35):
+            db.add(Application(candidate=Candidate(name=f"分页样本{number:02}"), job=job,
+                               job_version=version, updated_at=same_time))
+        db.flush()
+        job_id = job.id
+    engine = factory.kw["bind"]
+    def measured(url):
+        queries = []
+        def count(*args):
+            queries.append(1)
+        event.listen(engine, "before_cursor_execute", count)
+        try:
+            response = client.get(url)
+        finally:
+            event.remove(engine, "before_cursor_execute", count)
+        assert response.status_code == 200
+        return response, len(queries)
+    first, sql = measured("/api/candidates?limit=20")
+    second, _ = measured("/api/candidates?limit=20&page=2")
+    ids = [row["id"] for row in first.json() + second.json()]
+    assert (len(first.json()), len(second.json()), first.headers["X-Total-Count"]) == (20, 15, "35")
+    assert ids == sorted(set(ids), reverse=True) and sql <= 8
+    matches = client.get("/api/candidates", params={"q":"本03", "job_id":job_id, "status":"captured", "recruitment_type":"autumn"})
+    assert [r["candidate_name"] for r in matches.json()] == ["分页样本03"]
+    assert client.get("/api/candidates?limit=101").status_code == 422
+    assert other.get("/api/candidates").headers["X-Total-Count"] == "0"
+    home, sql = measured("/")
+    assert home.text.count("data-candidate-card ") == 20 and sql < 40
+    assert measured("/settings")[1] <= 4
+
+
 def test_each_account_has_independent_import_dedup_and_exports(secure_env):
     a, b, ha, hb, factory, (aid, bid) = secure_env
     first = upload(a, ha)

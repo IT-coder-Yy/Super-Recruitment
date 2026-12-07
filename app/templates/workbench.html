@@ -23,17 +23,22 @@
   <section class="wb-candidates" aria-labelledby="candidates-title" data-workbench>
     <header class="wb-candidates-heading"><h2 id="candidates-title">当前候选人 <span class="wb-total"><span data-active-count>{{ workbench.active_count }}</span> 条投递</span></h2><a class="section-link" href="/candidates">全部投递<svg class="icon" aria-hidden="true"><use href="/static/icons.svg#chevron"/></svg></a></header>
     <div class="wb-toolbar">
-      <label class="wb-search"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#search"/></svg><span class="wb-sr-only">搜索姓名、岗位或负责人</span><input type="search" placeholder="搜索姓名、岗位或负责人" data-workbench-search autocomplete="off"></label>
-      <label class="wb-job"><span class="wb-sr-only">筛选岗位</span><select class="select" data-workbench-job><option value="">全部岗位</option>{% for job in workbench.jobs %}<option value="{{ job.id }}">{{ job.title }}</option>{% endfor %}</select></label>
+      {% if pager is defined %}<form method="get" class="button-row">
+        <input type="hidden" name="recruitment_type" value="{{ recruitment_type }}"><input type="hidden" name="limit" value="{{ pager.params.limit }}">
+        <label class="wb-search"><span class="wb-sr-only">搜索姓名、岗位或负责人</span><input name="q" value="{{ pager.params.q }}" type="search" placeholder="搜索姓名、岗位或负责人" data-workbench-search></label>
+        <label class="wb-job"><span class="wb-sr-only">筛选岗位</span><select class="select" name="job_id" data-workbench-job><option value="">全部岗位</option>{% for job in jobs %}<option value="{{ job.id }}" {% if job.id == pager.params.job_id %}selected{% endif %}>{{ job.title }}</option>{% endfor %}</select></label>
+        <button type="submit" class="button button-sm">筛选</button>
+        {% if pager.params.q or pager.params.job_id %}<a class="button button-sm" data-workbench-reset href="/?recruitment_type={{ recruitment_type }}">清除筛选</a>{% endif %}
+      </form>{% endif %}
       <div class="wb-view-toggle" role="group" aria-label="候选人视图"><button type="button" data-workbench-view="board" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#board"/></svg><span>看板</span></button><button type="button" data-workbench-view="list" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#list"/></svg><span>列表</span></button></div>
     </div>
-    <div class="wb-filter-status"><span data-workbench-results aria-live="polite">{{ workbench.active_count }} 条进行中的投递 · 按招聘阶段整理</span><button class="wb-reset" type="button" data-workbench-reset hidden>清除筛选</button></div>
+    <div class="wb-filter-status"><span data-workbench-results>{{ workbench.active_count }} 条进行中的投递 · 按招聘阶段整理</span></div>
 
     <div class="wb-board-scroll" data-workbench-panel="board" role="region" aria-label="招聘阶段看板" tabindex="0">
       <div class="wb-board" style="grid-template-columns: repeat({{ workbench.columns|length }}, minmax(190px, 1fr))">
         {% for column in workbench.columns %}
         <section class="wb-column" data-workbench-column="{{ column.key }}" data-stage-label="{{ column.label }}" aria-labelledby="stage-{{ column.key }}">
-          <header class="wb-column-heading"><h3 id="stage-{{ column.key }}"><span class="wb-stage-dot wb-stage-{{ column.key }}" aria-hidden="true"></span>{{ column.label }} <span data-column-count>{{ column.cards|length }}</span></h3><span class="wb-sr-only">{{ column.description }}</span></header>
+          <header class="wb-column-heading"><h3 id="stage-{{ column.key }}"><span class="wb-stage-dot wb-stage-{{ column.key }}" aria-hidden="true"></span>{{ column.label }} <span data-column-count>{{ column.count }}</span></h3><span class="wb-sr-only">{{ column.description }}</span></header>
           <div class="wb-column-cards" tabindex="0" role="region" aria-label="{{ column.label }}候选人列表">
             {% for card in column.cards %}
             <article class="wb-candidate-card" data-candidate-card data-job="{{ card.job_id }}" data-stage="{{ column.key }}" data-search="{{ card.candidate_name }} {{ card.job_title }} {{ card.owner }}">
@@ -45,7 +50,7 @@
               <a class="button button-sm wb-card-action {% if column.key == 'review' and card.status in ['needs_review','evaluation_review'] %}button-primary{% endif %}" href="{{ card.action_href }}">{{ card.action }}<svg class="icon" aria-hidden="true"><use href="/static/icons.svg#arrow"/></svg><span class="wb-sr-only">：{{ card.candidate_name }}的{{ card.job_title }}投递</span></a>
             </article>
             {% endfor %}
-            <p class="wb-column-empty" data-column-empty {% if column.cards %}hidden{% endif %}>暂无{{ column.label }}候选人</p>
+            <p class="wb-column-empty" data-column-empty {% if column.cards %}hidden{% endif %}>本页暂无{{ column.label }}候选人</p>
           </div>
         </section>
         {% endfor %}
@@ -59,7 +64,12 @@
       {% endfor %}{% endfor %}
       </tbody></table>
     </div>
-    <div class="wb-no-results" data-workbench-empty {% if workbench.active_count %}hidden{% endif %}><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#users"/></svg><h3 data-empty-title>暂无进行中的候选人</h3><p data-empty-description>导入简历后，候选人会按招聘阶段显示在这里。</p><a class="button" href="/import" data-empty-import>导入简历</a></div>
+    <div class="wb-no-results" data-workbench-empty {% if pager is defined and pager.rows or pager is undefined and workbench.active_count %}hidden{% endif %}>
+      <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#users"/></svg>
+      {% if pager is defined and (pager.params.q or pager.params.job_id or pager.params.page > 1) %}<h3>本页没有匹配的候选人</h3>
+      {% else %}<h3>暂无进行中的候选人</h3><a class="button" href="/import">导入简历</a>{% endif %}
+    </div>
+    {% include "_candidate_pager.html" %}
     <p class="wb-board-footnote">AI 评估仅供参考，招聘决定由人工确认。</p>
   </section>
 

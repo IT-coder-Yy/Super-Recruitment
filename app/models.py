@@ -206,6 +206,7 @@ class Candidate(AccountOwned, TimestampMixin, Base):
         nullable=False,
     )
     structured_data: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    archived: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
 
     sources: Mapped[list[CandidateSource]] = relationship(
         back_populates="candidate", cascade="all, delete-orphan"

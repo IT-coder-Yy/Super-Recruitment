@@ -47,8 +47,9 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || "output/ui-implemen
     await theme("light");
     results.push("主题选择/刷新持久/跟随系统即时切换通过");
     await page.locator("[data-workbench-search]").fill("无此候选人-验收");
+    await Promise.all([page.waitForNavigation(), page.locator("[data-workbench-search]").press("Enter")]);
     assert.equal(await page.locator("[data-candidate-card]:visible").count(), 0);
-    await page.locator("[data-workbench-reset]").click();
+    await Promise.all([page.waitForNavigation(), page.locator("[data-workbench-reset]").click()]);
     const cardCount = await page.locator("[data-candidate-card]:visible").count();
     assert.ok(cardCount > 0);
     await page.locator('[data-workbench-view="list"]').click();
@@ -77,20 +78,35 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || "output/ui-implemen
       results.push(route + " 浅深色渲染通过");
     }
     await page.goto(base + "/candidates");
-    const search = page.locator('[data-filter-table="#candidateTable"]');
-    const job = page.locator('[data-table-select="#candidateTable"][data-column="1"]');
+    const search = page.locator('main input[name="q"]');
+    const job = page.locator('main select[name="job_id"]');
     const options = await job.locator("option").allTextContents();
     if (options.length > 1) {
       await job.selectOption({ label: options[1] });
       await search.fill("不会匹配的姓名");
-      assert.equal(await page.locator("#candidateTable tbody tr:not(.table-filter-empty):visible").count(), 0);
+      await Promise.all([page.waitForNavigation(), search.press("Enter")]);
+      assert.equal(await page.locator("#candidateTable .person-cell").count(), 0);
       await search.fill("");
-      for (const value of await page.locator("#candidateTable tbody tr:not(.table-filter-empty):visible td:nth-child(2)").allTextContents()) assert.equal(value.trim(), options[1]);
+      await Promise.all([page.waitForNavigation(), search.press("Enter")]);
+      for (const value of await page.locator("#candidateTable tbody tr td:nth-child(2)").allTextContents()) assert.equal(value.trim(), options[1]);
     }
     await page.goto(base + "/candidates?q=" + encodeURIComponent("无此候选人-验收"));
     assert.equal(await search.inputValue(), "无此候选人-验收");
-    assert.equal(await page.locator("#candidateTable tbody tr:not(.table-filter-empty):visible").count(), 0);
+    assert.equal(await page.locator("#candidateTable .person-cell").count(), 0);
     results.push("表格组合筛选及侧栏搜索参数通过");
+
+    for (const [route, selector] of [["/candidates", "#candidateTable .person-cell"], ["/", "[data-candidate-card] .wb-person-name"]]) {
+      await page.goto(base + route + "?limit=1&recruitment_type=all");
+      const next = page.getByRole("link", { name: "下一页", exact: true });
+      if (await next.count()) {
+        const first = await page.locator(selector).first().getAttribute("href");
+        await Promise.all([page.waitForNavigation(), next.click()]);
+        assert.notEqual(await page.locator(selector).first().getAttribute("href"), first);
+        await Promise.all([page.waitForNavigation(), page.getByRole("link", { name: "上一页", exact: true }).click()]);
+        assert.equal(await page.locator(selector).first().getAttribute("href"), first);
+        results.push(route + " 翻页与返回第一页通过");
+      }
+    }
 
     await page.setViewportSize({ width: 390, height: 844 });
     for (const route of ["/", ...routes]) {

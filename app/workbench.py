@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.models import (
-    Application, FollowUpStatus, FollowUpTask, Interview, InterviewStatus,
+    Application, FollowUpStatus, FollowUpTask, Interview, InterviewStatus, Job,
     Offer, OfferStatus, OnboardingStatus, OnboardingTask,
 )
 from app.services.scheduling import DEFAULT_TIMEZONE
@@ -57,6 +57,7 @@ def build_workbench_context(
     *,
     now: datetime | None = None,
     recruitment_type: str = "all",
+    status_counts: dict | None = None,
 ) -> dict[str, Any]:
     now = _utc(now or datetime.now(timezone.utc))
     local_zone = ZoneInfo(DEFAULT_TIMEZONE)
@@ -65,20 +66,21 @@ def build_workbench_context(
     day_end = day_start + timedelta(days=1)
 
     application_ids = [row["id"] for row in rows]
-    job_ids = dict(session.execute(select(Application.id, Application.job_id)).all())
-    offers = session.scalars(select(Offer).where(True if recruitment_type == "all" else Offer.application_id.in_(application_ids)).order_by(Offer.created_at.desc(), Offer.id.desc())).all()
+    job_ids = dict(session.execute(select(Application.id, Application.job_id).where(Application.id.in_(application_ids))).all())
+    offers = session.scalars(select(Offer).where(Offer.application_id.in_(application_ids)).order_by(Offer.created_at.desc(), Offer.id.desc())).all()
+    scope = select(Application.id).join(Job).where(Job.recruitment_type == recruitment_type)
+    pending_offers = session.scalar(select(func.count(Offer.id)).where(Offer.status == OfferStatus.PENDING_APPROVAL,
+        True if recruitment_type == "all" else Offer.application_id.in_(scope)))
     latest_offers: dict[int, Offer] = {}
     for offer in offers:
         latest_offers.setdefault(offer.application_id, offer)
     onboarding = Counter(session.scalars(
-        select(OnboardingTask.application_id).where(OnboardingTask.status == OnboardingStatus.OPEN)
+        select(OnboardingTask.application_id).where(OnboardingTask.status == OnboardingStatus.OPEN, OnboardingTask.application_id.in_(application_ids))
     ).all())
-    overdue_count = session.scalar(select(func.count(FollowUpTask.id)).where(
-        FollowUpTask.status == FollowUpStatus.OPEN,
-        FollowUpTask.due_at <= now,
-    )) or 0
-    if recruitment_type != "all":
-        overdue_count = summary.get("overdue", 0)
+    overdue_count = summary.get("overdue")
+    if overdue_count is None:
+        overdue_count = session.scalar(select(func.count(FollowUpTask.id)).where(
+            FollowUpTask.status == FollowUpStatus.OPEN, FollowUpTask.due_at <= now)) or 0
 
     columns = []
     jobs: dict[int, str] = {}
@@ -141,7 +143,7 @@ def build_workbench_context(
                 offer = latest_offers.get(row["id"])
                 if offer:
                     card["status_label"] = OFFER_LABELS[offer.status.value]
-                    card["action_href"] = f"/offers?recruitment_type={offer.application.job.recruitment_type}&offer_id={offer.id}"
+                    card["action_href"] = f"/offers?recruitment_type={row.get('recruitment_type', 'autumn')}&offer_id={offer.id}"
                     card["facts"].append(("预计报到", offer.report_time or "待确认"))
                     card["note"] = "方案经人工审批后发放。" if offer.status in {OfferStatus.DRAFT, OfferStatus.PENDING_APPROVAL} else "查看 Offer 内容与候选人回复。"
                 else:
@@ -158,7 +160,8 @@ def build_workbench_context(
                     card["facts"].append(("预计报到", offer.report_time))
             jobs[card["job_id"]] = row["job_title"]
             cards.append(card)
-        columns.append({"key": stage_key, "label": label, "description": description, "cards": cards})
+        count = len(cards) if status_counts is None else sum(status_counts.get(status, 0) for status in statuses)
+        columns.append({"key": stage_key, "label": label, "description": description, "cards": cards, "count": count})
 
     today_interviews = session.scalars(select(Interview).options(
         joinedload(Interview.application).joinedload(Application.candidate),
@@ -167,7 +170,7 @@ def build_workbench_context(
         Interview.status.in_([InterviewStatus.CONFIRMED, InterviewStatus.COMPLETED]),
         Interview.confirmed_start_at >= day_start,
         Interview.confirmed_start_at < day_end,
-        True if recruitment_type == "all" else Interview.application_id.in_(application_ids),
+        True if recruitment_type == "all" else Interview.application_id.in_(scope),
     ).order_by(Interview.confirmed_start_at, Interview.id)).all()
     next_interview = next((item for item in today_interviews
         if item.status == InterviewStatus.CONFIRMED and
@@ -206,7 +209,7 @@ def build_workbench_context(
         "timezone": DEFAULT_TIMEZONE,
         "flow": flow,
         "columns": columns,
-        "active_count": sum(len(column["cards"]) for column in columns),
+        "active_count": sum(column["count"] for column in columns),
         "jobs": [{"id": key, "title": title} for key, title in sorted(jobs.items(), key=lambda item: item[1])],
         "interviews": interviews,
         "interview_count": len(today_interviews),
@@ -214,6 +217,6 @@ def build_workbench_context(
         "reminders": [
             {"label": "待复核", "description": "查看资料与评估证据", "count": summary.get("pending_review", 0), "href": "/candidates", "icon": "file"},
             {"label": "待反馈", "description": "补充面试结论", "count": summary.get("pending_feedback", 0), "href": "/interviews", "icon": "calendar"},
-            {"label": "待审批", "description": "查看 Offer 方案", "count": sum(offer.status == OfferStatus.PENDING_APPROVAL for offer in offers), "href": "/offers", "icon": "audit"},
+            {"label": "待审批", "description": "查看 Offer 方案", "count": pending_offers, "href": "/offers", "icon": "audit"},
         ],
     }}

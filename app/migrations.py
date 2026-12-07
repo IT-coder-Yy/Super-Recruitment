@@ -16,6 +16,7 @@ from app import config
 
 
 ADDED_COLUMNS = {
+    "candidates": {"archived": "BOOLEAN NOT NULL DEFAULT 0"},
     "users": {"is_active": "BOOLEAN NOT NULL DEFAULT 1", "is_admin": "BOOLEAN NOT NULL DEFAULT 0",
               "can_approve_offers": "BOOLEAN NOT NULL DEFAULT 0"},
     "interviews": {"meeting_id": "VARCHAR(32)", "meeting_request": "JSON"},

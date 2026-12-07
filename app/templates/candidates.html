@@ -6,11 +6,16 @@
 {% block content %}
 <div class="workflow-page">
 <article class="work-surface workflow-table">
-<header class="surface-header"><div><h2 class="surface-title">全部投递 <span class="count-badge">{{ rows|length }}</span></h2><p class="card-subtitle">同一候选人投递不同岗位时，分别展示招聘进度。</p></div><a class="button button-sm" href="/evaluations">进入评估审核</a></header>
+<header class="surface-header"><div><h2 class="surface-title">{{ '已归档' if pager.params.archived else '候选人投递' }} <span class="count-badge">{{ pager.total }}</span></h2><p class="card-subtitle">同一候选人投递不同岗位时，分别展示招聘进度。</p></div><a class="button button-sm" href="/evaluations">进入评估审核</a></header>
 <div class="toolbar workflow-toolbar" aria-label="候选人筛选">
-  <div class="search-field"><svg class="icon search-icon" aria-hidden="true"><use href="/static/icons.svg#search"/></svg><input class="input" placeholder="搜索候选人、岗位或负责人" data-filter-table="#candidateTable" aria-label="搜索候选人"></div>
-  <select class="select" data-table-select="#candidateTable" data-column="1" aria-label="岗位筛选"><option value="">全部岗位</option>{% for row in rows|unique(attribute='job_title') %}<option>{{ row.job_title }}</option>{% endfor %}</select>
-  <select class="select" data-table-select="#candidateTable" data-column="3" aria-label="状态筛选"><option value="">全部状态</option>{% for row in rows|unique(attribute='status_label') %}<option>{{ row.status_label }}</option>{% endfor %}</select>
+  <form method="get" class="button-row">
+    <input type="hidden" name="recruitment_type" value="{{ recruitment_type }}"><input type="hidden" name="limit" value="{{ pager.params.limit }}">
+    <input class="input" type="search" name="q" value="{{ pager.params.q }}" placeholder="搜索候选人、岗位或负责人" aria-label="搜索候选人">
+    <select class="select" name="job_id" aria-label="岗位筛选"><option value="">全部岗位</option>{% for job in jobs %}<option value="{{ job.id }}" {% if pager.params.job_id == job.id %}selected{% endif %}>{{ job.title }}</option>{% endfor %}</select>
+    <select class="select" name="status" aria-label="状态筛选"><option value="">全部状态</option>{% for key,label in status_labels.items() %}<option value="{{ key }}" {% if pager.params.status == key %}selected{% endif %}>{{ label }}</option>{% endfor %}</select>
+    <select class="select" name="archived" aria-label="归档状态"><option value="false">未归档</option><option value="true" {% if pager.params.archived %}selected{% endif %}>已归档</option></select>
+    <button class="button button-sm" type="submit">筛选</button>
+  </form>
   <span class="toolbar-spacer"></span>
   <details class="workflow-export"><summary class="button"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#download"/></svg>导出</summary><div><a href="/api/exports/recruitment.xlsx?recruitment_type={{ recruitment_type }}">下载 Excel (.xlsx)</a><a href="/api/exports/recruitment.csv?recruitment_type={{ recruitment_type }}">下载 CSV</a></div></details>
 </div>
@@ -21,7 +26,11 @@
     <td>{{ row.job_title }}</td><td class="hide-mobile">{{ row.channel }}</td><td><span class="status {% if row.status in ['rejected','offer_declined'] %}status-danger{% elif row.status in ['joined','offer_accepted'] %}status-success{% elif row.status in ['evaluation_review','needs_review','feedback_pending','offer_pending'] %}status-warning{% else %}status-primary{% endif %}">{{ row.status_label }}</span></td>
     <td>{% if row.score is not none %}<span class="score {% if row.score >= 80 %}score-high{% elif row.score >= 60 %}score-mid{% else %}score-low{% endif %}">{{ '%.1f'|format(row.score) }}</span>{% else %}<span class="muted">待评估</span>{% endif %}</td>
     <td class="hide-mobile">{{ row.owner }}</td><td class="hide-mobile">{{ row.updated_at }}</td><td class="action-cell"><a class="button button-sm" href="/candidates/{{ row.candidate_id }}?application_id={{ row.id }}">查看详情</a></td>
-  </tr>{% else %}<tr><td colspan="8"><div class="empty-state"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#users"/></svg><h3>还没有候选人</h3><p>导入第一份简历，解析并确认后即可开始招聘流程。</p><a class="button button-primary" href="/import">导入简历</a></div></td></tr>{% endfor %}</tbody>
-</table></div></article>
+  </tr>{% else %}<tr><td colspan="8"><div class="empty-state"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#users"/></svg>
+    {% if pager.params.q or pager.params.job_id or pager.params.status or pager.params.archived or pager.params.page > 1 %}
+    <h3>本页没有匹配的投递</h3><a class="button" href="/candidates?recruitment_type={{ recruitment_type }}">返回候选人列表</a>
+    {% else %}<h3>还没有候选人</h3><a class="button button-primary" href="/import">导入简历</a>{% endif %}
+  </div></td></tr>{% endfor %}</tbody>
+</table></div>{% include "_candidate_pager.html" %}</article>
 </div>
 {% endblock %}

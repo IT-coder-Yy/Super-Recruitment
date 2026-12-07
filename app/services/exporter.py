@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from openpyxl import Workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
@@ -85,7 +86,7 @@ def export_csv(
     specs = _resolve_columns(records, columns)
     output = io.StringIO(newline="")
     writer = csv.writer(output, lineterminator=line_terminator)
-    writer.writerow([column.label for column in specs])
+    writer.writerow([_csv_value(column.label) for column in specs])
     for record in records:
         writer.writerow([_csv_value(_column_value(record, column)) for column in specs])
     return output.getvalue().encode(encoding)
@@ -118,7 +119,7 @@ def export_xlsx(
     header_fill = PatternFill("solid", fgColor="1F4E78")
     header_font = Font(color="FFFFFF", bold=True)
     for column_index, column in enumerate(specs, start=1):
-        cell = worksheet.cell(row=1, column=column_index, value=column.label)
+        cell = _write_cell(worksheet, 1, column_index, column.label)
         cell.fill = header_fill
         cell.font = header_font
         cell.alignment = Alignment(horizontal="center", vertical="center")
@@ -127,7 +128,7 @@ def export_xlsx(
     for row_index, record in enumerate(records, start=2):
         for column_index, column in enumerate(specs, start=1):
             value = _xlsx_value(_column_value(record, column))
-            cell = worksheet.cell(row=row_index, column=column_index, value=value)
+            cell = _write_cell(worksheet, row_index, column_index, value)
             cell.alignment = Alignment(vertical="top", wrap_text=True)
             max_widths[column_index - 1] = max(
                 max_widths[column_index - 1],
@@ -321,7 +322,19 @@ def _flatten_mapping(
 
 def _csv_value(value: Any) -> str:
     normalized = _normalized_value(value)
+    if isinstance(normalized, str) and re.match(r"^[\s\ufeff\x00-\x1f]*[=+@-]", normalized):
+        return "'" + normalized
     return "" if normalized is None else str(normalized)
+
+
+def _write_cell(sheet, row: int, column: int, value: Any):
+    cell = sheet.cell(row, column)
+    if isinstance(value, str):
+        cell.value = ILLEGAL_CHARACTERS_RE.sub("", value)
+        cell.data_type = "s"
+    else:
+        cell.value = value
+    return cell
 
 
 def _xlsx_value(value: Any) -> Any:

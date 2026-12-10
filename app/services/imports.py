@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import desc, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import ROOT_DIR, UPLOAD_DIR, get_setting
@@ -412,9 +412,9 @@ def reject_import_task(session: Session, task_id: int) -> ImportTask:
     return task
 
 
-def import_task_rows(session: Session, *, limit: int = 50) -> list[dict[str, Any]]:
+def import_task_rows(session: Session, *, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
     tasks = session.scalars(
-        select(ImportTask).order_by(desc(ImportTask.created_at)).limit(limit)
+        select(ImportTask).order_by(ImportTask.created_at.desc(), ImportTask.id.desc()).offset(offset).limit(limit)
     ).unique().all()
     return [serialize_import_task(task, include_detail=False) for task in tasks]
 

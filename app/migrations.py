@@ -12,13 +12,14 @@ import re
 import shutil
 import warnings
 
-from sqlalchemy import Engine, inspect, literal, select, text
+from sqlalchemy import JSON, Engine, and_, func, inspect, literal, or_, select, text, update
 from sqlalchemy.schema import CreateTable
 
 from app import config
 
 
 ADDED_COLUMNS = {
+    "audit_logs": {"purged_at": "DATETIME"},
     "candidates": {"archived": "BOOLEAN NOT NULL DEFAULT 0"},
     "users": {"is_active": "BOOLEAN NOT NULL DEFAULT 1", "is_admin": "BOOLEAN NOT NULL DEFAULT 0",
               "can_approve_offers": "BOOLEAN NOT NULL DEFAULT 0"},
@@ -46,7 +47,11 @@ def expire_backups(engine: Engine) -> None:
         return
     pattern = re.compile(re.escape(database.stem) + r"-(\d{8}T\d{6}Z)-[0-9a-f]{8}\.json")
     now = datetime.now(timezone.utc)
-    for manifest in folder.glob("*.json"):
+    manifests = {item.with_suffix(".json") for item in folder.iterdir() if item.suffix in {".json", ".db", ".files"}}
+    ambiguous_origin = any(other != database and other.is_file() and other.stem == database.stem
+                           and not other.name.startswith(database.name + "-")
+                           for other in database.parent.iterdir())
+    for manifest in manifests:
         match = pattern.fullmatch(manifest.name)
         if not match or manifest.resolve() != manifest:
             continue
@@ -54,10 +59,16 @@ def expire_backups(engine: Engine) -> None:
             created = datetime.strptime(match[1], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
             if (now - created).days < days:
                 continue
-            data = json.loads(manifest.read_text(encoding="utf-8"))
             backup, assets = manifest.with_suffix(".db"), manifest.with_suffix(".files")
-            if (not isinstance(data, dict) or data.get("database") != backup.name or data.get("created_at") != match[1]
-                    or data.get("original_database") != str(database) or assets.resolve() != assets or backup.resolve() != backup):
+            if assets.resolve() != assets or backup.resolve() != backup:
+                continue
+            if manifest.exists():
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+                if (not isinstance(data, dict) or data.get("database") != backup.name or data.get("created_at") != match[1]
+                        or data.get("original_database") != str(database)):
+                    continue
+            elif ambiguous_origin:
+                warnings.warn(f"无清单备份 {backup.name} 有多个可能来源，请核对归属", stacklevel=2)
                 continue
             if assets.is_dir():
                 shutil.rmtree(assets)
@@ -133,7 +144,41 @@ def prepare_upgrade(engine: Engine) -> Path | None:
     with engine.begin() as connection:
         for table, column, ddl in pending:
             connection.exec_driver_sql(f'ALTER TABLE "{table}" ADD COLUMN "{column}" {ddl}')
+        if ("audit_logs", "purged_at", "DATETIME") in pending and "import_tasks" in tables:
+            _date_legacy_purges(connection)
     return backup
+
+
+def _date_legacy_purges(connection) -> None:
+    """旧版没有清除时间。只给有清除凭证且快照已清空的同一代记录补日期。"""
+    from app.models import AuditLog, ImportTask
+
+    logs, tasks = AuditLog.__table__, ImportTask.__table__
+    a, t = logs.c, tasks.c
+    empty = and_(*(col.is_(None) | (col == JSON.NULL) for col in (a.before_data, a.after_data, a.details)))
+    receipts = select(a.id, a.owner_user_id, a.entity_type, a.entity_id, a.action, a.created_at).where(empty, or_(
+        (a.entity_type == "candidate") & (a.action == "candidate.deleted"),
+        (a.entity_type == "import_task") & (a.action == "import_task.purged")))
+    for receipt in connection.execute(receipts):
+        owner = a.owner_user_id == receipt.owner_user_id
+        cleared_at = receipt.created_at
+        subject = and_(owner, a.entity_type == receipt.entity_type, a.entity_id == receipt.entity_id)
+        previous = connection.scalar(select(func.max(a.id)).where(subject, a.action == receipt.action, a.id < receipt.id)) or 0
+        period = and_(a.id > previous, a.id <= receipt.id)
+        if receipt.entity_type == "candidate":
+            pending = select(t.id).join(logs, t.id == a.entity_id).where(owner, t.owner_user_id == receipt.owner_user_id,
+                t.confirmed_application_id.is_(None), t.status == "confirmed", a.entity_type == "import_task",
+                a.action == "import_task.confirmed", a.created_at >= t.created_at, period,
+                a.after_data["candidate_id"].as_integer() == receipt.entity_id).limit(1)
+            if connection.scalar(pending) is not None:
+                continue
+            later_purge = select(a.id).where(owner, a.action == "import_task.purged", a.id > receipt.id).limit(1)
+            if connection.scalar(later_purge) is not None:
+                # 旧版可能在后续遗留清除时才擦去删除快照，原关联已丢失。
+                cleared_at = datetime.now(timezone.utc)
+        birth = connection.scalar(select(func.max(a.id)).where(subject, period, a.action == receipt.entity_type + ".created"))
+        connection.execute(update(logs).where(subject, empty, a.id.between(birth or receipt.id, receipt.id))
+                           .values(purged_at=cleared_at))
 
 
 def upgrade_account_constraints(engine: Engine) -> None:

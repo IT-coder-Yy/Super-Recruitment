@@ -762,6 +762,7 @@ class AuditLog(AccountOwned, Base):
     __table_args__ = (
         Index("ix_audit_entity", "entity_type", "entity_id"),
         Index("ix_audit_created_at", "created_at"),
+        Index("ix_audit_purged_at_owner", "purged_at", "owner_user_id"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -772,6 +773,7 @@ class AuditLog(AccountOwned, Base):
     before_data: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     after_data: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     details: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
     )

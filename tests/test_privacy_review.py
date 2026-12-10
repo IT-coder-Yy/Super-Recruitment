@@ -1,0 +1,216 @@
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import os
+import sqlite3
+
+import pytest
+from sqlalchemy import select, update
+
+from app.db import create_db_engine, init_db
+from app.migrations import expire_backups
+from app.models import AuditLog, Candidate, ExamResource, FollowUpTask, ImportTask, Notification, NotificationStatus
+from app.ownership import account_scope
+from app.services.privacy import expire_purged_audits
+from tests.test_account_isolation import secure_env, upload
+
+
+def notice(kind, key, label, status=NotificationStatus.SENT):
+    return Notification(target_type=kind, target_id=key, recipient=label+"@example.test", content=label,
+                        channel="email", status=status)
+
+
+def legacy_delete(db, cid):
+    db.add(AuditLog(actor="HR", action="candidate.deleted", entity_type="candidate", entity_id=cid))
+    db.flush()
+    db.delete(db.get(Candidate, cid))
+
+
+def test_legacy_purge_removes_confirmed_reminders_and_delivery_copies(secure_env):
+    client, _, headers, _, factory, (owner, _) = secure_env
+    record = upload(client, headers)
+    cid, aid, tid = (record[key] for key in ("candidate_id", "application_id", "task_id"))
+    with account_scope(owner), factory.begin() as db:
+        follow = FollowUpTask(target_type="application", target_id=aid, rule_code="demo", window_key="day", reminder_draft="old-copy")
+        db.add(follow)
+        db.flush()
+        db.add_all([notice("application", aid, "old-copy"), notice("follow_up", follow.id, "old-copy"),
+                    AuditLog(actor="HR", action="offer.created", entity_type="offer", entity_id=17, after_data={"application_id":aid})])
+        db.flush()
+        db.add(notice("offer", 17, "old-copy"))
+        db.flush()
+        legacy_delete(db, cid)
+    with account_scope(owner), factory.begin() as db:
+        later = notice("application", aid, "later")
+        db.add_all([later, notice("follow_up", follow.id, "later-reminder-for-old-copy")])
+    assert client.post(f"/api/import/tasks/{tid}/purge", headers=headers, data={"confirm":"DELETE"}).status_code == 200
+    with account_scope(owner), factory() as db:
+        assert db.scalars(select(Notification.content)).all() == ["later"]
+        assert db.get(FollowUpTask, follow.id) is None
+    assert "old-copy" not in client.get("/notifications").text
+
+
+def test_purge_current_reused_ids_preserves_earlier_lifetime(secure_env):
+    client, _, headers, _, factory, (owner, _) = secure_env
+    first = upload(client, headers)
+    with account_scope(owner), factory.begin() as db:
+        logs = db.scalars(select(AuditLog).where(AuditLog.action.in_(["candidate.created","application.created"]))).all()
+        earlier = notice("application", first["application_id"], "first")
+        db.add(earlier)
+        db.flush()
+        legacy_delete(db, first["candidate_id"])
+    second = upload(client, headers, name="后来的人", phone="13900002222")
+    assert (first["candidate_id"], first["application_id"]) == (second["candidate_id"], second["application_id"])
+    assert client.post(f"/api/candidates/{second['candidate_id']}/delete", headers=headers, data={"confirm":"DELETE"}).status_code == 200
+    with account_scope(owner), factory() as db:
+        assert all(db.get(AuditLog, row.id).after_data for row in logs)
+        assert db.get(Notification, earlier.id)
+
+
+@pytest.mark.parametrize("hardlink", [False, True], ids=["dot-path", "hardlink"])
+def test_purge_keeps_attachment_referenced_through_equivalent_path(secure_env, hardlink):
+    client, _, headers, _, factory, (owner, other) = secure_env
+    record = upload(client, headers)
+    with account_scope(owner), factory() as db:
+        file = Path(db.get(ImportTask, record["task_id"]).files[0].file_path)
+    if hardlink:
+        alias = file.with_name("exam-copy.txt")
+        os.link(file, alias)
+        reference = str(alias)
+    else:
+        reference = file.parent.as_posix() + "/./" + file.name
+    with account_scope(other), factory.begin() as db:
+        db.add(ExamResource(kind="assessment", title="共用资料", url="", file_path=reference))
+    assert client.post(f"/api/candidates/{record['candidate_id']}/delete", headers=headers, data={"confirm":"DELETE"}).status_code == 200
+    assert file.is_file()
+
+
+def test_import_page_reaches_old_orphans(secure_env):
+    client, _, _, _, factory, (owner, _) = secure_env
+    with account_scope(owner), factory.begin() as db:
+        old = ImportTask(status="confirmed")
+        db.add(old)
+        db.flush()
+        db.add_all([ImportTask() for _ in range(50)])
+    first, second = client.get("/import").text, client.get("/import?page=2").text
+    assert 'rel="next"' in first and f'data-import-row="{old.id}"' not in first
+    assert f'/api/import/tasks/{old.id}/purge' in second and 'rel="prev"' in second
+    assert [row["id"] for row in client.get("/api/import/tasks?page=2").json()] == [old.id]
+
+
+def test_unmanifested_legacy_backup_expires_as_a_set(tmp_path, monkeypatch):
+    database = tmp_path/"recruitment.db"
+    engine = create_db_engine("sqlite:///"+database.as_posix())
+    folder = tmp_path/"backups"
+    folder.mkdir()
+    def make(days, name):
+        stamp = (datetime.now(timezone.utc)-timedelta(days=days)).strftime("%Y%m%dT%H%M%SZ")
+        backup = folder/f"{name}-{stamp}-12345678.db"
+        with sqlite3.connect(backup) as conn:
+            conn.execute("CREATE TABLE candidates(id INTEGER PRIMARY KEY)")
+        conn.close()
+        backup.with_suffix(".files").mkdir()
+        (backup.with_suffix(".files")/"sample.txt").write_text("fixture",encoding="utf8")
+        return backup
+    old, recent, foreign = make(8,"recruitment"), make(1,"recruitment"), make(8,"foreign")
+    monkeypatch.setenv("BACKUP_RETENTION_DAYS","7")
+    expire_backups(engine)
+    assert not old.exists() and not old.with_suffix(".files").exists()
+    assert recent.exists() and foreign.exists()
+    ambiguous = make(9, "recruitment")
+    (tmp_path / "recruitment.sqlite").touch()
+    with pytest.warns(UserWarning, match="多个可能来源"):
+        expire_backups(engine)
+    assert ambiguous.exists() and ambiguous.with_suffix(".files").is_dir()
+    engine.dispose()
+
+
+def test_minimal_audit_expires_from_purge_independently_of_backup(secure_env, monkeypatch):
+    client, _, headers, _, factory, (owner, _) = secure_env
+    record = upload(client, headers)
+    assert client.post(f"/api/candidates/{record['candidate_id']}/delete", headers=headers,
+                       data={"confirm":"DELETE"}).status_code == 200
+    now = datetime.now(timezone.utc)
+    with account_scope(owner), factory.begin() as db:
+        cleared = db.scalars(select(AuditLog).where(AuditLog.purged_at.is_not(None))).all()
+        assert {row.action for row in cleared} >= {"candidate.created","candidate.deleted","import_task.confirmed"}
+        assert all(row.before_data is row.after_data is row.details is None for row in cleared)
+        old, recent = cleared[:2]
+        old.purged_at, recent.purged_at = now-timedelta(days=8), now-timedelta(days=6)
+        untouched = AuditLog(actor="HR", action="account.created", entity_type="user", entity_id=owner,
+                             after_data={"current":True}, created_at=now-timedelta(days=20))
+        db.add(untouched)
+    monkeypatch.setenv("BACKUP_RETENTION_DAYS","1")
+    with factory() as db:
+        monkeypatch.setenv("AUDIT_RETENTION_DAYS","14")
+        expire_purged_audits(db)
+        assert db.get(AuditLog, old.id)
+        monkeypatch.delenv("AUDIT_RETENTION_DAYS")
+        expire_purged_audits(db)
+        assert db.get(AuditLog, old.id) is None
+        assert db.get(AuditLog, recent.id) and db.get(AuditLog, untouched.id).after_data == {"current":True}
+
+
+def test_legacy_sending_notification_keeps_purge_atomic(secure_env):
+    client, _, headers, _, factory, (owner, _) = secure_env
+    record = upload(client, headers)
+    with account_scope(owner), factory.begin() as db:
+        task = FollowUpTask(target_type="application", target_id=record["application_id"], rule_code="demo", window_key="day")
+        db.add(task)
+        db.flush()
+        db.add(notice("follow_up", task.id, "sending", NotificationStatus.SENDING))
+        db.flush()
+        legacy_delete(db, record["candidate_id"])
+    assert client.post(f"/api/import/tasks/{record['task_id']}/purge", headers=headers, data={"confirm":"DELETE"}).status_code == 409
+    with factory() as db:
+        assert db.get(ImportTask, record["task_id"]) and db.get(FollowUpTask, task.id)
+
+
+def test_two_legacy_imports_remain_purgeable_across_retention(secure_env):
+    client, _, headers, _, factory, (owner, _) = secure_env
+    first, second = upload(client, headers), upload(client, headers)
+    cid = first["candidate_id"]
+    assert cid == second["candidate_id"]
+    with account_scope(owner), factory.begin() as db:
+        legacy_delete(db, cid)
+    first_url = f"/api/import/tasks/{first['task_id']}/purge"
+    second_url = f"/api/import/tasks/{second['task_id']}/purge"
+    assert client.post(first_url, headers=headers, data={"confirm": "DELETE"}).status_code == 200
+    with account_scope(owner), factory.begin() as db:
+        db.execute(update(AuditLog).where(AuditLog.purged_at.is_not(None)).values(
+            purged_at=datetime.now(timezone.utc) - timedelta(days=8)))
+        expire_purged_audits(db)
+    assert client.post(second_url, headers=headers, data={"confirm": "DELETE"}).status_code == 200
+    with account_scope(owner), factory() as db:
+        boundaries = db.scalars(select(AuditLog).where(AuditLog.entity_type == "candidate", AuditLog.entity_id == cid)).all()
+        assert {log.action for log in boundaries} == {"candidate.created", "candidate.deleted"}
+        assert all(log.purged_at is not None for log in boundaries)
+
+
+def test_upgrade_dates_only_proven_old_purges(secure_env):
+    _, _, _, _, factory, (owner, other) = secure_env
+    old = datetime.now(timezone.utc) - timedelta(days=9)
+    with factory.begin() as db:
+        def event(action, account=owner, snapshot=None, key=41):
+            row = AuditLog(actor="HR", action=action, entity_type=action.split(".")[0], entity_id=key,
+                           owner_user_id=account, created_at=old, after_data=snapshot)
+            db.add(row)
+            db.flush()
+            return row.id
+        born, cleared = event("candidate.created"), event("candidate.deleted")
+        active = event("candidate.created", snapshot={"name": "fixture"})
+        other_born = event("candidate.created", account=other)
+        older_delete = event("candidate.deleted", account=other, snapshot={"old": True})
+        uncertain = event("candidate.deleted", account=other, key=42)
+        event("import_task.purged", account=other)
+        engine = db.get_bind()
+    with engine.begin() as connection:
+        connection.exec_driver_sql("DROP INDEX ix_audit_purged_at_owner")
+        connection.exec_driver_sql("ALTER TABLE audit_logs DROP COLUMN purged_at")
+    upgraded = datetime.now(timezone.utc).replace(tzinfo=None)
+    init_db(engine)
+    with factory() as db:
+        assert db.get(AuditLog, cleared).purged_at == old.replace(tzinfo=None)
+        expire_purged_audits(db)
+        assert all(db.get(AuditLog, key) is None for key in (born, cleared))
+        assert all(db.get(AuditLog, key).purged_at is None for key in (active, other_born, older_delete))
+        assert db.get(AuditLog, uncertain).purged_at >= upgraded

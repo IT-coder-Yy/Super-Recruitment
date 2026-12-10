@@ -42,7 +42,7 @@ SESSION_SECRET = session_secret()
 
 from app.adapters.tencent_meeting import MeetingError, TencentMeetingAdapter
 from app.services import meetings
-from app.services.privacy import finish_file_removals, purge_candidate, purge_orphan_import
+from app.services.privacy import expire_purged_audits, finish_file_removals, purge_candidate, purge_orphan_import
 from app.ai.service import AIService
 from app.ai.prompts import EVALUATION_VERSION
 from app.db import SessionLocal, get_db, init_db, session_scope
@@ -238,6 +238,7 @@ def startup() -> None:
 def cleanup_storage() -> None:
     with SessionLocal() as session:
         finish_file_removals(session)
+        expire_purged_audits(session)
         expire_backups(session.get_bind())
 
 
@@ -941,8 +942,9 @@ def candidate_detail(
     audits = session.scalars(
         select(AuditLog)
         .where(
-            (AuditLog.entity_type == "candidate") & (AuditLog.entity_id == candidate_id)
-            | ((AuditLog.entity_type == "application") & AuditLog.entity_id.in_([a.id for a in candidate.applications]))
+            (AuditLog.entity_type == "candidate") & (AuditLog.entity_id == candidate_id) & (AuditLog.created_at >= candidate.created_at)
+            | ((AuditLog.entity_type == "application") & AuditLog.entity_id.in_(select(Application.id).where(
+                Application.candidate_id == candidate_id, Application.created_at <= AuditLog.created_at)))
         )
         .order_by(desc(AuditLog.created_at))
         .limit(20)
@@ -1082,13 +1084,14 @@ def _purge_response(session: Session, filenames: set[str], redirect: str):
 
 
 @app.get("/import")
-def import_page(request: Request, session: Session = Depends(get_db)):
+def import_page(request: Request, page: int = Query(1, ge=1, le=2_147_483_647), session: Session = Depends(get_db)):
+    tasks = import_task_rows(session, limit=51, offset=(page - 1) * 50)
     return _render(
         request,
         session,
         "import.html",
         "import",
-        import_tasks=import_task_rows(session),
+        import_tasks=tasks[:50], page=page, has_next=len(tasks) > 50,
         jobs=session.scalars(select(Job).order_by(Job.id)).all(),
     )
 
@@ -1415,8 +1418,8 @@ async def upload_import_files(
 
 
 @app.get("/api/import/tasks")
-def list_import_tasks(session: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    return import_task_rows(session)
+def list_import_tasks(page: int = Query(1, ge=1, le=2_147_483_647), session: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    return import_task_rows(session, offset=(page - 1) * 50)
 
 
 @app.get("/api/import/tasks/{task_id}")

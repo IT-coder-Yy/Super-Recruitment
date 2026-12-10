@@ -112,6 +112,11 @@
           <p>上传简历后会先生成任务队列，解析和确认都在这里完成。</p>
         </div>
         {% endif %}
+        {% if page > 1 or has_next %}<nav class="button-row" aria-label="导入记录分页">
+          {% if page > 1 %}<a rel="prev" class="button" href="?page={{ page - 1 }}">上一页</a>{% endif %}
+          <span>第 {{ page }} 页</span>
+          {% if has_next %}<a rel="next" class="button" href="?page={{ page + 1 }}">下一页</a>{% endif %}
+        </nav>{% endif %}
       </div>
     </article>
   </div>

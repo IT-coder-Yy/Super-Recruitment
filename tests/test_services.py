@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import csv
 import json
 from collections.abc import Callable
 from typing import Any
@@ -399,3 +400,18 @@ def test_csv_and_xlsx_exports_are_non_empty_and_readable() -> None:
     assert worksheet.max_row == 2
     assert worksheet.cell(row=2, column=1).value == "测试候选人"
     workbook.close()
+
+
+def test_export_preserves_text_and_numeric_types():
+    labels = ["= 普通标签（", "+样本", "-样本", "@样本", " \t= 标签（", "\r@样本", "普通名字"]
+    records = [{"candidate_name": value, "total_score": -3.5} for value in labels]
+    rows = list(csv.DictReader(io.StringIO(export_recruitment_csv(records).decode("utf-8-sig"), newline="")))
+    assert [row["候选人"] for row in rows] == ["'" + value for value in labels[:-1]] + [labels[-1]]
+    assert all(row["评分"] == "-3.5" for row in rows)
+    book = load_workbook(io.BytesIO(export_recruitment_xlsx(records)), read_only=True)
+    header, *rows = list(book.active.values)
+    assert [row[0] for row in rows] == labels
+    for row in book.active.iter_rows(min_row=2):
+        assert row[0].data_type == "s"
+        assert row[header.index("评分")].data_type == "n"
+    book.close()

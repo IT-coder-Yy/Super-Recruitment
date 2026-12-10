@@ -165,6 +165,14 @@ class TimestampMixin:
     )
 
 
+class LoginSession(Base):
+    __tablename__ = "login_sessions"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class User(TimestampMixin, Base):
     __tablename__ = "users"
     __table_args__ = (

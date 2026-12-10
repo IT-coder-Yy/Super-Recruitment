@@ -14,7 +14,7 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Upload
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import desc, func, or_, select, tuple_
+from sqlalchemy import delete, desc, func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.middleware.sessions import SessionMiddleware
@@ -63,6 +63,7 @@ from app.models import (
     InterviewStatus,
     ImportTask,
     Job,
+    LoginSession,
     Notification,
     NotificationStatus,
     Offer,
@@ -163,6 +164,7 @@ PUBLIC_EXACT_PATHS = {"/health", "/login", "/register", "/favicon.ico"}
 PUBLIC_PATH_PREFIXES = ("/static/", "/schedule/", "/offer/")
 CSRF_EXEMPT_PREFIXES = ("/schedule/", "/offer/")
 LOGIN_ATTEMPTS: dict[str, list[float]] = {}
+SESSION_LIFETIME = timedelta(days=14)
 LOGIN_WINDOW_SECONDS = 10 * 60
 LOGIN_MAX_FAILURES = 5
 
@@ -271,6 +273,11 @@ def _session_auth_tag(user: User) -> str:
     return hmac.digest(SESSION_SECRET.encode(), user.password_hash.encode(), "sha256").hex()
 
 
+def _user_for_login(session: Session, user_id: int, sid: str):
+    return session.scalar(select(User).join(LoginSession).where(
+        LoginSession.id == sid, User.id == user_id, LoginSession.expires_at > datetime.now(timezone.utc)))
+
+
 @app.middleware("http")
 async def require_authentication(request: Request, call_next):
     path = request.url.path
@@ -291,9 +298,10 @@ async def require_authentication(request: Request, call_next):
 
     user_id = request.session.get("user_id")
     user = None
-    if isinstance(user_id, int):
+    sid = request.session.get("sid")
+    if isinstance(user_id, int) and isinstance(sid, str):
         with SessionLocal() as session:
-            user = session.get(User, user_id)
+            user = _user_for_login(session, user_id, sid)
 
     auth_tag = request.session.get("auth_tag")
     if user is None or not user.is_active or not isinstance(auth_tag, str) or not secrets.compare_digest(auth_tag, _session_auth_tag(user)):
@@ -329,9 +337,9 @@ app.add_middleware(
     secret_key=SESSION_SECRET,
     session_cookie="talentflow_session",
     same_site="lax",
-    https_only=False,
+    https_only=get_setting("APP_ENV", "production").strip().lower() == "production",
     path="/",
-    max_age=14 * 24 * 3600,
+    max_age=int(SESSION_LIFETIME.total_seconds()),
 )
 
 
@@ -771,9 +779,17 @@ def login(
             status_code=401,
         )
     _clear_login_failures(request, username)
+    auth_tag = _session_auth_tag(user)
+    now = datetime.now(timezone.utc)
+    sid = secrets.token_urlsafe(32)
+    session.execute(delete(LoginSession).where(or_(
+        LoginSession.expires_at <= now, LoginSession.id == request.session.get("sid"))))
+    session.add(LoginSession(id=sid, user_id=user.id, expires_at=now + SESSION_LIFETIME))
+    session.commit()
     request.session.clear()
+    request.session["sid"] = sid
     request.session["user_id"] = user.id
-    request.session["auth_tag"] = _session_auth_tag(user)
+    request.session["auth_tag"] = auth_tag
     _csrf_token(request)
     return RedirectResponse("/", status_code=303)
 
@@ -784,8 +800,10 @@ def registration_closed():
 
 
 @app.post("/logout")
-def logout(request: Request, csrf_token: str = Form("")):
+def logout(request: Request, csrf_token: str = Form(""), session: Session = Depends(get_db)):
     _ensure_csrf_form(request, csrf_token)
+    session.execute(delete(LoginSession).where(LoginSession.id == request.session["sid"]))
+    session.commit()
     request.session.clear()
     return RedirectResponse("/login", status_code=303)
 

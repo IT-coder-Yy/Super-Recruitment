@@ -236,6 +236,8 @@ python -m app.accounts update demo-admin --admin yes --approve-offers yes
 
 ## 会话密钥配置
 
+正式部署设 `APP_ENV=production`，由反向代理提供 HTTPS，`APP_PUBLIC_BASE_URL` 填对外的 HTTPS 地址。本机 HTTP 使用 `APP_ENV=local`。升级后需重新登录。退出只撤销当前设备的登录，改密、停用或在服务器执行 `python -m app.accounts logout-all 用户名` 会撤销该账号全部登录。
+
 安装和启动脚本只在 `.env` 不存在时生成随机会话密钥，不覆盖已有配置。正式及 `local` 模式必须设置至少 32 字符的随机 `APP_SECRET_KEY`；缺失、空值、过短值和公开示例密钥会拒绝启动。
 
 已有安装必须自行替换弱密钥并重启所有应用进程。密钥固定保存在部署环境或 `.env`；轮换后旧登录会话与预约签名失效，需要重新登录或签发预约链接。

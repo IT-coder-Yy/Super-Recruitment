@@ -80,7 +80,7 @@ def test_purge_keeps_attachment_referenced_through_equivalent_path(secure_env, h
         reference = file.parent.as_posix() + "/./" + file.name
     with account_scope(other), factory.begin() as db:
         db.add(ExamResource(kind="assessment", title="共用资料", url="", file_path=reference))
-    assert client.post(f"/api/candidates/{record['candidate_id']}/delete", headers=headers, data={"confirm":"DELETE"}).status_code == 200
+    assert client.post(f"/api/candidates/{record['candidate_id']}/delete", headers=headers, data={"confirm":"DELETE"}).status_code == 202
     assert file.is_file()
 
 
@@ -97,7 +97,7 @@ def test_import_page_reaches_old_orphans(secure_env):
     assert [row["id"] for row in client.get("/api/import/tasks?page=2").json()] == [old.id]
 
 
-def test_unmanifested_legacy_backup_expires_as_a_set(tmp_path, monkeypatch):
+def test_unmanifested_legacy_backup_requires_proof_of_origin(tmp_path, monkeypatch):
     database = tmp_path/"recruitment.db"
     engine = create_db_engine("sqlite:///"+database.as_posix())
     folder = tmp_path/"backups"
@@ -113,12 +113,13 @@ def test_unmanifested_legacy_backup_expires_as_a_set(tmp_path, monkeypatch):
         return backup
     old, recent, foreign = make(8,"recruitment"), make(1,"recruitment"), make(8,"foreign")
     monkeypatch.setenv("BACKUP_RETENTION_DAYS","7")
-    expire_backups(engine)
-    assert not old.exists() and not old.with_suffix(".files").exists()
+    with pytest.warns(UserWarning, match="缺少来源凭证"):
+        expire_backups(engine)
+    assert old.exists() and old.with_suffix(".files").is_dir()
     assert recent.exists() and foreign.exists()
     ambiguous = make(9, "recruitment")
     (tmp_path / "recruitment.sqlite").touch()
-    with pytest.warns(UserWarning, match="多个可能来源"):
+    with pytest.warns(UserWarning, match="缺少来源凭证"):
         expire_backups(engine)
     assert ambiguous.exists() and ambiguous.with_suffix(".files").is_dir()
     engine.dispose()

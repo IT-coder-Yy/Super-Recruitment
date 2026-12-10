@@ -65,6 +65,8 @@ def assign_data(session, target: User, *, source: User | None = None,
             continue
         condition = table.c.owner_user_id == source.id if source else table.c.owner_user_id.is_(None)
         values = {"owner_user_id": target.id}
+        if not source and table is AuditLog.__table__:
+            values["purged_at"] = None
         if "updated_at" in table.c:
             values["updated_at"] = table.c.updated_at
         result = session.execute(update(table).where(condition).values(**values))

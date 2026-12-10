@@ -132,7 +132,7 @@ def test_purge_preserves_shared_file_with_legacy_relative_path(secure_env, monke
     monkeypatch.setattr(config, "ROOT_DIR", file.parent.parent)
     with account_scope(other_owner), factory.begin() as db:
         db.add(ExamResource(kind="assessment", title="共享试卷", url="", file_path=file.relative_to(config.ROOT_DIR).as_posix()))
-    assert a.post(f"/api/candidates/{record['candidate_id']}/delete", headers=headers, data={"confirm": "DELETE"}).status_code == 200
+    assert a.post(f"/api/candidates/{record['candidate_id']}/delete", headers=headers, data={"confirm": "DELETE"}).status_code == 202
     assert file.is_file()
 
 

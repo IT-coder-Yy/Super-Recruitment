@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import base64
+import os
 import sqlite3
 import uuid
 import json
@@ -32,6 +34,23 @@ ADDED_COLUMNS = {
 }
 
 
+def _backup_source(db):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_backup_source'").fetchone():
+        return db.execute("SELECT identifier, original_database FROM app_backup_source WHERE id=1").fetchone()
+    return None
+
+
+def _record_backup_source(db, identifier, path):
+    db.execute("CREATE TABLE IF NOT EXISTS app_backup_source "
+               "(id INTEGER PRIMARY KEY CHECK(id=1), identifier TEXT NOT NULL, original_database TEXT NOT NULL)")
+    db.execute("INSERT OR IGNORE INTO app_backup_source VALUES (1, ?, ?)", (identifier, str(path)))
+
+
+def _backup_tag(identifier, database):
+    value = (identifier + ":" + os.path.normcase(database.name)).encode()
+    return base64.urlsafe_b64encode(hashlib.sha256(value).digest()[:16]).decode().rstrip("=")
+
+
 def expire_backups(engine: Engine) -> None:
     try:
         days = int(config.get_setting("BACKUP_RETENTION_DAYS", "7"))
@@ -43,39 +62,56 @@ def expire_backups(engine: Engine) -> None:
         return
     database = Path(engine.url.database).resolve()
     folder = database.parent / "backups"
-    if not folder.is_dir() or folder.resolve() != folder:
+    try:
+        if not folder.is_dir() or folder.resolve() != folder:
+            return
+        manifests = {item.with_suffix(".json") for item in folder.iterdir() if item.suffix in {".json", ".db", ".files", ".partial"}}
+        source = None
+        if database.is_file():
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+                source = _backup_source(db)
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        warnings.warn(f"无法扫描备份，将在下次重试：{exc}", stacklevel=2)
         return
-    pattern = re.compile(re.escape(database.stem) + r"-(\d{8}T\d{6}Z)-[0-9a-f]{8}\.json")
+    prefix = "(?:b-([A-Za-z0-9_-]{22})|" + re.escape(database.stem) + ")"
+    pattern = re.compile(prefix + r"-(\d{8}T\d{6}Z)-[0-9a-f]{8}\.json")
+    known_paths = {str(database)}
+    if source and PureWindowsPath(source[1]).name == database.name:
+        known_paths.add(source[1])
+    previous = config.get_setting("BACKUP_PREVIOUS_DATABASE_PATH")
+    if (PurePosixPath(previous).is_absolute() or PureWindowsPath(previous).is_absolute()) and PureWindowsPath(previous).name == database.name:
+        known_paths.add(previous)
     now = datetime.now(timezone.utc)
-    manifests = {item.with_suffix(".json") for item in folder.iterdir() if item.suffix in {".json", ".db", ".files"}}
-    ambiguous_origin = any(other != database and other.is_file() and other.stem == database.stem
-                           and not other.name.startswith(database.name + "-")
-                           for other in database.parent.iterdir())
     for manifest in manifests:
         match = pattern.fullmatch(manifest.name)
-        if not match or manifest.resolve() != manifest:
+        if not match:
             continue
+        tag, stamp = match.groups()
         try:
-            created = datetime.strptime(match[1], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
-            if (now - created).days < days:
+            created = datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+            if (now - created).days < days or manifest.resolve() != manifest:
+                continue
+            if tag and (not source or tag != _backup_tag(source[0], database)):
                 continue
             backup, assets = manifest.with_suffix(".db"), manifest.with_suffix(".files")
             if assets.resolve() != assets or backup.resolve() != backup:
                 continue
             if manifest.exists():
                 data = json.loads(manifest.read_text(encoding="utf-8"))
-                if (not isinstance(data, dict) or data.get("database") != backup.name or data.get("created_at") != match[1]
-                        or data.get("original_database") != str(database)):
+                if (not isinstance(data, dict) or not isinstance(data.get("original_database"), str)
+                        or data.get("database") != backup.name or data.get("created_at") != stamp
+                        or (tag and data.get("source_id") != source[0])
+                        or (not tag and (data.get("source_id") is not None or data.get("original_database") not in known_paths))):
                     continue
-            elif ambiguous_origin:
-                warnings.warn(f"无清单备份 {backup.name} 有多个可能来源，请核对归属", stacklevel=2)
+            elif not tag:
+                warnings.warn(f"无清单备份 {backup.name} 缺少来源凭证，请核对归属", stacklevel=2)
                 continue
             if assets.is_dir():
                 shutil.rmtree(assets)
             backup.unlink(missing_ok=True)
             manifest.with_suffix(".partial").unlink(missing_ok=True)
             manifest.unlink(missing_ok=True)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             warnings.warn(f"保留未能清理的备份 {manifest.name}，下次重试：{exc}", stacklevel=2)
 
 
@@ -89,23 +125,30 @@ def backup_database(engine: Engine) -> Path | None:
     folder = path.parent / "backups"
     folder.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    backup = folder / f"{path.stem}-{stamp}-{uuid.uuid4().hex[:8]}.db"
-    assets = backup.with_suffix(".files")
-    manifest_path = backup.with_suffix(".json")
-    manifest = {"database": backup.name, "created_at": stamp, "original_database": str(path), "sha256": None}
-    # 先登记归属，使复制中断留下的数据库和附件同样能到期清理。
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     # 数据库快照与附件复制期间保持同一个写锁，避免清除操作移走快照引用的原件。
     with closing(sqlite3.connect(path)) as guard:
         guard.execute("BEGIN IMMEDIATE")
+        origin = _backup_source(guard)
+        identifier = origin[0] if origin else uuid.uuid4().hex
+        backup = folder / f"b-{_backup_tag(identifier, path)}-{stamp}-{uuid.uuid4().hex[:8]}.db"
+        assets, manifest_path = backup.with_suffix(".files"), backup.with_suffix(".json")
+        manifest = {"database": backup.name, "created_at": stamp, "original_database": str(path),
+                    "source_id": identifier, "sha256": None}
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
         with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(backup)) as destination:
             source.backup(destination)
-        assets.mkdir()
-        for name, original in (("uploads", config.UPLOAD_DIR), ("runtime.env", config.ENV_FILE), ("users", config.DATA_DIR / "users")):
-            if original.is_dir():
-                shutil.copytree(original, assets / name)
-            elif original.is_file():
-                shutil.copy2(original, assets / name)
+        # 首次升级也先保存原库快照。即使附件复制中断，来源标识仍随本库保留。
+        if not origin:
+            _record_backup_source(guard, identifier, path)
+        try:
+            assets.mkdir()
+            for name, original in (("uploads", config.UPLOAD_DIR), ("runtime.env", config.ENV_FILE), ("users", config.DATA_DIR / "users")):
+                if original.is_dir():
+                    shutil.copytree(original, assets / name)
+                elif original.is_file():
+                    shutil.copy2(original, assets / name)
+        finally:
+            guard.commit()
     with closing(sqlite3.connect(backup)) as source:
         tables = [row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")]
         counts = {name: source.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0] for name in tables if name.replace("_", "").isalnum()}
@@ -156,7 +199,7 @@ def _date_legacy_purges(connection) -> None:
     logs, tasks = AuditLog.__table__, ImportTask.__table__
     a, t = logs.c, tasks.c
     empty = and_(*(col.is_(None) | (col == JSON.NULL) for col in (a.before_data, a.after_data, a.details)))
-    receipts = select(a.id, a.owner_user_id, a.entity_type, a.entity_id, a.action, a.created_at).where(empty, or_(
+    receipts = select(a.id, a.owner_user_id, a.entity_type, a.entity_id, a.action, a.created_at).where(a.owner_user_id.is_not(None), empty, or_(
         (a.entity_type == "candidate") & (a.action == "candidate.deleted"),
         (a.entity_type == "import_task") & (a.action == "import_task.purged")))
     for receipt in connection.execute(receipts):
@@ -305,6 +348,10 @@ def finish_upgrade(engine: Engine) -> list[dict]:
     from app.db import Base
     upgrade_account_constraints(engine)
     with engine.begin() as connection:
+        if engine.dialect.name == "sqlite" and engine.url.database not in (None, ":memory:"):
+            db = connection.connection.driver_connection
+            if not _backup_source(db):
+                _record_backup_source(db, uuid.uuid4().hex, Path(engine.url.database).resolve())
         for table in Base.metadata.tables.values():
             for index in table.indexes:
                 if "owner_user_id" in index.columns:

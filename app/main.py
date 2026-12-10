@@ -42,7 +42,7 @@ SESSION_SECRET = session_secret()
 
 from app.adapters.tencent_meeting import MeetingError, TencentMeetingAdapter
 from app.services import meetings
-from app.services.privacy import expire_purged_audits, finish_file_removals, purge_candidate, purge_orphan_import
+from app.services.privacy import expire_purged_audits, finish_file_removals, purge_candidate, purge_orphan_import, queue_upload_removals
 from app.ai.service import AIService
 from app.ai.prompts import EVALUATION_VERSION
 from app.db import SessionLocal, get_db, init_db, session_scope
@@ -2371,9 +2371,10 @@ def delete_exam_resource(resource_id: int, session: Session = Depends(get_db)):
         resource = session.get(ExamResource, resource_id)
         path = Path(resource.file_path) if resource and resource.file_path else None
         action = exams.delete_or_disable(session, resource_id)
+        filenames = queue_upload_removals(session, [(path, path.name)]) if action == "deleted" and path else set()
         session.commit()
-        if action == "deleted" and path:
-            path.unlink(missing_ok=True)
+        if filenames and finish_file_removals(session, filenames):
+            return JSONResponse({"ok": True, "message": "资源已删除，共用或占用中的附件将在后台重试清理。"}, status_code=202)
         return {"ok": True, "message": "资源已停用，历史发放保留" if action == "disabled" else "资源已删除"}
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc

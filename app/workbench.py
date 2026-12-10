@@ -39,6 +39,10 @@ OFFER_LABELS = {
 }
 
 
+def month_day_label(value: datetime) -> str:
+    return f"{value.month:02d}月{value.day:02d}日"
+
+
 def _utc(value: datetime) -> datetime:
     # SQLite drops timezone information from the project's UTC timestamps.
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
@@ -48,10 +52,6 @@ def appointment_time(value: datetime) -> datetime:
     # 排期生成器写入北京时间；SQLite 去掉时区但保留这个本地钟面时间。
     zone = ZoneInfo(DEFAULT_TIMEZONE)
     return value.replace(tzinfo=zone) if value.tzinfo is None else value.astimezone(zone)
-
-
-def month_day_label(value: datetime) -> str:
-    return f"{value.month:02d}月{value.day:02d}日"
 
 
 def build_workbench_context(

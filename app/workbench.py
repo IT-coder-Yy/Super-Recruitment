@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from datetime import datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -50,6 +49,11 @@ def appointment_time(value: datetime) -> datetime:
     return value.replace(tzinfo=zone) if value.tzinfo is None else value.astimezone(zone)
 
 
+def latest_application_record_id(model, *ordering):
+    return (select(model.id).where(model.application_id == Application.id)
+            .order_by(*ordering).limit(1).correlate(Application).scalar_subquery())
+
+
 def build_workbench_context(
     session: Session,
     rows: list[dict[str, Any]],
@@ -67,16 +71,15 @@ def build_workbench_context(
 
     application_ids = [row["id"] for row in rows]
     job_ids = dict(session.execute(select(Application.id, Application.job_id).where(Application.id.in_(application_ids))).all())
-    offers = session.scalars(select(Offer).where(Offer.application_id.in_(application_ids)).order_by(Offer.created_at.desc(), Offer.id.desc())).all()
+    offers = select(Offer).select_from(Application).join(Offer, Offer.id == latest_application_record_id(
+        Offer, Offer.created_at.desc(), Offer.id.desc())).where(Application.id.in_(application_ids))
     scope = select(Application.id).join(Job).where(Job.recruitment_type == recruitment_type)
     pending_offers = session.scalar(select(func.count(Offer.id)).where(Offer.status == OfferStatus.PENDING_APPROVAL,
         True if recruitment_type == "all" else Offer.application_id.in_(scope)))
-    latest_offers: dict[int, Offer] = {}
-    for offer in offers:
-        latest_offers.setdefault(offer.application_id, offer)
-    onboarding = Counter(session.scalars(
-        select(OnboardingTask.application_id).where(OnboardingTask.status == OnboardingStatus.OPEN, OnboardingTask.application_id.in_(application_ids))
-    ).all())
+    latest_offers = {offer.application_id: offer for offer in session.scalars(offers)}
+    onboarding = dict(session.execute(select(OnboardingTask.application_id, func.count()).where(
+        OnboardingTask.status == OnboardingStatus.OPEN, OnboardingTask.application_id.in_(application_ids)
+    ).group_by(OnboardingTask.application_id)).all())
     overdue_count = summary.get("overdue")
     if overdue_count is None:
         overdue_count = session.scalar(select(func.count(FollowUpTask.id)).where(
@@ -151,7 +154,7 @@ def build_workbench_context(
                 card["action"] = "查看方案" if offer else "查看候选人"
                 card["tone"] = "warning"
             else:
-                card["note"] = f"{onboarding[row['id']]} 项入职事项待完成。" if onboarding[row["id"]] else "当前没有未完成的入职事项。"
+                card["note"] = f"{onboarding[row['id']]} 项入职事项待完成。" if onboarding.get(row["id"]) else "当前没有未完成的入职事项。"
                 card["action"] = "入职跟进"
                 card["action_href"] = f"/onboarding?recruitment_type={row.get('recruitment_type', 'autumn')}"
                 card["facts"].append(("负责人", row.get("owner") or "未分配"))

@@ -471,6 +471,7 @@ class Evaluation(AccountOwned, TimestampMixin, Base):
     __tablename__ = "evaluations"
     __table_args__ = (
         Index("ix_evaluations_application_id", "application_id"),
+        Index("ix_evaluations_latest", "application_id", "created_at", "id"),
         Index("ix_evaluations_total_score", "total_score"),
     )
 
@@ -586,6 +587,7 @@ class Offer(AccountOwned, TimestampMixin, Base):
     __tablename__ = "offers"
     __table_args__ = (
         Index("ix_offers_application_id", "application_id"),
+        Index("ix_offers_latest", "application_id", "created_at", "id"),
         Index("ix_offers_status", "status"),
         Index("ix_offers_token", "candidate_token"),
     )

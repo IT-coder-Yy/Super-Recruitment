@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import desc, func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy.orm import Session, defer, joinedload, load_only
 from starlette.middleware.sessions import SessionMiddleware
 
 from app.config import (
@@ -72,7 +72,7 @@ from app.models import (
     User,
 )
 from app.schemas import CandidateListParams, EvaluationCreate, EvaluationDimension, InterviewCreate, InterviewSlotCreate
-from app.workbench import STAGES, appointment_time, build_workbench_context
+from app.workbench import STAGES, appointment_time, build_workbench_context, latest_application_record_id
 from app.interview_calendar import build_interview_calendar
 from app.services.auth import current_actor, current_user_id, normalize_username, verify_password
 from app.ownership import AccountAccessDenied, account_scope
@@ -372,13 +372,17 @@ def _value(value: Any) -> Any:
 
 
 def _latest(items: list[Any]) -> Any | None:
-    return max(items, key=lambda item: item.created_at) if items else None
+    return max(items, key=lambda item: (item.created_at, item.id), default=None)
 
 
 def _application_row(application: Application) -> dict[str, Any]:
     evaluation = _latest(application.evaluations)
     attempt = max(application.evaluation_attempts, key=lambda a: a.id) if application.evaluation_attempts else None
     interview = max(application.interviews, key=lambda item: item.round) if application.interviews else None
+    return _summary_row(application, evaluation, attempt, interview)
+
+
+def _summary_row(application, evaluation, attempt, interview) -> dict[str, Any]:
     return {
         "id": application.id,
         "candidate_id": application.candidate_id,
@@ -412,19 +416,21 @@ def _application_row(application: Application) -> dict[str, Any]:
 
 
 def _applications_query(ids):
-    return (select(Application).where(Application.id.in_(ids))
+    return (select(Application, Evaluation, EvaluationAttempt, Interview).select_from(Application)
+        .outerjoin(Evaluation, Evaluation.id == latest_application_record_id(Evaluation, Evaluation.created_at.desc(), Evaluation.id.desc()))
+        .outerjoin(EvaluationAttempt, EvaluationAttempt.id == latest_application_record_id(EvaluationAttempt, EvaluationAttempt.id.desc()))
+        .outerjoin(Interview, Interview.id == latest_application_record_id(Interview, Interview.round.desc()))
+        .where(Application.id.in_(ids))
         .options(joinedload(Application.candidate).load_only(Candidate.name, Candidate.email, Candidate.phone),
                  joinedload(Application.job).load_only(Job.title, Job.recruitment_type),
-                 selectinload(Application.evaluations).defer(Evaluation.input_snapshot),
-                 selectinload(Application.evaluation_attempts).defer(EvaluationAttempt.input_snapshot),
-                 selectinload(Application.interviews).load_only(Interview.round, Interview.confirmed_start_at,
-                                                               Interview.meeting_url, Interview.meeting_status))
+                 defer(Evaluation.input_snapshot), defer(EvaluationAttempt.input_snapshot),
+                 load_only(Interview.id, Interview.confirmed_start_at, Interview.meeting_url, Interview.meeting_status))
         .order_by(Application.updated_at.desc(), Application.id.desc()))
 
 
 def _application_rows(session: Session, recruitment_type: str = "all", *, ids=None) -> list[dict[str, Any]]:
     query = _applications_query(_application_ids(recruitment_type) if ids is None else ids)
-    return [_application_row(item) for item in session.scalars(query)]
+    return [_summary_row(*row) for row in session.execute(query)]
 
 
 def _candidate_page(session: Session, kind: str, params: CandidateListParams, *, board: bool = False):
@@ -444,7 +450,7 @@ def _candidate_page(session: Session, kind: str, params: CandidateListParams, *,
     keyword = params.q.strip()
     if keyword:
         query = query.where(or_(*(column.icontains(keyword, autoescape=True)
-                                  for column in (Candidate.name, Job.title, Application.owner))))
+                                  for column in (Candidate.name, Candidate.phone, Job.title, Application.owner))))
     counts = dict(session.execute(query.with_only_columns(Application.status, func.count()).group_by(Application.status)).all())
     total = sum(counts.values())
     ids = query.order_by(Application.updated_at.desc(), Application.id.desc()).offset((params.page - 1) * params.limit).limit(params.limit)
@@ -2150,8 +2156,8 @@ def resolve_followup(task_id: int, session: Session = Depends(get_db)) -> dict[s
 
 def _export_rows(session: Session, recruitment_type: str = "all") -> list[dict[str, Any]]:
     records = []
-    for application in session.scalars(_applications_query(_application_ids(recruitment_type))):
-        row = _application_row(application)
+    for application, evaluation, attempt, interview in session.execute(_applications_query(_application_ids(recruitment_type))):
+        row = _summary_row(application, evaluation, attempt, interview)
         records.append({
             "candidate_name": row["candidate_name"],
             "job_title": row["job_title"],

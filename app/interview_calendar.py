@@ -9,7 +9,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.models import Application, Interview, InterviewStatus, Job
-from app.workbench import appointment_time
+from app.workbench import appointment_time, month_day_label
 
 
 def build_interview_calendar(
@@ -49,7 +49,7 @@ def build_interview_calendar(
             "job": interview.application.job.title,
             "round": interview.round,
             "time": start.strftime("%H:%M") + (f"—{end:%H:%M}" if end > start and end.date() == start.date() else ""),
-            "period": f"{start:%m月%d日 %H:%M}—{end:%m月%d日 %H:%M}" if end.date() != start.date() else "",
+            "period": f"{month_day_label(start)} {start:%H:%M}—{month_day_label(end)} {end:%H:%M}" if end.date() != start.date() else "",
             "status": "已完成" if interview.status == InterviewStatus.COMPLETED else "已确认",
             "href": f"/interviews?recruitment_type={interview.application.job.recruitment_type}#interview-{interview.id}",
         }

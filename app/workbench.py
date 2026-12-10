@@ -50,6 +50,10 @@ def appointment_time(value: datetime) -> datetime:
     return value.replace(tzinfo=zone) if value.tzinfo is None else value.astimezone(zone)
 
 
+def month_day_label(value: datetime) -> str:
+    return f"{value.month:02d}月{value.day:02d}日"
+
+
 def build_workbench_context(
     session: Session,
     rows: list[dict[str, Any]],
@@ -99,7 +103,7 @@ def build_workbench_context(
             card["note"] = ""
             card["facts"] = []
             card["updated_label"] = (
-                _utc(row["updated_at"]).astimezone(local_zone).strftime("%m月%d日")
+                month_day_label(_utc(row["updated_at"]).astimezone(local_zone))
                 if row.get("updated_at") else ""
             )
             if stage_key == "review":
@@ -130,7 +134,8 @@ def build_workbench_context(
                 else:
                     card["action"] = "安排面试"
                 if row.get("interview_time"):
-                    card["facts"].append(("面试时间", appointment_time(row["interview_time"]).strftime("%m月%d日 %H:%M")))
+                    interview_time = appointment_time(row["interview_time"])
+                    card["facts"].append(("面试时间", f"{month_day_label(interview_time)} {interview_time:%H:%M}"))
                 card["facts"].append(("负责人", row.get("owner") or "未分配"))
                 card["note"] = {
                     "interview_pending": "等待安排面试时段。", "scheduling": "正在协调面试时间。",

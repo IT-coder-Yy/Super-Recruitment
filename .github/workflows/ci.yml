@@ -22,9 +22,14 @@ jobs:
 
       - name: Check tracked files for merge conflict markers
         run: |
-          status=0
-          git grep -nI -E '^(<{7}|[|]{7}|={7}|>{7})([[:space:]]|$)' -- . || status=$?
-          test "$status" -eq 1
+          no_markers() {
+            local status=0
+            git grep -nI -E "$@" || status=$?
+            test "$status" -eq 1
+          }
+          no_markers '^(<{7}|[|]{7}|>{7})([[:space:]]|$)' -- .
+          # A standalone line of equals signs is a valid heading underline in these formats.
+          no_markers '^={7}[[:space:]]*$' -- . ':(exclude,icase)*.md' ':(exclude,icase)*.markdown' ':(exclude,icase)*.rst' ':(exclude,icase)*.adoc'
 
   regression:
     name: Regression tests
@@ -56,6 +61,10 @@ jobs:
         run: |
           mkdir -p .test-runs
           python -u scripts/run_tests.py 2>&1 | tee .test-runs/regression.log
+          for result_dir in .test-runs/checks-*; do
+            test -s "$result_dir/pytest.xml"
+            test -s "$result_dir/isolation.json"
+          done
 
       - name: Upload test reports
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}

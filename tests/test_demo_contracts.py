@@ -488,7 +488,10 @@ def test_upgrade_backup_is_reentrant_and_restorable(tmp_path, monkeypatch):
     (legacy/".env").write_text("LLM_PROVIDER=mock\nSMTP_HOST=\nWECOM_WEBHOOK_URL=\n", encoding="utf-8")
     environment = {**os.environ, "DATABASE_URL": f"sqlite:///{restored.as_posix()}", "APP_SECRET_KEY": "synthetic-rollback-only", "LLM_PROVIDER": "mock", "SMTP_HOST": "", "WECOM_WEBHOOK_URL": ""}
     code = '''
-import json, re, socket
+import json, locale, re, socket, sys
+# 固定旧版本在 Windows 上使用系统区域编码格式化中文日期。
+if sys.platform == 'win32':
+    locale.setlocale(locale.LC_CTYPE, '.UTF-8')
 socket.create_connection=lambda *a,**k: (_ for _ in ()).throw(AssertionError("external call"))
 from fastapi.testclient import TestClient
 from app.main import app

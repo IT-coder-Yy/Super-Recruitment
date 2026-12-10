@@ -1,5 +1,6 @@
 {% extends "public_base.html" %}
 {% block title %}选择面试时间 · TalentFlow{% endblock %}
+{% macro month_day(value) %}{{ "%02d月%02d日"|format(value.month, value.day) }}{% endmacro %}
 {% block content %}
 <main id="main-content" class="public-content">
   <article class="public-document">
@@ -14,8 +15,8 @@
         {% set start = slot.start_at|appointment_time %}{% set end = slot.end_at|appointment_time %}
         <form method="post" action="/schedule/{{ token }}/confirm" class="public-slot" data-public-form>
           <input type="hidden" name="slot_id" value="{{ slot.id }}">
-          <div><strong><time datetime="{{ start.isoformat() }}">{{ start.strftime('%Y年%m月%d日') }}</time></strong><span>{{ start.strftime('%H:%M') }} – {% if end.date() != start.date() %}{{ end.strftime('%m月%d日 ') }}{% endif %}{{ end.strftime('%H:%M') }}</span></div>
-          <button class="button button-primary" type="submit" data-pending-label="正在确认…" aria-label="确认 {{ start.strftime('%m月%d日 %H:%M') }} 的面试时段">确认此时段</button>
+          <div><strong><time datetime="{{ start.isoformat() }}">{{ start.strftime('%Y') }}年{{ month_day(start) }}</time></strong><span>{{ start.strftime('%H:%M') }} – {% if end.date() != start.date() %}{{ month_day(end) }} {% endif %}{{ end.strftime('%H:%M') }}</span></div>
+          <button class="button button-primary" type="submit" data-pending-label="正在确认…" aria-label="确认 {{ month_day(start) }} {{ start.strftime('%H:%M') }} 的面试时段">确认此时段</button>
         </form>
         {% else %}
         <div class="empty-state"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#calendar"/></svg><h2>暂无可用时段</h2><p>请联系招聘负责人重新生成候选时间。</p></div>

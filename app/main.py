@@ -273,6 +273,11 @@ def _session_auth_tag(user: User) -> str:
     return hmac.digest(SESSION_SECRET.encode(), user.password_hash.encode(), "sha256").hex()
 
 
+def _user_for_login(session: Session, user_id: int, sid: str):
+    return session.scalar(select(User).join(LoginSession).where(
+        LoginSession.id == sid, User.id == user_id, LoginSession.expires_at > datetime.now(timezone.utc)))
+
+
 @app.middleware("http")
 async def require_authentication(request: Request, call_next):
     path = request.url.path
@@ -296,8 +301,7 @@ async def require_authentication(request: Request, call_next):
     sid = request.session.get("sid")
     if isinstance(user_id, int) and isinstance(sid, str):
         with SessionLocal() as session:
-            user = session.scalar(select(User).join(LoginSession).where(
-                LoginSession.id == sid, User.id == user_id, LoginSession.expires_at > datetime.now(timezone.utc)))
+            user = _user_for_login(session, user_id, sid)
 
     auth_tag = request.session.get("auth_tag")
     if user is None or not user.is_active or not isinstance(auth_tag, str) or not secrets.compare_digest(auth_tag, _session_auth_tag(user)):

@@ -9,7 +9,7 @@ from app.config import ensure_runtime_dirs, reload_env
 ensure_runtime_dirs()
 reload_env()
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, insert, select, update
 from app.db import Base, SessionLocal, engine, init_db
 from app.migrations import backup_database
 from app.models import AuditLog, LoginSession, Notification, NotificationStatus, User
@@ -113,8 +113,10 @@ def main() -> None:
     transfer.add_argument("username")
     args = parser.parse_args()
     password = _password() if args.command in {"create", "reset-password"} else None
-    backup = backup_database(engine)
-    init_db()
+    backup = None
+    if args.command != "logout-all":
+        backup = backup_database(engine)
+        init_db()
     counts = None
     with account_scope(None), SessionLocal.begin() as session:
         if args.command == "create":
@@ -135,8 +137,8 @@ def main() -> None:
                                      confirmed_mail_ids=args.confirm_assigned_mail if args.command == "assign-legacy" else None)
             elif args.command == "logout-all":
                 session.execute(delete(LoginSession).where(LoginSession.user_id == user.id))
-                session.add(AuditLog(owner_user_id=user.id, actor="本机账号管理", action="account.sessions_revoked",
-                                     entity_type="user", entity_id=user.id))
+                session.execute(insert(AuditLog).values(owner_user_id=user.id, actor="本机账号管理",
+                                action="account.sessions_revoked", entity_type="user", entity_id=user.id))
             else:
                 changes = {key: value == "yes" for key, value in {"is_active": args.active, "is_admin": args.admin,
                            "can_approve_offers": args.approve_offers}.items() if value is not None}
@@ -147,6 +149,9 @@ def main() -> None:
                     session.execute(delete(LoginSession).where(LoginSession.user_id == user.id))
                 session.add(AuditLog(owner_user_id=user.id, actor="本机账号管理", action="account.permissions_updated",
                                      entity_type="user", entity_id=user.id, before_data=before, after_data=changes))
+    if args.command == "logout-all":
+        print("已撤销该账号的全部登录。")
+        return
     if counts is not None:
         print("迁移行数：", counts)
     if args.command == "assign-legacy" and args.confirm_assigned_mail:

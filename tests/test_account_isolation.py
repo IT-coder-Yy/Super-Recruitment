@@ -272,7 +272,18 @@ def test_logout_revokes_only_this_login_in_storage(secure_env):
         login(second, "owner-a")
         assert first.post("/logout", data={"csrf_token": headers["X-CSRF-Token"]}, follow_redirects=False).status_code == 303
         with factory() as db:
-            assert db.scalars(sessions).one() != first_id
+            active_id = db.scalars(sessions).one()
+            assert active_id != first_id
+        code = """import json, sys
+from app.main import _user_for_login
+from app.db import SessionLocal
+owner, revoked, active = json.load(sys.stdin)
+with SessionLocal() as db:
+    assert _user_for_login(db, owner, revoked) is None
+    assert _user_for_login(db, owner, active).id == owner
+"""
+        subprocess.run([sys.executable, "-B", "-c", code], input=json.dumps([owner_id, first_id, active_id]),
+                       text=True, check=True, env={**os.environ, "DATABASE_URL": str(factory.kw["bind"].url)})
         assert first.get("/api/candidates").status_code == 401
         assert second.get("/api/candidates").status_code == 200
 

@@ -1,5 +1,6 @@
 """按本账号的业务关联清除个人资料，保留不含快照的审计事件。"""
 from datetime import timedelta
+import os
 from pathlib import Path
 
 from sqlalchemy import delete, func, or_, select, update
@@ -8,13 +9,23 @@ from sqlalchemy.orm import Session
 from app import config
 from app.models import (AuditLog, Candidate, CandidateSource, Evaluation, ExamDispatch, ExamResource, FollowUpTask,
                         ImportFile, ImportTask, ImportTaskStatus, InterviewSlot, Notification, NotificationStatus,
-                        OnboardingTask, PendingUploadRemoval, utc_now)
+                        OnboardingTask, PendingPurgeAudit, PendingPurgeFile, PendingUploadRemoval, utc_now)
 from app.services import imports
 from app.services.workflow import write_audit_log
 
 
 def _identities(records, *kinds):
     return [(kind, record.id, record.created_at) for record in records for kind in kinds]
+
+
+def _import_events(task):
+    return select(AuditLog).where(AuditLog.owner_user_id == task.owner_user_id, AuditLog.entity_type == "import_task",
+                                  AuditLog.entity_id == task.id, AuditLog.created_at >= task.created_at)
+
+
+def _import_creation_id(task):
+    return _import_events(task).with_only_columns(func.max(AuditLog.id)).where(
+        AuditLog.action == "import_task.created").correlate(ImportTask)
 
 
 def _matches(model, targets, end):
@@ -37,6 +48,7 @@ def _matches(model, targets, end):
 
 
 def _clear_history(session, targets, cleared_at, end=None):
+    cleared = set()
     groups = [(targets, end)]
     for model, kinds in ((FollowUpTask, ("follow_up", "follow_up_task")), (Notification, ("notification",))):
         copies = {}
@@ -52,8 +64,24 @@ def _clear_history(session, targets, cleared_at, end=None):
             session.execute(delete(model).where(model.id.in_(copies)))
     for records, cutoff in groups:
         for where in _matches(AuditLog, records, cutoff):
-            session.execute(update(AuditLog).where(where).values(before_data=None, after_data=None, details=None,
-                            purged_at=func.coalesce(AuditLog.purged_at, cleared_at)))
+            cleared.update(session.scalars(update(AuditLog).where(where).values(before_data=None, after_data=None, details=None,
+                           purged_at=func.coalesce(AuditLog.purged_at, cleared_at)).returning(AuditLog.id)))
+    return cleared
+
+
+def _record_purge(session, action, kind, key, cleared_at, filenames, audit_ids):
+    receipt = write_audit_log(session, actor="HR", action=action, entity_type=kind, entity_id=key)
+    receipt.purged_at = cleared_at
+    if not filenames:
+        return
+    session.flush()
+    session.execute(PendingPurgeFile.__table__.insert(), [{"filename": name, "receipt_id": receipt.id} for name in filenames])
+    ids = list(audit_ids | {receipt.id})
+    for offset in range(0, len(ids), 500):
+        held = session.scalars(update(AuditLog).where(AuditLog.id.in_(ids[offset:offset + 500]),
+            AuditLog.purged_at == cleared_at).values(purged_at=None).returning(AuditLog.id)).all()
+        if held:
+            session.execute(PendingPurgeAudit.__table__.insert(), [{"audit_id": key, "receipt_id": receipt.id} for key in held])
 
 
 def expire_purged_audits(session: Session) -> None:
@@ -62,7 +90,7 @@ def expire_purged_audits(session: Session) -> None:
         raise ValueError("AUDIT_RETENTION_DAYS 必须为正整数")
     session.execute(update(AuditLog).where(AuditLog.owner_user_id.is_(None), AuditLog.purged_at.is_not(None))
                     .values(purged_at=None))
-    session.execute(delete(AuditLog).where(AuditLog.owner_user_id.is_not(None),
+    session.execute(delete(AuditLog).where(AuditLog.owner_user_id.is_not(None), ~AuditLog.id.in_(select(PendingPurgeAudit.audit_id)),
                     AuditLog.purged_at <= utc_now() - timedelta(days=days)))
     session.commit()
 
@@ -70,35 +98,42 @@ def expire_purged_audits(session: Session) -> None:
 def _candidate_imports(session, candidate, app_ids):
     sources = {s.raw_payload["import_task_id"]: s.created_at for s in candidate.sources if s.platform == "file"
                and type((s.raw_payload or {}).get("import_task_id")) is int}
-    tasks = select(ImportTask).where(ImportTask.owner_user_id == candidate.owner_user_id,
+    tasks = select(ImportTask, _import_creation_id(ImportTask).scalar_subquery()).where(ImportTask.owner_user_id == candidate.owner_user_id,
         ImportTask.status == ImportTaskStatus.CONFIRMED, or_(ImportTask.confirmed_application_id.in_(app_ids),
         ImportTask.confirmed_application_id.is_(None) & ImportTask.id.in_(sources)))
-    result = []
-    for task in session.scalars(tasks):
+    result, targets = [], []
+    for task, birth_id in session.execute(tasks):
         if task.confirmed_application_id is None:
             source_time = sources[task.id]
             if task.created_at > source_time:
                 continue
-            last = session.scalar(select(AuditLog).where(AuditLog.owner_user_id == candidate.owner_user_id,
-                AuditLog.entity_type == "import_task", AuditLog.entity_id == task.id, AuditLog.created_at >= task.created_at,
-                AuditLog.action.in_(["import_task.created", "import_task.confirmed"])).order_by(AuditLog.id.desc()).limit(1))
+            last = session.scalar(_import_events(task).where(AuditLog.action.in_(["import_task.created", "import_task.confirmed"]))
+                                  .order_by(AuditLog.id.desc()).limit(1))
             link = (last.after_data or {}) if last and last.action == "import_task.confirmed" else {}
             if link.get("candidate_id") is not None and link["candidate_id"] != candidate.id:
                 continue
             if task.created_at == source_time and not (last and last.created_at >= source_time
                     and link.get("candidate_id") == candidate.id and link.get("application_id") in app_ids):
                 raise ValueError(f"导入 #{task.id} 与来源的创建时间相同，缺少可核对的投递确认记录")
+        if birth_id is None:
+            confirmed = _import_events(task).where(AuditLog.action == "import_task.confirmed",
+                AuditLog.after_data["candidate_id"].as_integer() == candidate.id,
+                AuditLog.after_data["application_id"].as_integer().in_(app_ids))
+            birth_id = session.scalar(confirmed.with_only_columns(func.max(AuditLog.id)))
+            if birth_id is None and session.scalar(_import_events(task).with_only_columns(AuditLog.id).limit(1)):
+                raise ValueError(f"无法区分导入 #{task.id} 的历史记录，请先核对归属")
         result.append(task)
-    return result
+        targets.append(("import_task", task.id, task.created_at, birth_id or 0))
+    return result, targets
 
 
 def purge_candidate(session: Session, candidate: Candidate) -> set[str]:
     applications = candidate.applications
     app_ids = [item.id for item in applications]
     interviews = [item for app in applications for item in app.interviews]
-    tasks = _candidate_imports(session, candidate, app_ids)
-    targets = (_identities([candidate], "candidate") + _identities(applications, "application")
-               + _identities(candidate.sources, "candidate_source") + _identities(tasks, "import_task")
+    tasks, targets = _candidate_imports(session, candidate, app_ids)
+    targets += (_identities([candidate], "candidate") + _identities(applications, "application")
+               + _identities(candidate.sources, "candidate_source")
                + _identities(interviews, "interview") + _identities((o for app in applications for o in app.offers), "offer"))
     for model, condition, kinds in (
         (InterviewSlot, InterviewSlot.interview_id.in_([i.id for i in interviews]), ("interview_slot",)),
@@ -108,11 +143,11 @@ def purge_candidate(session: Session, candidate: Candidate) -> set[str]:
     ):
         targets.extend(_identities(session.execute(select(model.id, model.created_at).where(condition)), *kinds))
     cleared_at = utc_now()
-    _clear_history(session, targets, cleared_at)
+    cleared = _clear_history(session, targets, cleared_at)
     session.execute(update(ImportTask).where(ImportTask.duplicate_json["candidate_id"].as_integer() == candidate.id,
                     ImportTask.updated_at >= candidate.created_at).values(duplicate_json=None))
     filenames = _remove_import_tasks(session, tasks)
-    write_audit_log(session, actor="HR", action="candidate.deleted", entity_type="candidate", entity_id=candidate.id).purged_at = cleared_at
+    _record_purge(session, "candidate.deleted", "candidate", candidate.id, cleared_at, filenames, cleared)
     session.delete(candidate)
     session.commit()
     return filenames
@@ -133,9 +168,14 @@ def queue_upload_removals(session, files):
         path = config.ROOT_DIR / file_path
         if path.parent.resolve() != upload_dir or path.resolve().parent != upload_dir or path.name != name:
             raise ValueError("附件位置与上传记录不符，请检查存储目录后重试")
+        if name in filenames:
+            continue
         filenames.add(name)
-    for filename in filenames:
-        session.merge(PendingUploadRemoval(filename=filename))
+        try:
+            identity = _file_identity(path)
+        except OSError:
+            identity = None
+        session.merge(PendingUploadRemoval(filename=name, file_identity=identity))
     return filenames
 
 
@@ -145,8 +185,10 @@ def purge_orphan_import(session: Session, task: ImportTask) -> set[str]:
         CandidateSource.raw_payload["import_task_id"].as_integer() == task.id)
     if task.status != ImportTaskStatus.CONFIRMED or task.confirmed_application_id or session.scalar(live_source.limit(1)):
         raise ValueError("只有候选人已删除的遗留导入可在这里清除")
-    events = select(AuditLog).where(AuditLog.entity_type == "import_task", AuditLog.entity_id == task.id,
-                                    AuditLog.created_at >= task.created_at, AuditLog.action == "import_task.confirmed")
+    birth_id = session.scalar(_import_creation_id(task))
+    if birth_id is None:
+        raise ValueError(f"缺少导入 #{task.id} 的创建记录，已保留遗留导入")
+    events = _import_events(task).where(AuditLog.id > birth_id, AuditLog.action == "import_task.confirmed")
     confirmed = session.scalar(events.order_by(AuditLog.id.desc()).limit(1))
     link = (confirmed.after_data or {}) if confirmed else {}
     cid, aid = link.get("candidate_id"), link.get("application_id")
@@ -197,20 +239,21 @@ def purge_orphan_import(session: Session, task: ImportTask) -> set[str]:
                 AuditLog.after_data["interview_id"].as_integer() == key, AuditLog.id.between(event_id, end.id))
             targets.extend(("interview_slot", slot, created, log_id) for slot, created, log_id in session.execute(slots))
     cleared_at = utc_now()
-    _clear_onboarding_notes(session, aid, app_start, end, cleared_at)
+    cleared = _clear_onboarding_notes(session, aid, app_start, end, cleared_at)
     # 若还有同一人同一时期的孤立导入，其确认记录仍需要这些生命周期边界。
     sibling = session.scalar(select(ImportTask.id).join(AuditLog, AuditLog.entity_id == ImportTask.id).where(
         ImportTask.id != task.id, ImportTask.confirmed_application_id.is_(None), ImportTask.status == ImportTaskStatus.CONFIRMED,
         AuditLog.entity_type == "import_task", AuditLog.action == "import_task.confirmed", AuditLog.id > prior_delete,
         AuditLog.id <= end.id, AuditLog.created_at >= ImportTask.created_at,
+        AuditLog.id > _import_creation_id(ImportTask).scalar_subquery(),
         AuditLog.after_data["candidate_id"].as_integer() == cid).limit(1))
-    _clear_history(session, targets, cleared_at, end)
-    _clear_history(session, _identities([task], "import_task"), cleared_at)
+    cleared.update(_clear_history(session, targets, cleared_at, end))
+    cleared.update(_clear_history(session, [("import_task", task.id, task.created_at, birth_id)], cleared_at))
     if sibling:
         boundaries = [end.id] + ([candidate.id] if candidate is not None else [])
         session.execute(update(AuditLog).where(AuditLog.id.in_(boundaries)).values(purged_at=None))
     filenames = _remove_import_tasks(session, [task])
-    write_audit_log(session, actor="HR", action="import_task.purged", entity_type="import_task", entity_id=task.id).purged_at = cleared_at
+    _record_purge(session, "import_task.purged", "import_task", task.id, cleared_at, filenames, cleared)
     session.commit()
     return filenames
 
@@ -221,7 +264,7 @@ def _clear_onboarding_notes(session, application_id, start, end, cleared_at):
         & (OnboardingTask.owner_user_id == AuditLog.owner_user_id)).where(
         AuditLog.entity_type == "onboarding_task", AuditLog.action == "onboarding_task.completed",
         AuditLog.id.between(start.id, end.id), AuditLog.created_at.between(start.created_at, end.created_at))
-    unresolved = []
+    unresolved, cleared = [], set()
     for log, live_application in session.execute(notes):
         if not any((log.before_data, log.after_data, log.details)):
             continue
@@ -234,49 +277,69 @@ def _clear_onboarding_notes(session, application_id, start, end, cleared_at):
         elif application_id in owners:
             log.before_data = log.after_data = log.details = None
             log.purged_at = cleared_at
+            cleared.add(log.id)
     if unresolved:
         raise ValueError(f"无法确认入职备注所属投递，请核对审计 {'、'.join(unresolved)} 后重试")
+    return cleared
 
 
 def _file_identity(path: Path):
     try:
         info = path.stat()
     except FileNotFoundError:
-        return path.resolve()
-    return (info.st_dev, info.st_ino) if info.st_ino else path.resolve()
+        return os.path.normcase(str(path.resolve()))
+    return f"{info.st_dev}:{info.st_ino}" if info.st_ino else os.path.normcase(str(path.resolve()))
 
 
 def finish_file_removals(session: Session, filenames: set[str] | None = None) -> int:
     """提交清除事务后才删除原件。文件暂时被占用或进程中断时，待办留给下次执行。"""
-    pending = select(PendingUploadRemoval.filename)
-    if filenames is not None and not filenames:
-        return 0
-    remaining = set()
+    # 先认领本次文件和已登记的硬链接，在同一写事务中核对业务引用。
+    claim = update(PendingUploadRemoval).values(filename=PendingUploadRemoval.filename)
+    if filenames is not None:
+        if not filenames:
+            return 0
+        direct = PendingUploadRemoval.filename.in_(filenames)
+        aliases = select(PendingUploadRemoval.file_identity).where(direct)
+        claim = claim.where(direct | PendingUploadRemoval.file_identity.in_(aliases))
+    groups = {}
+    for name, identity in session.execute(claim.returning(PendingUploadRemoval.filename, PendingUploadRemoval.file_identity)):
+        groups.setdefault(identity or name, []).append(name)
+    remaining = 0
+    receipts = set()
     shared_files = None
-    for name in session.scalars(pending).all():
-        path = imports.UPLOAD_DIR / name
-        if Path(name).name != name:
-            remaining.add(name)
-            continue
-        # 先认领再操作文件。事务提交前崩溃会留下待办，且备份期间不能移走附件。
-        claimed = session.execute(update(PendingUploadRemoval).where(PendingUploadRemoval.filename == name).values(filename=name))
-        if not claimed.rowcount:
-            continue
-        # 只读取存储路径。旧记录可使用相对路径、不同大小写或指向原件的链接。
+    for names in groups.values():
+        paths = [imports.UPLOAD_DIR / name for name in names]
         try:
-            if path.resolve().parent != imports.UPLOAD_DIR.resolve():
-                remaining.add(name)
+            if any(Path(name).name != name or path.resolve().parent != imports.UPLOAD_DIR.resolve() for name, path in zip(names, paths)):
+                remaining += len(names)
                 continue
             if shared_files is None:
                 files, resources = ImportFile.__table__, ExamResource.__table__
                 references = select(files.c.file_path).union_all(select(resources.c.file_path).where(resources.c.file_path.is_not(None)))
                 shared_files = {_file_identity(config.ROOT_DIR / ref) for ref in session.scalars(references)}
-            if _file_identity(path) in shared_files:
-                remaining.add(name)
+            if any(_file_identity(path) in shared_files for path in paths):
+                remaining += len(names)
                 continue
-            path.unlink(missing_ok=True)
-            session.execute(delete(PendingUploadRemoval).where(PendingUploadRemoval.filename == name))
+            for path in paths:
+                path.unlink(missing_ok=True)
         except (OSError, RuntimeError):
-            remaining.add(name)
+            remaining += len(names)
+            continue
+        receipts.update(session.scalars(delete(PendingPurgeFile).where(PendingPurgeFile.filename.in_(names))
+                        .returning(PendingPurgeFile.receipt_id)))
+        session.execute(delete(PendingUploadRemoval).where(PendingUploadRemoval.filename.in_(names)))
+    _complete_file_audits(session, list(receipts))
     session.commit()
-    return len(remaining if filenames is None else remaining & filenames)
+    return remaining
+
+
+def _complete_file_audits(session, receipts):
+    # 最后一个引用可能由其他账号释放，仅更新关联的匿名审计的完成时间。
+    audit, held, files = AuditLog.__table__, PendingPurgeAudit.__table__, PendingPurgeFile.__table__
+    waiting = select(held.c.audit_id).join(files, files.c.receipt_id == held.c.receipt_id).where(held.c.audit_id == audit.c.id).exists()
+    completed_at = utc_now()
+    for offset in range(0, len(receipts), 500):
+        batch = held.c.receipt_id.in_(receipts[offset:offset + 500])
+        session.execute(audit.update().where(audit.c.id.in_(select(held.c.audit_id).where(batch)),
+                        audit.c.owner_user_id.is_not(None), ~waiting).values(purged_at=completed_at))
+        session.execute(held.delete().where(batch, ~held.c.receipt_id.in_(select(files.c.receipt_id))))

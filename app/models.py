@@ -184,6 +184,19 @@ class User(TimestampMixin, Base):
 class PendingUploadRemoval(Base):
     __tablename__ = "pending_upload_removals"
     filename: Mapped[str] = mapped_column(String(255), primary_key=True)
+    file_identity: Mapped[str | None] = mapped_column(String, index=True)
+
+
+class PendingPurgeFile(Base):
+    __tablename__ = "pending_purge_files"
+    filename: Mapped[str] = mapped_column(ForeignKey("pending_upload_removals.filename", ondelete="CASCADE"), primary_key=True)
+    receipt_id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+
+
+class PendingPurgeAudit(Base):
+    __tablename__ = "pending_purge_audits"
+    receipt_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    audit_id: Mapped[int] = mapped_column(ForeignKey("audit_logs.id", ondelete="CASCADE"), primary_key=True, index=True)
 
 
 class Candidate(AccountOwned, TimestampMixin, Base):

@@ -1,6 +1,7 @@
 """恢复旧附件路径时必须只读取备份副本，不能回到原目录。"""
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -72,6 +73,58 @@ def test_interrupted_backup_expires_with_its_attachments(tmp_path, monkeypatch):
     monkeypatch.setenv("BACKUP_RETENTION_DAYS", "7")
     migrations.expire_backups(engine)
     assert not list(folder.iterdir())
+    engine.dispose()
+
+
+@pytest.mark.parametrize("scenario", ["snapshot-interrupted", "linked-directory"])
+def test_owned_backup_expires_on_day_fifteen(tmp_path, monkeypatch, scenario):
+    from app import migrations
+    from app.db import create_db_engine
+
+    database = tmp_path / "staff.db"
+    with sqlite3.connect(database) as conn:
+        conn.execute("CREATE TABLE fixture(value INTEGER)")
+    conn.close()
+    engine = create_db_engine("sqlite:///" + database.as_posix())
+    folder = tmp_path / "backups"
+    if scenario == "linked-directory":
+        target = tmp_path / "archive"
+        target.mkdir()
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(target), str(folder))
+        else:
+            folder.symlink_to(target, target_is_directory=True)
+    monkeypatch.setattr(migrations.config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(migrations.config, "UPLOAD_DIR", tmp_path / "uploads")
+    monkeypatch.setattr(migrations.config, "ENV_FILE", tmp_path / "runtime.env")
+    monkeypatch.setenv("BACKUP_RETENTION_DAYS", "7")
+    day = datetime.now(timezone.utc)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return day.astimezone(tz)
+    monkeypatch.setattr(migrations, "datetime", Clock)
+    if scenario == "snapshot-interrupted":
+        connect = sqlite3.connect
+        class Interrupted(sqlite3.Connection):
+            def backup(self, destination, **kwargs):
+                super().backup(destination, **kwargs)
+                raise OSError("测试快照写入后中断")
+        with monkeypatch.context() as fault:
+            fault.setattr(sqlite3, "connect", lambda *args, **kw: connect(*args, factory=Interrupted, **kw))
+            with pytest.raises(OSError, match="快照"):
+                migrations.backup_database(engine)
+        partial, = folder.glob("*.db")
+        assert partial.is_file()
+        day += timedelta(days=1)
+    migrations.backup_database(engine)
+    assert list(folder.glob("*.db"))
+    foreign = folder / "keep.txt"
+    foreign.write_text("fixture")
+    day += timedelta(days=15 if scenario == "linked-directory" else 14)
+    migrations.expire_backups(engine)
+    assert {entry.name for entry in folder.iterdir()} == {foreign.name}
     engine.dispose()
 
 
@@ -181,6 +234,9 @@ def test_maintenance_backup_uses_deployment_paths(tmp_path, monkeypatch, source,
     shutil.copytree(Path(__file__).resolve().parents[1] / "app", tmp_path / "app",
                     ignore=shutil.ignore_patterns("__pycache__", "static", "templates"))
     data = tmp_path / "recruitment data"
+    # 在 Windows 上固定复现个人配置备份超过 260 字符的部署深度。
+    if os.name == "nt" and len(str(data)) < 169:
+        data /= "d" * (169 - len(str(data)))
     database = data / "sqlite" / "recruitment.db"
     runtime = tmp_path / "deployed settings.env"
     files = {"uploads/resume.txt": data / "uploads" / "resume.txt", "runtime.env": runtime,

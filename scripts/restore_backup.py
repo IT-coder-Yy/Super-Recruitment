@@ -5,10 +5,15 @@ import json
 from pathlib import Path
 import shutil
 import sqlite3
+import sys
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app.backup_paths import storage_path
 
 
 def restore(backup: Path, destination: Path) -> Path:
-    backup, destination = backup.resolve(), destination.resolve()
+    backup, destination = storage_path(backup), destination.resolve()
     manifest = json.loads(backup.with_suffix(".json").read_text(encoding="utf-8"))
     if hashlib.sha256(backup.read_bytes()).hexdigest() != manifest["sha256"]:
         raise ValueError("数据库备份哈希不匹配")

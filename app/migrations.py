@@ -18,10 +18,12 @@ from sqlalchemy import JSON, Engine, and_, func, inspect, literal, or_, select, 
 from sqlalchemy.schema import CreateTable
 
 from app import config
+from app.backup_paths import storage_path
 
 
 ADDED_COLUMNS = {
     "audit_logs": {"purged_at": "DATETIME"},
+    "pending_upload_removals": {"file_identity": "VARCHAR"},
     "candidates": {"archived": "BOOLEAN NOT NULL DEFAULT 0"},
     "users": {"is_active": "BOOLEAN NOT NULL DEFAULT 1", "is_admin": "BOOLEAN NOT NULL DEFAULT 0",
               "can_approve_offers": "BOOLEAN NOT NULL DEFAULT 0"},
@@ -46,6 +48,28 @@ def _record_backup_source(db, identifier, path):
     db.execute("INSERT OR IGNORE INTO app_backup_source VALUES (1, ?, ?)", (identifier, str(path)))
 
 
+def _first_backup_marker(path):
+    info = path.stat()
+    return storage_path(path.parent) / f".{path.name}.{info.st_dev:x}-{info.st_ino:x}.backup-id"
+
+
+def _initial_backup_id(marker, *, reserve=False):
+    # 首份快照写盘前先保存编号。即使进程中断，重试仍能识别同一份快照。
+    if marker.is_symlink():
+        raise ValueError("备份来源标记不能是文件链接")
+    try:
+        return uuid.UUID(marker.read_text(encoding="ascii")).hex
+    except FileNotFoundError:
+        if not reserve:
+            return None
+    identifier = uuid.uuid4().hex
+    staged = marker.with_suffix(f".{identifier}.tmp")
+    with staged.open("x", encoding="ascii") as stream:
+        stream.write(identifier)
+    staged.replace(marker)
+    return identifier
+
+
 def _backup_tag(identifier, database):
     value = (identifier + ":" + os.path.normcase(database.name)).encode()
     return base64.urlsafe_b64encode(hashlib.sha256(value).digest()[:16]).decode().rstrip("=")
@@ -61,16 +85,18 @@ def expire_backups(engine: Engine) -> None:
     if engine.dialect.name != "sqlite" or engine.url.database in (None, ":memory:"):
         return
     database = Path(engine.url.database).resolve()
-    folder = database.parent / "backups"
     try:
-        if not folder.is_dir() or folder.resolve() != folder:
+        folder = storage_path(database.parent / "backups")
+        if not folder.is_dir():
             return
         manifests = {item.with_suffix(".json") for item in folder.iterdir() if item.suffix in {".json", ".db", ".files", ".partial"}}
         source = None
         if database.is_file():
             with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
                 source = _backup_source(db)
-    except (OSError, RuntimeError, sqlite3.Error) as exc:
+            if not source and (identifier := _initial_backup_id(_first_backup_marker(database))):
+                source = (identifier, str(database))
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
         warnings.warn(f"无法扫描备份，将在下次重试：{exc}", stacklevel=2)
         return
     prefix = "(?:b-([A-Za-z0-9_-]{22})|" + re.escape(database.stem) + ")"
@@ -122,14 +148,15 @@ def backup_database(engine: Engine) -> Path | None:
     path = Path(engine.url.database).resolve()
     if not path.is_file():
         return None
-    folder = path.parent / "backups"
+    folder = storage_path(path.parent / "backups")
     folder.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     # 数据库快照与附件复制期间保持同一个写锁，避免清除操作移走快照引用的原件。
     with closing(sqlite3.connect(path)) as guard:
         guard.execute("BEGIN IMMEDIATE")
         origin = _backup_source(guard)
-        identifier = origin[0] if origin else uuid.uuid4().hex
+        marker = _first_backup_marker(path)
+        identifier = origin[0] if origin else _initial_backup_id(marker, reserve=True)
         backup = folder / f"b-{_backup_tag(identifier, path)}-{stamp}-{uuid.uuid4().hex[:8]}.db"
         assets, manifest_path = backup.with_suffix(".files"), backup.with_suffix(".json")
         manifest = {"database": backup.name, "created_at": stamp, "original_database": str(path),
@@ -143,12 +170,18 @@ def backup_database(engine: Engine) -> Path | None:
         try:
             assets.mkdir()
             for name, original in (("uploads", config.UPLOAD_DIR), ("runtime.env", config.ENV_FILE), ("users", config.DATA_DIR / "users")):
+                original = storage_path(original)
                 if original.is_dir():
                     shutil.copytree(original, assets / name)
                 elif original.is_file():
                     shutil.copy2(original, assets / name)
         finally:
             guard.commit()
+            if not origin:
+                try:
+                    marker.unlink(missing_ok=True)
+                except OSError as exc:
+                    warnings.warn(f"备份来源已登记，临时标记暂时无法移除：{exc}", stacklevel=2)
     with closing(sqlite3.connect(backup)) as source:
         tables = [row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")]
         counts = {name: source.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0] for name in tables if name.replace("_", "").isalnum()}
@@ -181,7 +214,7 @@ def prepare_upgrade(engine: Engine) -> Path | None:
     backup = None
     with engine.connect() as connection:
         version_pending = ("app_schema_versions" not in tables or
-                           connection.scalar(text("SELECT COUNT(*) FROM app_schema_versions WHERE version BETWEEN 1 AND 8")) != 8)
+                           connection.scalar(text("SELECT COUNT(*) FROM app_schema_versions WHERE version BETWEEN 1 AND 9")) != 9)
     if (pending or version_pending) and engine.dialect.name == "sqlite" and engine.url.database not in (None, ":memory:"):
         backup = backup_database(engine)
     with engine.begin() as connection:
@@ -222,6 +255,30 @@ def _date_legacy_purges(connection) -> None:
         birth = connection.scalar(select(func.max(a.id)).where(subject, period, a.action == receipt.entity_type + ".created"))
         connection.execute(update(logs).where(subject, empty, a.id.between(birth or receipt.id, receipt.id))
                            .values(purged_at=cleared_at))
+
+
+def _hold_legacy_file_audits(connection):
+    from app.models import AuditLog, PendingPurgeAudit, PendingPurgeFile, PendingUploadRemoval
+
+    queue, logs = PendingUploadRemoval.__table__, AuditLog.__table__
+    names = connection.scalars(select(queue.c.filename)).all()
+    if not names:
+        return
+    from app.services.privacy import _file_identity
+    # 旧待办没有对应凭证。用保留的编号 0 把升级时已有的待办归为一批。
+    connection.execute(PendingPurgeFile.__table__.insert(), [{"receipt_id": 0, "filename": name} for name in names])
+    held = logs.c.owner_user_id.is_not(None) & logs.c.purged_at.is_not(None)
+    connection.execute(PendingPurgeAudit.__table__.insert().from_select(
+        ["receipt_id", "audit_id"], select(literal(0), logs.c.id).where(held)))
+    connection.execute(logs.update().where(held).values(purged_at=None))
+    uploads = config.UPLOAD_DIR.resolve()
+    for name in names:
+        path = uploads / name
+        try:
+            if Path(name).name == name and path.resolve().parent == uploads:
+                connection.execute(queue.update().where(queue.c.filename == name).values(file_identity=_file_identity(path)))
+        except (OSError, RuntimeError):
+            continue
 
 
 def upgrade_account_constraints(engine: Engine) -> None:
@@ -351,10 +408,11 @@ def finish_upgrade(engine: Engine) -> list[dict]:
         if engine.dialect.name == "sqlite" and engine.url.database not in (None, ":memory:"):
             db = connection.connection.driver_connection
             if not _backup_source(db):
-                _record_backup_source(db, uuid.uuid4().hex, Path(engine.url.database).resolve())
+                path = Path(engine.url.database).resolve()
+                _record_backup_source(db, _initial_backup_id(_first_backup_marker(path)) or uuid.uuid4().hex, path)
         for table in Base.metadata.tables.values():
             for index in table.indexes:
-                if "owner_user_id" in index.columns:
+                if "owner_user_id" in index.columns or "file_identity" in index.columns:
                     index.create(connection, checkfirst=True)
         connection.execute(text("""
             INSERT INTO application_sources (source_id, application_id, owner_user_id)
@@ -397,6 +455,9 @@ def finish_upgrade(engine: Engine) -> list[dict]:
         if not connection.scalar(text("SELECT 1 FROM app_schema_versions WHERE version=8")):
             _reopen_simulated_offers(connection)
             connection.execute(text("INSERT INTO app_schema_versions(version) VALUES (8)"))
+        if not connection.scalar(text("SELECT 1 FROM app_schema_versions WHERE version=9")):
+            _hold_legacy_file_audits(connection)
+            connection.execute(text("INSERT INTO app_schema_versions(version) VALUES (9)"))
         if engine.dialect.name == "sqlite" and connection.exec_driver_sql("PRAGMA foreign_key_check").fetchone():
             raise ValueError("迁移后的外键检查未通过，请保留失败副本并从备份恢复")
     return duplicates

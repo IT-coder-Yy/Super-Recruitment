@@ -84,8 +84,8 @@ def test_unattributed_application_birth_cannot_widen_purge(secure_env):
         assert db.get(AuditLog, confirmed.id).purged_at is None
 
 
-@pytest.mark.parametrize("exam_first", [False, True])
-def test_hardlinks_cleaned_after_last_reference(secure_env, exam_first):
+@pytest.mark.parametrize(("exam_first", "busy_alias"), [(False, False), (True, False), (False, True)])
+def test_hardlinks_cleaned_after_last_reference(secure_env, exam_first, busy_alias):
     client, other, headers, other_headers, factory, (owner, examiner) = secure_env
     record = upload(client, headers)
     with account_scope(owner), factory() as db:
@@ -108,7 +108,22 @@ def test_hardlinks_cleaned_after_last_reference(secure_env, exam_first):
         with factory() as db:
             if source.exists():
                 assert db.get(PendingUploadRemoval, source.name) is not None and response.status_code == 202
-        assert other.post(exam_url, headers=other_headers).status_code == 200
+        if busy_alias:
+            unlink = Path.unlink
+            def busy(path, *args, **kwargs):
+                if path == alias:
+                    raise PermissionError("测试硬链接暂时被占用")
+                return unlink(path, *args, **kwargs)
+            with patch.object(Path, "unlink", busy):
+                assert other.post(exam_url, headers=other_headers).status_code == 202
+            with factory() as db:
+                receipt = select(AuditLog).where(AuditLog.action == "candidate.deleted")
+                assert db.scalar(receipt).purged_at is None
+                assert finish_file_removals(db) == 0
+                db.expire_all()
+                assert db.scalar(receipt).purged_at is not None
+        else:
+            assert other.post(exam_url, headers=other_headers).status_code == 200
     assert not source.exists() and not alias.exists()
     with factory() as db:
         assert finish_file_removals(db) == 0
@@ -231,7 +246,7 @@ def test_unreadable_backup_scan_keeps_startup_running(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "init_db", lambda: init_db(engine))
     original = Path.iterdir
     def deny(path):
-        if path == backups:
+        if path.is_dir() and path.samefile(backups):
             raise PermissionError("测试目录不可列举")
         return original(path)
     with patch.object(Path, "iterdir", deny), pytest.warns(UserWarning, match="备份"):

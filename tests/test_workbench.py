@@ -122,6 +122,32 @@ def test_compact_schedule_keeps_next_interview_visible(session):
     assert next(item for item in result["interviews"] if item["is_next"])["time"] == "13:00"
 
 
+def test_today_schedule_loads_only_three_candidates(session):
+    from sqlalchemy import event, inspect
+    start = datetime(2026, 10, 24, 9)
+    for i in range(100):
+        app = make_application(session, ApplicationStatus.INTERVIEW_CONFIRMED, i)
+        app.candidate.structured_data = {"fixture": i}
+        session.add(Interview(application=app, round=1, status=InterviewStatus.CONFIRMED,
+            confirmed_start_at=start + timedelta(minutes=i)))
+    session.flush()
+    session.expunge_all()
+    loaded = []
+    def track(_, obj):
+        if isinstance(obj, Candidate):
+            loaded.append(inspect(obj).unloaded)
+    event.listen(session, "loaded_as_persistent", track)
+    try:
+        result = build_workbench_context(session, [], {}, now=start.replace(tzinfo=timezone.utc) - timedelta(hours=7))["workbench"]
+    finally:
+        event.remove(session, "loaded_as_persistent", track)
+    assert result["interview_count"] == 100
+    assert [item["name"] for item in result["interviews"]] == ["候选人 60", "候选人 61", "候选人 62"]
+    assert result["interviews"][0]["is_next"]
+    assert len(loaded) <= 3
+    assert all("structured_data" in fields for fields in loaded)
+
+
 def test_overdue_only_counts_open_tasks_past_their_deadline(session):
     now = datetime(2026, 10, 24, 1, tzinfo=timezone.utc)
     for number, (status, due) in enumerate([

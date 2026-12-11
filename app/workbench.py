@@ -6,11 +6,11 @@ from datetime import datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.models import (
-    Application, FollowUpStatus, FollowUpTask, Interview, InterviewStatus, Job,
+    Application, Candidate, FollowUpStatus, FollowUpTask, Interview, InterviewStatus, Job,
     Offer, OfferStatus, OnboardingStatus, OnboardingTask,
 )
 from app.services.scheduling import DEFAULT_TIMEZONE
@@ -166,23 +166,27 @@ def build_workbench_context(
         count = len(cards) if status_counts is None else sum(status_counts.get(status, 0) for status in statuses)
         columns.append({"key": stage_key, "label": label, "description": description, "cards": cards, "count": count})
 
-    today_interviews = session.scalars(select(Interview).options(
-        joinedload(Interview.application).joinedload(Application.candidate),
-        joinedload(Interview.application).joinedload(Application.job),
-    ).where(
+    order = (Interview.confirmed_start_at, Interview.id)
+    today_filter = (
         Interview.status.in_([InterviewStatus.CONFIRMED, InterviewStatus.COMPLETED]),
         Interview.confirmed_start_at >= day_start,
         Interview.confirmed_start_at < day_end,
         True if recruitment_type == "all" else Interview.application_id.in_(scope),
-    ).order_by(Interview.confirmed_start_at, Interview.id)).all()
-    next_interview = next((item for item in today_interviews
+    )
+    upcoming = (Interview.status == InterviewStatus.CONFIRMED) & (
+        func.coalesce(Interview.confirmed_end_at, Interview.confirmed_start_at) >= now.astimezone(local_zone))
+    ranked = select(func.row_number().over(order_by=order).label("position"), upcoming.label("upcoming")).where(*today_filter).subquery()
+    interview_count, next_position = session.execute(select(
+        func.count(), func.min(case((ranked.c.upcoming, ranked.c.position)))).select_from(ranked)).one()
+    # 临近当天最后一场时向前补足三条，与首页原有的展示顺序一致。
+    offset = min((next_position or 1) - 1, max(0, interview_count - 3))
+    visible_interviews = session.scalars(select(Interview).options(
+        joinedload(Interview.application).joinedload(Application.candidate).load_only(Candidate.name),
+        joinedload(Interview.application).joinedload(Application.job).load_only(Job.title, Job.recruitment_type),
+    ).where(*today_filter).order_by(*order).offset(offset).limit(3)).all()
+    next_interview = next((item for item in visible_interviews
         if item.status == InterviewStatus.CONFIRMED and
         appointment_time(item.confirmed_end_at or item.confirmed_start_at) >= now), None)
-    # Keep the next appointment visible even after the first three have passed.
-    start_index = today_interviews.index(next_interview) if next_interview else 0
-    visible_interviews = today_interviews[start_index:start_index + 3]
-    if len(visible_interviews) < 3 and start_index:
-        visible_interviews = today_interviews[max(0, len(today_interviews) - 3):]
     interviews = [{
         "id": item.id,
         "time": appointment_time(item.confirmed_start_at).strftime("%H:%M"),
@@ -215,7 +219,7 @@ def build_workbench_context(
         "active_count": sum(column["count"] for column in columns),
         "jobs": [{"id": key, "title": title} for key, title in sorted(jobs.items(), key=lambda item: item[1])],
         "interviews": interviews,
-        "interview_count": len(today_interviews),
+        "interview_count": interview_count,
         "overdue_count": overdue_count,
         "reminders": [
             {"label": "待复核", "description": "查看资料与评估证据", "count": summary.get("pending_review", 0), "href": "/candidates", "icon": "file"},

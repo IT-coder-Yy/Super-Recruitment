@@ -3,7 +3,7 @@ from datetime import timedelta, timezone
 
 from sqlalchemy import select, update
 
-from app.models import Application, ApplicationStatus, EvaluationAttempt, FollowUpStatus, FollowUpTask, Notification, NotificationStatus, Offer, OfferStatus, OnboardingTask, OnboardingStatus, InterviewStatus, utc_now
+from app.models import Application, ApplicationStatus, Candidate, EvaluationAttempt, FollowUpStatus, FollowUpTask, Notification, NotificationStatus, Offer, OfferStatus, OnboardingTask, OnboardingStatus, InterviewStatus, utc_now
 from app.services.followups import DEFAULT_FOLLOWUP_RULES, FollowUpRule, scan_followups
 from app.services.offers import notify_internal, record_offer_delivery
 from app.services.workflow import get_or_create_follow_up, write_audit_log
@@ -60,7 +60,8 @@ def run_followups(session_factory, *, now=None):
     now = now or utc_now()
     with session_factory() as session:
         rows = []
-        for application in session.scalars(select(Application)):
+        sources = {}
+        for application, name in session.execute(select(Application, Candidate.name).join(Application.candidate)):
             extra = (application.extra_data or {}).get("onboarding", {})
             latest = max(application.interviews, key=lambda i: i.round) if application.interviews else None
             interview_end = None
@@ -70,7 +71,8 @@ def run_followups(session_factory, *, now=None):
                 interview_end = appointment_time(latest.confirmed_end_at)
                 if interview_end <= now:
                     status = "feedback_pending"
-            rows.append({"id": application.id, "status": status, "candidate_name": application.candidate.name,
+            sources[application.id] = (application.created_at, application.updated_at, application.candidate_id, name)
+            rows.append({"id": application.id, "status": status, "candidate_name": name,
                          "owner": application.owner, "created_at": _utc(application.created_at), "applied_at": _utc(application.applied_at),
                          "status_changed_at": _utc(application.status_changed_at), "onboarding_date": extra.get("expected_date"), "interview_end_at": interview_end})
         close_legacy_followups(session, now=now)
@@ -80,7 +82,8 @@ def run_followups(session_factory, *, now=None):
         for task in session.scalars(select(FollowUpTask).where(FollowUpTask.target_type == "application", FollowUpTask.status == FollowUpStatus.OPEN)):
             if task.rule_code in codes and (task.target_id, task.rule_code) not in active:
                 task.status, task.resolved_at = FollowUpStatus.RESOLVED, now
-        new = []
+        session.commit()
+        new = 0
         for entry in desired:
             prefix = f"application:{entry['target_id']}:{entry['rule_code']}:"
             task, created = get_or_create_follow_up(session, {
@@ -91,12 +94,18 @@ def run_followups(session_factory, *, now=None):
                 "next_check_at": entry["next_check_at"].astimezone(timezone.utc),
             }, actor="定时跟进程序")
             if created:
-                new.append(task)
+                # 新提醒已取得写锁。重新核对扫描来源，避免发送上一条期间投递已被清除或换人。
+                current = session.execute(select(Application.created_at, Application.updated_at, Application.candidate_id,
+                    Candidate.name).join(Application.candidate).where(Application.id == task.target_id)).first()
+                if current != sources[task.target_id]:
+                    session.rollback()
+                    continue
+                # 与提醒一起提交“发送中”，再释放写锁调用企业微信。
+                notify_internal(session, title=task.reason, content=task.reminder_draft, target_type="follow_up",
+                                target_id=task.id, dedupe_template="internal_status")
+                new += 1
         session.commit()
-        for task in new:
-            notify_internal(session, title=task.reason, content=task.reminder_draft, target_type="follow_up", target_id=task.id)
-        session.commit()
-        return len(new)
+        return new
 
 
 def _utc(value):

@@ -6,10 +6,10 @@ from sqlalchemy import delete, func, select, update
 
 from app import config
 from app.db import init_db
-from app.models import (Application, AuditLog, Candidate, CandidateSource, ExamResource, FollowUpTask,
+from app.models import (Application, ApplicationStatus, AuditLog, Candidate, CandidateSource, ExamResource, FollowUpTask,
                         ImportTask, Notification, PendingUploadRemoval)
 from app.ownership import account_scope
-from app.services import privacy
+from app.services import offers, periodic, privacy
 from tests.test_account_isolation import secure_env, upload
 from tests.test_privacy_review import legacy_delete, notice
 
@@ -107,6 +107,53 @@ def test_same_second_candidate_and_application_reuse_preserves_old_purge(secure_
         privacy.expire_purged_audits(db)
     result = client.post(f"/api/import/tasks/{first['task_id']}/purge", headers=headers, data={"confirm": "DELETE"})
     assert result.status_code == 200 and not path.exists()
+
+
+def test_deletion_during_periodic_send_cannot_recreate_notification(secure_env, monkeypatch):
+    client, _, headers, _, factory, (owner, _) = secure_env
+    name = "虚构提醒收件人"
+    row = upload(client, headers, name=name)
+    with account_scope(owner), factory.begin() as db:
+        application = db.get(Application, row["application_id"])
+        application.status = ApplicationStatus.ASSESSMENT_PENDING
+        application.status_changed_at = datetime.now(timezone.utc) - timedelta(days=3)
+    url = f"/api/candidates/{row['candidate_id']}/delete"
+    results = []
+    def send(message):
+        assert name in message
+        results.append(client.post(url, headers=headers, data={"confirm": "DELETE"}).status_code)
+        return {"ok": True}
+    monkeypatch.setattr(offers, "send_wecom_notification", send)
+    assert periodic.run_account_followups(factory) == 1
+    assert results == [409]
+    assert client.post(url, headers=headers, data={"confirm": "DELETE"}).status_code == 200
+    assert name not in client.get("/notifications").text
+    with factory() as db:
+        assert not db.scalar(select(Notification)) and not db.scalar(select(FollowUpTask))
+
+
+def test_periodic_skips_candidate_cleared_while_sending_another_reminder(secure_env, monkeypatch):
+    client, _, headers, _, factory, (owner, _) = secure_env
+    first = upload(client, headers, name="先发送")
+    second = upload(client, headers, name="已清除候选人", phone="13900009999")
+    with account_scope(owner), factory.begin() as db:
+        for days, row in ((4, first), (3, second)):
+            app = db.get(Application, row["application_id"])
+            app.status = ApplicationStatus.ASSESSMENT_PENDING
+            app.status_changed_at = datetime.now(timezone.utc) - timedelta(days=days)
+    sent = []
+    def send(message):
+        sent.append(message)
+        if len(sent) == 1:
+            result = client.post(f"/api/candidates/{second['candidate_id']}/delete", headers=headers, data={"confirm": "DELETE"})
+            assert result.status_code == 200
+        return {"ok": True}
+    monkeypatch.setattr(offers, "send_wecom_notification", send)
+    assert periodic.run_account_followups(factory) == 1
+    assert len(sent) == 1 and "先发送" in sent[0]
+    assert "已清除候选人" not in client.get("/notifications").text
+    with factory() as db:
+        assert db.scalars(select(FollowUpTask.target_id)).all() == [first["application_id"]]
 
 
 @pytest.mark.parametrize("prior_days", [0, 3])

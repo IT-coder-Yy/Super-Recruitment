@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from app.backup_paths import file_identity, path_key
 from app.services.imports import build_rule_parse, extract_text_from_file
 from scripts.restore_backup import restore
 
@@ -128,19 +129,19 @@ def test_owned_backup_expires_on_day_fifteen(tmp_path, monkeypatch, scenario):
     engine.dispose()
 
 
-def backup_with_attachments(tmp_path):
+def backup_with_attachments(tmp_path, relative_name="relative.txt"):
     origin = tmp_path / "old-project"
     uploads = origin / "data" / "uploads"
     uploads.mkdir(parents=True)
     text = "姓名：原始备份人\n手机号：13800139991\n邮箱：backup@example.test\n项目：Python API"
-    for name in ("relative.txt", "absolute.txt"):
+    for name in (relative_name, "absolute.txt"):
         (uploads / name).write_text(text, encoding="utf-8")
     database = uploads.parent / "legacy.db"
     with sqlite3.connect(database) as connection:
         connection.execute("CREATE TABLE import_files (id INTEGER PRIMARY KEY, file_path TEXT)")
         connection.execute("CREATE TABLE exam_resources (id INTEGER PRIMARY KEY, file_path TEXT)")
         connection.execute("CREATE TABLE applications (id INTEGER PRIMARY KEY, status TEXT)")
-        connection.execute("INSERT INTO import_files VALUES (1, 'data/uploads/relative.txt')")
+        connection.execute("INSERT INTO import_files VALUES (1, ?)", ("data/uploads/" + relative_name,))
         connection.execute("INSERT INTO exam_resources VALUES (1, ?)", (str(uploads / "absolute.txt"),))
         connection.execute("INSERT INTO exam_resources VALUES (2, NULL)")
         connection.execute("INSERT INTO applications VALUES (1, 'next_round')")
@@ -180,6 +181,61 @@ def test_restore_regressions_read_archived_relative_and_absolute_files(tmp_path,
         assert connection.execute("SELECT status FROM applications").fetchone()[0] == "next_round"
         assert connection.execute("SELECT file_path FROM exam_resources WHERE id=2").fetchone()[0] is None
     assert (origin / "data" / "legacy.db").read_bytes() == original_database
+
+
+def test_restore_long_destination(tmp_path):
+    destination = tmp_path / ("d" * (220 - len(str(tmp_path))))
+    name = "r" * (284 - len(str(destination / "uploads" / ".txt"))) + ".txt"
+    assert len(str(destination / "uploads" / name)) == 284
+    backup, _, _ = backup_with_attachments(tmp_path, name)
+    short = restore(backup, tmp_path / "short")
+    restored = restore(backup, destination)
+    with sqlite3.connect(restored) as db:
+        path = Path(db.execute("SELECT file_path FROM import_files").fetchone()[0])
+        assert path.read_bytes() == (short.parent / "uploads" / name).read_bytes()
+        assert path.parent.samefile(restored.parent / "uploads")
+
+
+def test_restore_revokes_old_login_sessions(tmp_path):
+    backup, _, manifest = backup_with_attachments(tmp_path)
+    with sqlite3.connect(backup) as db:
+        db.execute("CREATE TABLE login_sessions (id TEXT PRIMARY KEY)")
+        db.execute("INSERT INTO login_sessions VALUES ('old-login')")
+    manifest["counts"]["login_sessions"] = 1
+    manifest["sha256"] = hashlib.sha256(backup.read_bytes()).hexdigest()
+    backup.with_suffix(".json").write_text(json.dumps(manifest), encoding="utf-8")
+    restored = restore(backup, tmp_path / "restore")
+    with sqlite3.connect(restored) as db:
+        assert db.execute("SELECT COUNT(*) FROM login_sessions").fetchone()[0] == 0
+    with sqlite3.connect(backup) as db:
+        assert db.execute("SELECT COUNT(*) FROM login_sessions").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("failure", ["copy", "update"])
+def test_restore_failure_leaves_destination_available_for_retry(tmp_path, monkeypatch, failure):
+    backup, _, _ = backup_with_attachments(tmp_path)
+    destination = tmp_path / "restore"
+    def interrupt(source, target, **kwargs):
+        Path(target).mkdir()
+        (Path(target) / "partial.txt").touch()
+        raise OSError("模拟附件复制中断")
+    class Interrupted(sqlite3.Connection):
+        def execute(self, statement, *args):
+            if statement.startswith("UPDATE"):
+                raise sqlite3.OperationalError("模拟数据库写入中断")
+            return super().execute(statement, *args)
+    with monkeypatch.context() as fault:
+        if failure == "copy":
+            fault.setattr(shutil, "copytree", interrupt)
+        else:
+            connect = sqlite3.connect
+            fault.setattr(sqlite3, "connect", lambda *args: connect(*args, factory=Interrupted))
+        with pytest.raises((OSError, sqlite3.OperationalError), match="中断"):
+            restore(backup, destination)
+    assert not destination.exists() and not list(tmp_path.glob(".restore-*"))
+    assert restore(backup, destination).is_file()
+    with pytest.raises(FileExistsError):
+        restore(backup, destination)
 
 
 @pytest.mark.parametrize("invalid", ["unknown_relative", "outside_absolute", "traversal", "missing_manifest", "missing_asset"])
@@ -268,4 +324,6 @@ def test_maintenance_backup_uses_deployment_paths(tmp_path, monkeypatch, source,
     for name, original in files.items():
         assert (restored.parent / name).read_bytes() == original.read_bytes()
     with sqlite3.connect(restored) as connection:
-        assert connection.execute("SELECT file_path FROM exam_resources").fetchone()[0] == str(restored.parent / "uploads/resume.txt")
+        copy = restored.parent / "uploads/resume.txt"
+        assert connection.execute("SELECT file_path, file_key, file_identity FROM exam_resources").fetchone() == (
+            str(copy), path_key(copy), file_identity(copy))

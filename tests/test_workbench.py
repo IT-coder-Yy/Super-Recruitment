@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from jinja2 import Environment, FileSystemLoader
+from sqlalchemy import event, inspect
 from sqlalchemy.orm import Session
 
 from app.db import Base, create_db_engine
@@ -123,7 +124,6 @@ def test_compact_schedule_keeps_next_interview_visible(session):
 
 
 def test_today_schedule_loads_only_three_candidates(session):
-    from sqlalchemy import event, inspect
     start = datetime(2026, 10, 24, 9)
     for i in range(100):
         app = make_application(session, ApplicationStatus.INTERVIEW_CONFIRMED, i)
@@ -146,6 +146,37 @@ def test_today_schedule_loads_only_three_candidates(session):
     assert result["interviews"][0]["is_next"]
     assert len(loaded) <= 3
     assert all("structured_data" in fields for fields in loaded)
+
+
+def test_schedule_uses_one_snapshot_when_an_earlier_interview_disappears(tmp_path):
+    engine = create_db_engine("sqlite:///" + (tmp_path / "schedule.db").as_posix())
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA journal_mode=WAL")
+    Base.metadata.create_all(engine)
+    now = datetime(2026, 10, 24, 4, 45, tzinfo=timezone.utc)
+    with Session(engine) as session:
+        application = make_application(session, ApplicationStatus.INTERVIEW_CONFIRMED)
+        for hour in range(9, 17):
+            session.add(Interview(application=application, round=hour, status=InterviewStatus.CONFIRMED,
+                                  confirmed_start_at=datetime(2026, 10, 24, hour)))
+        session.commit()
+        removed = []
+
+        @event.listens_for(session.connection(), "after_cursor_execute")
+        def remove_morning_interview(conn, cursor, statement, parameters, context, executemany):
+            if not removed and "from interviews" in statement.lower():
+                with engine.begin() as writer:
+                    removed.append(writer.execute(Interview.__table__.delete().where(Interview.round == 9)).rowcount)
+
+        schedule = build_workbench_context(session, [], {}, now=now)["workbench"]
+        assert removed == [1]
+        assert schedule["interview_count"] == 8
+        assert [item["time"] for item in schedule["interviews"]] == ["13:00", "14:00", "15:00"]
+        assert schedule["interviews"][0]["is_next"]
+        refreshed = build_workbench_context(session, [], {}, now=now)["workbench"]
+        assert refreshed["interview_count"] == 7
+        assert refreshed["interviews"] == schedule["interviews"]
+    engine.dispose()
 
 
 def test_overdue_only_counts_open_tasks_past_their_deadline(session):

@@ -281,11 +281,19 @@ def purge_orphan_import(session: Session, task: ImportTask) -> set[str]:
         AuditLog.after_data["candidate_id"].as_integer() == cid).limit(1))
     cleared.update(_clear_history(session, targets, cleared_at, end))
     cleared.update(_clear_history(session, [("import_task", task.id, task.created_at, birth_id)], cleared_at))
-    if sibling:
+    filenames = _remove_import_tasks(session, [task])
+    # 用原删除凭证串起同一人的多笔遗留导入。最后一笔还要等待前面被占用的原件。
+    pending = sibling is not None or session.scalar(select(
+        select(PendingPurgeFile.filename).where(PendingPurgeFile.receipt_id == end.id).exists()))
+    if pending:
         boundaries = [end.id] + ([candidate.id] if candidate is not None else [])
         session.execute(update(AuditLog).where(AuditLog.id.in_(boundaries)).values(purged_at=None))
-    filenames = _remove_import_tasks(session, [task])
     _record_purge(session, "import_task.purged", "import_task", task.id, cleared_at, filenames, cleared)
+    if pending:
+        for filename in filenames:
+            session.merge(PendingPurgeFile(receipt_id=end.id, filename=filename))
+        if sibling is None:
+            session.add_all(PendingPurgeAudit(receipt_id=end.id, audit_id=key) for key in boundaries)
     session.commit()
     return filenames
 

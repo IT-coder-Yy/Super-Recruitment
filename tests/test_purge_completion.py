@@ -140,6 +140,43 @@ def test_same_second_unattributed_copy_requires_review(secure_env, kind, prior_d
         assert db.scalar(select(Notification))
 
 
+@pytest.mark.parametrize("both_busy", [False, True])
+def test_busy_sibling_keeps_candidate_receipts_until_last_file(secure_env, monkeypatch, both_busy):
+    client, _, headers, _, factory, (owner, _) = secure_env
+    first, second = upload(client, headers), upload(client, headers)
+    with account_scope(owner), factory.begin() as db:
+        paths = [Path(db.get(ImportTask, row["task_id"]).files[0].file_path) for row in (first, second)]
+        legacy_delete(db, first["candidate_id"])
+        receipts = select(AuditLog).where(AuditLog.action.in_(["candidate.created", "candidate.deleted"]))
+    day = datetime.now(timezone.utc)
+    blocked = set(paths if both_busy else paths[:1])
+    unlink = Path.unlink
+    def busy(file, *args, **kwargs):
+        if file in blocked:
+            raise PermissionError("测试文件暂被占用")
+        return unlink(file, *args, **kwargs)
+    with monkeypatch.context() as lock:
+        lock.setattr(Path, "unlink", busy)
+        for record, status in ((first, 202), (second, 202 if both_busy else 200)):
+            result = client.post(f"/api/import/tasks/{record['task_id']}/purge", headers=headers, data={"confirm": "DELETE"})
+            assert result.status_code == status
+        if both_busy:
+            blocked.remove(paths[0])
+        day += timedelta(days=8)
+        monkeypatch.setattr(privacy, "utc_now", lambda: day)
+        with factory() as db:
+            assert privacy.finish_file_removals(db) == 1 and {p for p in paths if p.exists()} == blocked
+            privacy.expire_purged_audits(db)
+            logs = db.scalars(receipts).all()
+            assert len(logs) == 2 and all(log.purged_at is None for log in logs)
+    with factory() as db:
+        assert privacy.finish_file_removals(db) == 0 and not any(p.exists() for p in paths)
+        assert [log.purged_at for log in db.scalars(receipts)] == [day.replace(tzinfo=None)] * 2
+        day += timedelta(days=7)
+        privacy.expire_purged_audits(db)
+        assert not db.scalars(receipts).all()
+
+
 def test_busy_file_starts_audit_retention_only_after_cleanup(secure_env, monkeypatch):
     client, _, headers, _, factory, (owner, _) = secure_env
     first = upload(client, headers)

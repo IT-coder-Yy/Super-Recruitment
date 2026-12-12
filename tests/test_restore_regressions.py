@@ -183,7 +183,7 @@ def test_restore_regressions_read_archived_relative_and_absolute_files(tmp_path,
     assert (origin / "data" / "legacy.db").read_bytes() == original_database
 
 
-def test_restore_long_destination(tmp_path):
+def test_restore_long_destination(tmp_path, monkeypatch):
     destination = tmp_path / ("d" * (220 - len(str(tmp_path))))
     name = "r" * (284 - len(str(destination / "uploads" / ".txt"))) + ".txt"
     assert len(str(destination / "uploads" / name)) == 284
@@ -194,6 +194,11 @@ def test_restore_long_destination(tmp_path):
         path = Path(db.execute("SELECT file_path FROM import_files").fetchone()[0])
         assert path.read_bytes() == (short.parent / "uploads" / name).read_bytes()
         assert path.parent.samefile(restored.parent / "uploads")
+    from app.services import imports
+    monkeypatch.setattr(imports, "UPLOAD_DIR", restored.parent / "uploads")
+    data = "姓名：虚构新简历".encode()
+    stored = imports.store_upload_bytes(original_filename="new.txt", content=data, content_type="text/plain")
+    assert stored.file_path.read_bytes() == data
 
 
 def test_restore_revokes_old_login_sessions(tmp_path):

@@ -10,6 +10,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.backup_paths import usable_path
 from app.config import ROOT_DIR, UPLOAD_DIR, get_setting
 from app.models import (
     Application,
@@ -57,9 +58,9 @@ def store_upload_bytes(
     if len(content) > int(get_setting("MAX_UPLOAD_BYTES", str(10 * 1024 * 1024))):
         raise ValueError("文件超过允许的大小")
 
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     stored_filename = f"{uuid.uuid4().hex}.{extension}"
-    file_path = UPLOAD_DIR / stored_filename
+    file_path = usable_path(UPLOAD_DIR / stored_filename)
+    file_path.parent.mkdir(parents=True, exist_ok=True)
     file_path.write_bytes(content)
     return StoredUpload(
         original_filename=Path(original_filename).name or stored_filename,

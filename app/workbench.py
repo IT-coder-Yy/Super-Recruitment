@@ -175,18 +175,26 @@ def build_workbench_context(
     )
     upcoming = (Interview.status == InterviewStatus.CONFIRMED) & (
         func.coalesce(Interview.confirmed_end_at, Interview.confirmed_start_at) >= now.astimezone(local_zone))
-    ranked = select(func.row_number().over(order_by=order).label("position"), upcoming.label("upcoming")).where(*today_filter).subquery()
-    interview_count, next_position = session.execute(select(
-        func.count(), func.min(case((ranked.c.upcoming, ranked.c.position)))).select_from(ranked)).one()
-    # 临近当天最后一场时向前补足三条，与首页原有的展示顺序一致。
-    offset = min((next_position or 1) - 1, max(0, interview_count - 3))
-    visible_interviews = session.scalars(select(Interview).options(
+    # 总数、下一场和三张卡片取自同一条查询，避免并发增删使位置偏移。
+    ranked = select(
+        Interview.id, func.row_number().over(order_by=order).label("position"), upcoming.label("upcoming"),
+    ).where(*today_filter).subquery()
+    schedule = select(
+        ranked.c.id, ranked.c.position, func.count().over().label("total"),
+        func.min(case((ranked.c.upcoming, ranked.c.position))).over().label("next_position"),
+    ).subquery()
+    # 下一场靠近末尾时向前补足三条，全天已结束则展示前三条。
+    visible = select(schedule).where(
+        (schedule.c.position >= func.coalesce(schedule.c.next_position, 1)) |
+        (schedule.c.position > schedule.c.total - 3)
+    ).order_by(schedule.c.position).limit(3).subquery()
+    appointments = session.execute(select(
+        Interview, visible.c.total, visible.c.position, visible.c.next_position,
+    ).join(visible, Interview.id == visible.c.id).options(
         joinedload(Interview.application).joinedload(Application.candidate).load_only(Candidate.name),
         joinedload(Interview.application).joinedload(Application.job).load_only(Job.title, Job.recruitment_type),
-    ).where(*today_filter).order_by(*order).offset(offset).limit(3)).all()
-    next_interview = next((item for item in visible_interviews
-        if item.status == InterviewStatus.CONFIRMED and
-        appointment_time(item.confirmed_end_at or item.confirmed_start_at) >= now), None)
+    ).order_by(visible.c.position)).all()
+    interview_count = appointments[0].total if appointments else 0
     interviews = [{
         "id": item.id,
         "time": appointment_time(item.confirmed_start_at).strftime("%H:%M"),
@@ -194,11 +202,11 @@ def build_workbench_context(
         "name": item.application.candidate.name or "待补充姓名",
         "job": item.application.job.title,
         "round": item.round,
-        "is_next": item is next_interview,
+        "is_next": position == next_position,
         "timing_label": "当前时段" if appointment_time(item.confirmed_start_at) <= now else "下一场",
         "is_completed": item.status == InterviewStatus.COMPLETED,
         "href": f"/interviews?recruitment_type={item.application.job.recruitment_type}#interview-{item.id}",
-    } for item in visible_interviews]
+    } for item, _, position, next_position in appointments]
 
     flow = [{"key": key, "label": label, "icon": icon, "count": summary.get("funnel", summary).get(key, 0), "href": href}
         for key, label, icon, href in [

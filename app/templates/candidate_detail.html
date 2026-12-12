@@ -257,9 +257,15 @@
       <div class="context-item"><span>下一步动作</span><strong>{% if current and current.status == 'evaluation_review' %}人工审核评估结果{% elif current and current.status == 'interview_pending' %}生成候选时段{% else %}按当前状态继续处理{% endif %}</strong></div>
       <div class="context-item"><span>最近更新</span><strong>{{ current.updated_at if current else '—' }}</strong></div>
       {% if current %}<a class="button button-primary" href="#application-{{ current.id }}">处理当前投递</a>{% endif %}
-      <details class="workflow-danger"><summary>数据管理</summary><form method="post" action="/api/candidates/{{ candidate.id }}/delete" class="danger-zone">
-        <div class="field"><label for="delete-confirm">删除候选人数据</label><input class="input" id="delete-confirm" name="confirm" placeholder="输入 DELETE 确认"></div>
-        <button class="button button-danger" type="submit" data-confirm="确认删除该候选人及其投递、来源和流程数据？此操作不可撤销。">删除数据</button>
+      <details class="workflow-danger"><summary>数据管理</summary>
+      <form method="post" action="/api/candidates/{{ candidate.id }}/archive">
+        <input type="hidden" name="archived" value="{{ 'false' if candidate.archived else 'true' }}">
+        <button class="button" type="submit">{{ '取消归档' if candidate.archived else '归档候选人' }}</button>
+        <p>归档会把候选人移出当前列表和工作台，资料及历史流程保留，可在已归档列表恢复。</p>
+      </form>
+      <form method="post" action="/api/candidates/{{ candidate.id }}/delete" class="danger-zone">
+        <div class="field"><label for="delete-confirm">清除个人资料、简历原件和导入记录</label><input class="input" id="delete-confirm" name="confirm" placeholder="输入 DELETE 确认"></div>
+        <button class="button button-danger" type="submit" data-confirm="永久清除候选人的个人资料、投递和关联原件？审计仅留操作记录，备份按保留期清理。">永久清除个人资料</button>
       </form></details>
     </div>
   </aside>

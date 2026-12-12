@@ -463,7 +463,7 @@ def confirm_onboarding_task(
         action="onboarding_task.completed",
         entity_type="onboarding_task",
         entity_id=task.id,
-        after_data={"note": note},
+        after_data={"note": note, "application_id": task.application_id},
     )
     session.flush()
     return task

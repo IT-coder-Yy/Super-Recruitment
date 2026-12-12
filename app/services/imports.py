@@ -7,9 +7,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import desc, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.backup_paths import usable_path
 from app.config import ROOT_DIR, UPLOAD_DIR, get_setting
 from app.models import (
     Application,
@@ -57,9 +58,9 @@ def store_upload_bytes(
     if len(content) > int(get_setting("MAX_UPLOAD_BYTES", str(10 * 1024 * 1024))):
         raise ValueError("文件超过允许的大小")
 
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     stored_filename = f"{uuid.uuid4().hex}.{extension}"
-    file_path = UPLOAD_DIR / stored_filename
+    file_path = usable_path(UPLOAD_DIR / stored_filename)
+    file_path.parent.mkdir(parents=True, exist_ok=True)
     file_path.write_bytes(content)
     return StoredUpload(
         original_filename=Path(original_filename).name or stored_filename,
@@ -412,9 +413,9 @@ def reject_import_task(session: Session, task_id: int) -> ImportTask:
     return task
 
 
-def import_task_rows(session: Session, *, limit: int = 50) -> list[dict[str, Any]]:
+def import_task_rows(session: Session, *, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
     tasks = session.scalars(
-        select(ImportTask).order_by(desc(ImportTask.created_at)).limit(limit)
+        select(ImportTask).order_by(ImportTask.created_at.desc(), ImportTask.id.desc()).offset(offset).limit(limit)
     ).unique().all()
     return [serialize_import_task(task, include_detail=False) for task in tasks]
 

@@ -112,6 +112,8 @@ python -m venv .venv
 | **公开访问地址** | `APP_PUBLIC_BASE_URL` | 生成候选人预约与 Offer 链接，默认 `http://127.0.0.1:8000`；跨设备使用时应改为候选人能够访问的地址。 |
 | **本地存储与会话** | `DATABASE_URL`、`APP_SECRET_KEY` | 默认使用本地 SQLite；共享部署前更换示例会话密钥。 |
 
+候选人列表和工作台默认每页 20 条。接口 `GET /api/candidates` 保留数组格式，支持 `page`、`limit`（1–100）、`q`、`job_id`、`status`、`recruitment_type` 和 `archived`；响应头 `X-Total-Count` 给出筛选后的投递总数。导出仍包含所选招聘类型的全部投递。
+
 模型和企微的网页设置保存在 `data/runtime.env`，首次运行时从环境变量或 `.env` 导入。已有安装优先通过 **系统设置** 修改这些配置。在线模型调用失败会报告错误。
 
 腾讯会议模式和 Token 在部署环境或 `.env` 中配置，修改后重启。真实会议请求不自动重试；建会、改期或取消结果未知时，先在排期页查询核实，避免重复创建。

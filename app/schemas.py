@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models import (
     ApplicationStatus,
@@ -17,6 +17,20 @@ from app.models import (
 
 class ORMModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
+
+
+class CandidateListParams(BaseModel):
+    page: int = Field(1, ge=1, le=2_147_483_647)
+    limit: int = Field(20, ge=1, le=100)
+    q: str = Field("", max_length=200)
+    job_id: int | None = Field(None, ge=1)
+    status: ApplicationStatus | None = None
+    archived: bool = False
+
+    @field_validator("job_id", "status", mode="before")
+    @classmethod
+    def empty_filter(cls, value):
+        return None if value == "" else value
 
 
 class CandidateCreate(BaseModel):

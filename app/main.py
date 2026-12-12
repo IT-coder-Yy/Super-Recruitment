@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections import Counter
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from zoneinfo import ZoneInfo
@@ -8,15 +7,15 @@ import hmac
 import secrets
 import re
 import time
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import delete, desc, func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer, joinedload, load_only
 from starlette.middleware.sessions import SessionMiddleware
 
 from app.config import (
@@ -52,6 +51,7 @@ from app.models import (
     AuditLog,
     Candidate,
     Evaluation,
+    EvaluationAttempt,
     ExportRun,
     ExportRunStatus,
     ExamResource,
@@ -72,8 +72,8 @@ from app.models import (
     OnboardingTask,
     User,
 )
-from app.schemas import EvaluationCreate, EvaluationDimension, InterviewCreate, InterviewSlotCreate
-from app.workbench import appointment_time, build_workbench_context
+from app.schemas import CandidateListParams, EvaluationCreate, EvaluationDimension, InterviewCreate, InterviewSlotCreate
+from app.workbench import STAGES, appointment_time, build_workbench_context, latest_application_record_id
 from app.interview_calendar import build_interview_calendar
 from app.services.auth import current_actor, current_user_id, normalize_username, verify_password
 from app.ownership import AccountAccessDenied, account_scope
@@ -380,13 +380,17 @@ def _value(value: Any) -> Any:
 
 
 def _latest(items: list[Any]) -> Any | None:
-    return max(items, key=lambda item: item.created_at) if items else None
+    return max(items, key=lambda item: (item.created_at, item.id), default=None)
 
 
 def _application_row(application: Application) -> dict[str, Any]:
     evaluation = _latest(application.evaluations)
     attempt = max(application.evaluation_attempts, key=lambda a: a.id) if application.evaluation_attempts else None
     interview = max(application.interviews, key=lambda item: item.round) if application.interviews else None
+    return _summary_row(application, evaluation, attempt, interview)
+
+
+def _summary_row(application, evaluation, attempt, interview) -> dict[str, Any]:
     return {
         "id": application.id,
         "candidate_id": application.candidate_id,
@@ -419,11 +423,47 @@ def _application_row(application: Application) -> dict[str, Any]:
     }
 
 
-def _application_rows(session: Session, recruitment_type: str = "all") -> list[dict[str, Any]]:
-    applications = session.scalars(
-        select(Application).where(Application.id.in_(_application_ids(recruitment_type))).order_by(desc(Application.updated_at))
-    ).unique().all()
-    return [_application_row(item) for item in applications]
+def _applications_query(ids):
+    return (select(Application, Evaluation, EvaluationAttempt, Interview).select_from(Application)
+        .outerjoin(Evaluation, Evaluation.id == latest_application_record_id(Evaluation, Evaluation.created_at.desc(), Evaluation.id.desc()))
+        .outerjoin(EvaluationAttempt, EvaluationAttempt.id == latest_application_record_id(EvaluationAttempt, EvaluationAttempt.id.desc()))
+        .outerjoin(Interview, Interview.id == latest_application_record_id(Interview, Interview.round.desc()))
+        .where(Application.id.in_(ids))
+        .options(joinedload(Application.candidate).load_only(Candidate.name, Candidate.email, Candidate.phone),
+                 joinedload(Application.job).load_only(Job.title, Job.recruitment_type),
+                 defer(Evaluation.input_snapshot), defer(EvaluationAttempt.input_snapshot),
+                 load_only(Interview.id, Interview.confirmed_start_at, Interview.meeting_url, Interview.meeting_status))
+        .order_by(Application.updated_at.desc(), Application.id.desc()))
+
+
+def _application_rows(session: Session, recruitment_type: str = "all", *, ids=None) -> list[dict[str, Any]]:
+    query = _applications_query(_application_ids(recruitment_type) if ids is None else ids)
+    return [_summary_row(*row) for row in session.execute(query)]
+
+
+def _candidate_page(session: Session, kind: str, params: CandidateListParams, *, board: bool = False):
+    query = select(Application.id).select_from(Application).join(Application.job).join(Application.candidate).where(
+        Candidate.archived.is_(False if board else params.archived))
+    if kind != "all":
+        query = query.where(Job.recruitment_type == kind)
+    if board:
+        visible = set().union(*(states for key, _, _, states in STAGES
+                                if kind != "internship" or key not in {"assessment", "written"}))
+        query = query.where(Application.status.in_(visible))
+    jobs = query.with_only_columns(Job.id, Job.title).distinct().order_by(Job.title, Job.id)
+    if params.job_id is not None:
+        query = query.where(Application.job_id == params.job_id)
+    if params.status is not None:
+        query = query.where(Application.status == params.status)
+    keyword = params.q.strip()
+    if keyword:
+        query = query.where(or_(*(column.icontains(keyword, autoescape=True)
+                                  for column in (Candidate.name, Candidate.phone, Job.title, Application.owner))))
+    counts = dict(session.execute(query.with_only_columns(Application.status, func.count()).group_by(Application.status)).all())
+    total = sum(counts.values())
+    ids = query.order_by(Application.updated_at.desc(), Application.id.desc()).offset((params.page - 1) * params.limit).limit(params.limit)
+    return {"params": params, "total": total, "pages": max(1, (total + params.limit - 1) // params.limit),
+            "rows": _application_rows(session, ids=ids), "status_counts": counts, "job_options": jobs}
 
 
 def _candidate_profile(candidate: Candidate) -> dict[str, Any]:
@@ -544,87 +584,82 @@ def _profile_experiences(value: Any) -> list[dict[str, str]]:
     return result
 
 
-def _dashboard_data(session: Session, recruitment_type: str = "all") -> dict[str, Any]:
-    rows = _application_rows(session, recruitment_type)
-    application_ids = [row["id"] for row in rows]
-    statuses = Counter(row["status"] for row in rows)
-    channels = Counter(row["channel"] for row in rows)
-    jobs = Counter(row["job_title"] for row in rows)
-    total_candidates = len({row["candidate_id"] for row in rows}) if recruitment_type != "all" else session.scalar(select(func.count(Candidate.id))) or 0
-    reached = {row["id"]: {row["status"]} for row in rows}
-    for log in session.scalars(select(AuditLog).where(AuditLog.entity_type == "application", AuditLog.action == "application.status_changed")):
-        if log.entity_id in reached:
-            for snapshot in (log.before_data, log.after_data):
-                if snapshot and snapshot.get("status"):
-                    reached[log.entity_id].add(snapshot["status"])
-    overdue = session.scalar(
-        select(func.count(FollowUpTask.id)).where(
-            FollowUpTask.status == FollowUpStatus.OPEN,
-            FollowUpTask.due_at <= datetime.now(timezone.utc),
-            _followup_scope(application_ids) if recruitment_type != "all" else True,
-        )
-    ) or 0
-    offers = session.scalars(select(Offer).where(Offer.application_id.in_(application_ids))).all()
-    total_offers = len(offers)
-    accepted_offers = sum(offer.status == OfferStatus.ACCEPTED for offer in offers)
-    sent_offers = sum(offer.status in {OfferStatus.SENT, OfferStatus.ACCEPTED, OfferStatus.DECLINED} for offer in offers)
-    onboarding_open = session.scalar(
-        select(func.count(OnboardingTask.id)).where(
-            OnboardingTask.status == OnboardingStatus.OPEN,
-            OnboardingTask.application_id.in_(application_ids),
-        )
-    ) or 0
-    notification_failed = session.scalar(
-        select(func.count(Notification.id)).where(Notification.status == NotificationStatus.FAILED)
-    ) or 0
-    funnel = {
-        "applications": len(rows),
-        "screened": sum(bool(states & {"deduplicated", "evaluating", "evaluation_review"}) for states in reached.values()),
-        "assessments": sum("assessment_pending" in states for states in reached.values()),
-        "written": sum("written_pending" in states for states in reached.values()),
-        "interviews": sum(bool(states & {"interview_pending", "scheduling", "interview_confirmed", "interviewed", "feedback_pending", "next_round"}) for states in reached.values()),
-        "offers": sum(bool(states & {"offer_pending", "offer_sent", "offer_accepted", "offer_declined"}) for states in reached.values()),
-        "onboarded": statuses.get("joined", 0),
+def _navigation_counts(session: Session, recruitment_type: str) -> dict[str, int]:
+    ids = _application_ids(recruitment_type)
+    pending = select(func.count(Application.id)).where(Application.id.in_(ids),
+        Application.status.in_([ApplicationStatus.NEEDS_REVIEW, ApplicationStatus.EVALUATION_REVIEW]))
+    overdue = select(func.count(FollowUpTask.id)).where(FollowUpTask.status == FollowUpStatus.OPEN,
+        FollowUpTask.due_at <= datetime.now(timezone.utc))
+    if recruitment_type != "all":
+        overdue = overdue.where(_followup_scope(ids))
+    failed = select(func.count(Notification.id)).where(Notification.status == NotificationStatus.FAILED)
+    return dict(session.execute(select(pending.scalar_subquery().label("pending_review"),
+        overdue.scalar_subquery().label("overdue"), failed.scalar_subquery().label("notification_failed"))).mappings().one())
+
+
+def _dashboard_data(session: Session, recruitment_type: str = "all", *, breakdown: bool = True) -> dict[str, Any]:
+    ids = _application_ids(recruitment_type)
+    scope = Application.id.in_(ids)
+    statuses = dict(session.execute(select(Application.status, func.count()).where(scope).group_by(Application.status)).all())
+    total = sum(statuses.values())
+    candidate_count = (select(func.count(Candidate.id)) if recruitment_type == "all" else
+                       select(func.count(Application.candidate_id.distinct())).where(scope))
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).replace(hour=0, minute=0, second=0, microsecond=0)
+    new_today = session.scalar(select(func.count(Application.id)).where(scope,
+        Application.created_at >= today.astimezone(timezone.utc), Application.created_at < (today + timedelta(days=1)).astimezone(timezone.utc)))
+    # 同一投递可能多次进出某阶段，每个阶段只统计一次。
+    logs = select(AuditLog.entity_id).where(AuditLog.entity_type == "application",
+        AuditLog.action == "application.status_changed", AuditLog.entity_id.in_(ids))
+    reached = select(Application.id.label("app_id"), Application.status.label("state")).where(scope).union_all(
+        logs.add_columns(AuditLog.before_data["status"].as_string()), logs.add_columns(AuditLog.after_data["status"].as_string())).subquery()
+    stages = {
+        "screened": ["deduplicated", "evaluating", "evaluation_review"],
+        "assessments": ["assessment_pending"], "written": ["written_pending"],
+        "interviews": ["interview_pending", "scheduling", "interview_confirmed", "interviewed", "feedback_pending", "next_round"],
+        "offers": ["offer_pending", "offer_sent", "offer_accepted", "offer_declined"],
     }
+    funnel = dict(session.execute(select(*(func.count(reached.c.app_id.distinct()).filter(
+        reached.c.state.in_(states)).label(name) for name, states in stages.items()))).mappings().one())
+    funnel.update(applications=total, onboarded=statuses.get("joined", 0))
+    offer_counts = dict(session.execute(select(Offer.status, func.count()).where(Offer.application_id.in_(ids)).group_by(Offer.status)).all())
+    total_offers = sum(offer_counts.values())
+    accepted = offer_counts.get(OfferStatus.ACCEPTED, 0)
+    sent = accepted + offer_counts.get(OfferStatus.SENT, 0) + offer_counts.get(OfferStatus.DECLINED, 0)
+    latest_delivery = select(Notification.status).where(Notification.target_type == "exam_dispatch",
+        Notification.target_id == ExamDispatch.id).order_by(Notification.id.desc()).limit(1).scalar_subquery()
+    delivered = dict(session.execute(select(ExamDispatch.kind, func.count(ExamDispatch.application_id.distinct())).where(
+        ExamDispatch.application_id.in_(ids), latest_delivery == NotificationStatus.SENT).group_by(ExamDispatch.kind)).all())
+    later = stages["interviews"] + stages["offers"] + ["onboarding", "joined", "onboarding_withdrawn"]
     exam_counts = {}
-    later_stages = {"interview_pending", "scheduling", "interview_confirmed", "interviewed", "feedback_pending", "next_round", "offer_pending", "offer_sent", "offer_accepted", "offer_declined", "onboarding", "joined", "onboarding_withdrawn"}
     for kind in ("assessment", "written"):
-        sent = {d.application_id for d in session.scalars(select(ExamDispatch).where(ExamDispatch.kind == kind, ExamDispatch.application_id.in_(application_ids)))
-                if (n := exams.dispatch_notification(session, d.id)) and n.status == NotificationStatus.SENT}
-        exam_counts[kind] = {
-            "sent": len(sent),
-            **{result: sum(row["exam_decisions"].get(kind, {}).get("result") == result for row in rows) for result in ("passed", "failed", "skipped")},
-            "historical_unrecorded": sum(not row["exam_decisions"].get(kind) and row["status"] in later_stages for row in rows),
-        }
+        decision = Application.extra_data["exams"][kind]
+        outcome = decision["result"].as_string()
+        fields = [func.count().filter(outcome == value).label(value) for value in ("passed", "failed", "skipped")]
+        missing = func.coalesce(decision.as_string(), "{}") == "{}"
+        counts = session.execute(select(*fields, func.count().filter(missing, Application.status.in_(later))
+            .label("historical_unrecorded")).where(scope)).mappings().one()
+        exam_counts[kind] = {"sent": delivered.get(kind, 0), **counts}
+
+    def distribution(column):
+        query = select(column, func.count()).select_from(Application).join(Job).where(scope).group_by(column).order_by(func.count().desc(), column)
+        return [{"name": name, "count": count} for name, count in session.execute(query)]
+
     result = {
-        "recruitment_type": recruitment_type,
-        "exam_counts": exam_counts,
-        "total_candidates": total_candidates,
-        "new_today": sum(
-            bool(row["created_at"] and row["created_at"].replace(tzinfo=timezone.utc).astimezone(ZoneInfo("Asia/Shanghai")).date() == datetime.now(ZoneInfo("Asia/Shanghai")).date())
-            for row in rows
-        ),
-        "pending_review": statuses.get("evaluation_review", 0) + statuses.get("needs_review", 0),
+        "recruitment_type": recruitment_type, "exam_counts": exam_counts,
+        "total_candidates": session.scalar(candidate_count), "new_today": new_today,
         "pending_schedule": statuses.get("interview_pending", 0) + statuses.get("scheduling", 0),
         "pending_feedback": statuses.get("feedback_pending", 0),
-        "overdue": overdue,
-        "total_offers": total_offers,
-        "accepted_offers": accepted_offers,
-        "offer_acceptance_rate": round(accepted_offers * 100 / sent_offers, 1) if sent_offers else 0,
-        "offer_conversion_rate": round(total_offers * 100 / len(rows), 1) if rows else 0,
-        "onboarding_open": onboarding_open,
-        "joined_rate": round(statuses.get("joined", 0) * 100 / accepted_offers, 1) if accepted_offers else 0,
-        "notification_failed": notification_failed,
-        "funnel": funnel,
-        "status_counts": dict(statuses),
-        "channels": [{"name": name, "count": count} for name, count in channels.most_common()],
-        "jobs": [{"name": name, "count": count} for name, count in jobs.most_common()],
-        **funnel,
+        "total_offers": total_offers, "accepted_offers": accepted,
+        "offer_acceptance_rate": round(accepted * 100 / sent, 1) if sent else 0,
+        "offer_conversion_rate": round(total_offers * 100 / total, 1) if total else 0,
+        "onboarding_open": session.scalar(select(func.count(OnboardingTask.id)).where(
+            OnboardingTask.status == OnboardingStatus.OPEN, OnboardingTask.application_id.in_(ids))),
+        "joined_rate": round(statuses.get("joined", 0) * 100 / accepted, 1) if accepted else 0,
+        "funnel": funnel, "status_counts": statuses, "channels": distribution(func.coalesce(func.nullif(Application.channel, ""), "未知")),
+        "jobs": distribution(Job.title), **funnel, **_navigation_counts(session, recruitment_type),
     }
-    if recruitment_type == "all":
-        result["by_recruitment_type"] = {
-            kind: _dashboard_data(session, kind) for kind in ("autumn", "internship")
-        }
+    if breakdown and recruitment_type == "all":
+        result["by_recruitment_type"] = {kind: _dashboard_data(session, kind) for kind in ("autumn", "internship")}
     return result
 
 
@@ -695,10 +730,11 @@ def _candidate_manual_snapshot(data: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def _base_context(
-    request: Request, session: Session, active_page: str
+    request: Request, session: Session, active_page: str, summary=None
 ) -> dict[str, Any]:
     recruitment_type = _recruitment_type(request)
-    summary = _dashboard_data(session, recruitment_type)
+    if summary is None:
+        summary = _navigation_counts(session, recruitment_type)
     return {
         "recruitment_type": recruitment_type,
         "recruitment_types": RECRUITMENT_TYPES,
@@ -723,7 +759,7 @@ def _render(
     active_page: str,
     **context: Any,
 ):
-    merged = _base_context(request, session, active_page)
+    merged = _base_context(request, session, active_page, context.get("summary"))
     merged.update(context)
     return templates.TemplateResponse(request=request, name=template, context=merged)
 
@@ -845,29 +881,20 @@ def health() -> dict[str, str]:
 
 
 @app.get("/")
-def workbench(request: Request, session: Session = Depends(get_db)):
+def workbench(request: Request, filters: Annotated[CandidateListParams, Query()], session: Session = Depends(get_db)):
     recruitment_type = _recruitment_type(request)
-    summary = _dashboard_data(session, recruitment_type)
-    rows = _application_rows(session, recruitment_type)
-    tasks = session.scalars(
-        select(FollowUpTask)
-        .where(FollowUpTask.status == FollowUpStatus.OPEN)
-        .order_by(FollowUpTask.due_at)
-        .limit(6)
-    ).all()
-    audits = session.scalars(
-        select(AuditLog).order_by(desc(AuditLog.created_at)).limit(8)
-    ).all()
+    summary = _dashboard_data(session, recruitment_type, breakdown=False)
+    pager = _candidate_page(session, recruitment_type, filters, board=True)
+    rows = pager["rows"]
     return _render(
         request,
         session,
         "workbench.html",
         "workbench",
         summary=summary,
-        rows=rows[:8],
-        tasks=tasks,
-        audits=audits,
-        **build_workbench_context(session, rows, summary, recruitment_type=recruitment_type),
+        pager=pager,
+        jobs=session.execute(pager["job_options"]).all(),
+        **build_workbench_context(session, rows, summary, recruitment_type=recruitment_type, status_counts=pager["status_counts"]),
     )
 
 
@@ -895,13 +922,14 @@ def _calendar_data(request: Request, session: Session) -> dict:
 
 
 @app.get("/candidates")
-def candidates_page(request: Request, session: Session = Depends(get_db)):
+def candidates_page(request: Request, filters: Annotated[CandidateListParams, Query()], session: Session = Depends(get_db)):
+    pager = _candidate_page(session, _recruitment_type(request), filters)
     return _render(
         request,
         session,
         "candidates.html",
         "candidates",
-        rows=_application_rows(session, _recruitment_type(request)),
+        rows=pager["rows"], pager=pager, jobs=session.execute(pager["job_options"]).all(),
     )
 
 
@@ -1501,8 +1529,11 @@ def reject_import_task_api(
 
 
 @app.get("/api/candidates")
-def candidates_api(request: Request, session: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    return _application_rows(session, _recruitment_type(request))
+def candidates_api(request: Request, response: Response, filters: Annotated[CandidateListParams, Query()],
+                   session: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    pager = _candidate_page(session, _recruitment_type(request), filters)
+    response.headers["X-Total-Count"] = str(pager["total"])
+    return pager["rows"]
 
 
 @app.get("/api/candidates/{candidate_id}")
@@ -2143,14 +2174,8 @@ def resolve_followup(task_id: int, session: Session = Depends(get_db)) -> dict[s
 
 def _export_rows(session: Session, recruitment_type: str = "all") -> list[dict[str, Any]]:
     records = []
-    for row in _application_rows(session, recruitment_type):
-        application = session.get(Application, row["id"])
-        latest_offer = max(application.offers, key=lambda item: item.created_at) if application and application.offers else None
-        onboarding_open = (
-            sum(1 for task in latest_offer.onboarding_tasks if task.status == OnboardingStatus.OPEN)
-            if latest_offer
-            else 0
-        )
+    for application, evaluation, attempt, interview in session.execute(_applications_query(_application_ids(recruitment_type))):
+        row = _summary_row(application, evaluation, attempt, interview)
         records.append({
             "candidate_name": row["candidate_name"],
             "job_title": row["job_title"],
@@ -2159,9 +2184,6 @@ def _export_rows(session: Session, recruitment_type: str = "all") -> list[dict[s
             "total_score": row["score"],
             "owner": row["owner"],
             "interview_time": row["interview_time"],
-            "offer_status": latest_offer.status.value if latest_offer else "",
-            "offer_sent_at": latest_offer.sent_at if latest_offer else "",
-            "onboarding_open": onboarding_open,
             "assessment": row["exam_decisions"].get("assessment", {}).get("result", "历史未记录 / 未办理"),
             "written": row["exam_decisions"].get("written", {}).get("result", "历史未记录 / 未办理"),
             "onboarding_state": (application.extra_data or {}).get("onboarding", {}).get("state", ""),

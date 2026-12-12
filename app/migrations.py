@@ -16,6 +16,7 @@ from app import config
 
 
 ADDED_COLUMNS = {
+    "candidates": {"archived": "BOOLEAN NOT NULL DEFAULT 0"},
     "users": {"is_active": "BOOLEAN NOT NULL DEFAULT 1", "is_admin": "BOOLEAN NOT NULL DEFAULT 0",
               "can_approve_offers": "BOOLEAN NOT NULL DEFAULT 0"},
     "interviews": {"meeting_id": "VARCHAR(32)", "meeting_request": "JSON"},
@@ -212,7 +213,7 @@ def finish_upgrade(engine: Engine) -> list[dict]:
     with engine.begin() as connection:
         for table in Base.metadata.tables.values():
             for index in table.indexes:
-                if "owner_user_id" in index.columns:
+                if "owner_user_id" in index.columns or index.name in {"ix_evaluations_latest", "ix_offers_latest"}:
                     index.create(connection, checkfirst=True)
         connection.execute(text("""
             INSERT INTO application_sources (source_id, application_id, owner_user_id)

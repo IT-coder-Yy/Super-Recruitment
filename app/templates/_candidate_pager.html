@@ -1,0 +1,7 @@
+{% if pager is defined and (pager.pages > 1 or pager.params.page > 1) %}
+<nav class="button-row" aria-label="候选人分页">
+  {% if pager.params.page > 1 %}<a class="button button-sm" rel="prev" href="{{ request.url.include_query_params(page=[pager.params.page - 1, pager.pages]|min) }}">上一页</a>{% endif %}
+  <span>第 {{ pager.params.page }} 页，共 {{ pager.pages }} 页 · {{ pager.total }} 条投递</span>
+  {% if pager.params.page < pager.pages %}<a class="button button-sm" rel="next" href="{{ request.url.include_query_params(page=pager.params.page + 1) }}">下一页</a>{% endif %}
+</nav>
+{% endif %}

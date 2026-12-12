@@ -33,6 +33,7 @@ def legacy_schema(engine):
             table._columns.remove(owner)
     for name in ("is_active", "is_admin", "can_approve_offers"):
         metadata.tables["users"]._columns.remove(metadata.tables["users"].c[name])
+    metadata.tables["candidates"]._columns.remove(metadata.tables["candidates"].c.archived)
     metadata.create_all(engine)
     return metadata
 
@@ -83,6 +84,7 @@ def test_upgrade_preserves_legacy_data_and_account_dedup(tmp_path, monkeypatch):
         assert connection.execute(f"SELECT {columns} FROM candidates WHERE id=1").fetchone() == original
     with account_scope(1), factory() as session:
         original = session.scalar(select(Candidate))
+        assert original.archived is False
         assert original.sources[0].raw_resume == "历史原始简历"
         assert original.applications[0].job.title == "历史岗位"
         assert original.applications[0].source_links[0].owner_user_id == 1

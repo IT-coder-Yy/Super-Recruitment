@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from datetime import datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.models import (
-    Application, FollowUpStatus, FollowUpTask, Interview, InterviewStatus,
+    Application, Candidate, FollowUpStatus, FollowUpTask, Interview, InterviewStatus, Job,
     Offer, OfferStatus, OnboardingStatus, OnboardingTask,
 )
 from app.services.scheduling import DEFAULT_TIMEZONE
@@ -54,6 +53,11 @@ def appointment_time(value: datetime) -> datetime:
     return value.replace(tzinfo=zone) if value.tzinfo is None else value.astimezone(zone)
 
 
+def latest_application_record_id(model, *ordering):
+    return (select(model.id).where(model.application_id == Application.id)
+            .order_by(*ordering).limit(1).correlate(Application).scalar_subquery())
+
+
 def build_workbench_context(
     session: Session,
     rows: list[dict[str, Any]],
@@ -61,6 +65,7 @@ def build_workbench_context(
     *,
     now: datetime | None = None,
     recruitment_type: str = "all",
+    status_counts: dict | None = None,
 ) -> dict[str, Any]:
     now = _utc(now or datetime.now(timezone.utc))
     local_zone = ZoneInfo(DEFAULT_TIMEZONE)
@@ -69,20 +74,20 @@ def build_workbench_context(
     day_end = day_start + timedelta(days=1)
 
     application_ids = [row["id"] for row in rows]
-    job_ids = dict(session.execute(select(Application.id, Application.job_id)).all())
-    offers = session.scalars(select(Offer).where(True if recruitment_type == "all" else Offer.application_id.in_(application_ids)).order_by(Offer.created_at.desc(), Offer.id.desc())).all()
-    latest_offers: dict[int, Offer] = {}
-    for offer in offers:
-        latest_offers.setdefault(offer.application_id, offer)
-    onboarding = Counter(session.scalars(
-        select(OnboardingTask.application_id).where(OnboardingTask.status == OnboardingStatus.OPEN)
-    ).all())
-    overdue_count = session.scalar(select(func.count(FollowUpTask.id)).where(
-        FollowUpTask.status == FollowUpStatus.OPEN,
-        FollowUpTask.due_at <= now,
-    )) or 0
-    if recruitment_type != "all":
-        overdue_count = summary.get("overdue", 0)
+    job_ids = dict(session.execute(select(Application.id, Application.job_id).where(Application.id.in_(application_ids))).all())
+    offers = select(Offer).select_from(Application).join(Offer, Offer.id == latest_application_record_id(
+        Offer, Offer.created_at.desc(), Offer.id.desc())).where(Application.id.in_(application_ids))
+    scope = select(Application.id).join(Job).where(Job.recruitment_type == recruitment_type)
+    pending_offers = session.scalar(select(func.count(Offer.id)).where(Offer.status == OfferStatus.PENDING_APPROVAL,
+        True if recruitment_type == "all" else Offer.application_id.in_(scope)))
+    latest_offers = {offer.application_id: offer for offer in session.scalars(offers)}
+    onboarding = dict(session.execute(select(OnboardingTask.application_id, func.count()).where(
+        OnboardingTask.status == OnboardingStatus.OPEN, OnboardingTask.application_id.in_(application_ids)
+    ).group_by(OnboardingTask.application_id)).all())
+    overdue_count = summary.get("overdue")
+    if overdue_count is None:
+        overdue_count = session.scalar(select(func.count(FollowUpTask.id)).where(
+            FollowUpTask.status == FollowUpStatus.OPEN, FollowUpTask.due_at <= now)) or 0
 
     columns = []
     jobs: dict[int, str] = {}
@@ -146,7 +151,7 @@ def build_workbench_context(
                 offer = latest_offers.get(row["id"])
                 if offer:
                     card["status_label"] = OFFER_LABELS[offer.status.value]
-                    card["action_href"] = f"/offers?recruitment_type={offer.application.job.recruitment_type}&offer_id={offer.id}"
+                    card["action_href"] = f"/offers?recruitment_type={row.get('recruitment_type', 'autumn')}&offer_id={offer.id}"
                     card["facts"].append(("预计报到", offer.report_time or "待确认"))
                     card["note"] = "方案经人工审批后发放。" if offer.status in {OfferStatus.DRAFT, OfferStatus.PENDING_APPROVAL} else "查看 Offer 内容与候选人回复。"
                 else:
@@ -154,7 +159,7 @@ def build_workbench_context(
                 card["action"] = "查看方案" if offer else "查看候选人"
                 card["tone"] = "warning"
             else:
-                card["note"] = f"{onboarding[row['id']]} 项入职事项待完成。" if onboarding[row["id"]] else "当前没有未完成的入职事项。"
+                card["note"] = f"{onboarding[row['id']]} 项入职事项待完成。" if onboarding.get(row["id"]) else "当前没有未完成的入职事项。"
                 card["action"] = "入职跟进"
                 card["action_href"] = f"/onboarding?recruitment_type={row.get('recruitment_type', 'autumn')}"
                 card["facts"].append(("负责人", row.get("owner") or "未分配"))
@@ -163,25 +168,38 @@ def build_workbench_context(
                     card["facts"].append(("预计报到", offer.report_time))
             jobs[card["job_id"]] = row["job_title"]
             cards.append(card)
-        columns.append({"key": stage_key, "label": label, "description": description, "cards": cards})
+        count = len(cards) if status_counts is None else sum(status_counts.get(status, 0) for status in statuses)
+        columns.append({"key": stage_key, "label": label, "description": description, "cards": cards, "count": count})
 
-    today_interviews = session.scalars(select(Interview).options(
-        joinedload(Interview.application).joinedload(Application.candidate),
-        joinedload(Interview.application).joinedload(Application.job),
-    ).where(
+    order = (Interview.confirmed_start_at, Interview.id)
+    today_filter = (
         Interview.status.in_([InterviewStatus.CONFIRMED, InterviewStatus.COMPLETED]),
         Interview.confirmed_start_at >= day_start,
         Interview.confirmed_start_at < day_end,
-        True if recruitment_type == "all" else Interview.application_id.in_(application_ids),
-    ).order_by(Interview.confirmed_start_at, Interview.id)).all()
-    next_interview = next((item for item in today_interviews
-        if item.status == InterviewStatus.CONFIRMED and
-        appointment_time(item.confirmed_end_at or item.confirmed_start_at) >= now), None)
-    # Keep the next appointment visible even after the first three have passed.
-    start_index = today_interviews.index(next_interview) if next_interview else 0
-    visible_interviews = today_interviews[start_index:start_index + 3]
-    if len(visible_interviews) < 3 and start_index:
-        visible_interviews = today_interviews[max(0, len(today_interviews) - 3):]
+        True if recruitment_type == "all" else Interview.application_id.in_(scope),
+    )
+    upcoming = (Interview.status == InterviewStatus.CONFIRMED) & (
+        func.coalesce(Interview.confirmed_end_at, Interview.confirmed_start_at) >= now.astimezone(local_zone))
+    # 总数、下一场和三张卡片取自同一条查询，避免并发增删使位置偏移。
+    ranked = select(
+        Interview.id, func.row_number().over(order_by=order).label("position"), upcoming.label("upcoming"),
+    ).where(*today_filter).subquery()
+    schedule = select(
+        ranked.c.id, ranked.c.position, func.count().over().label("total"),
+        func.min(case((ranked.c.upcoming, ranked.c.position))).over().label("next_position"),
+    ).subquery()
+    # 下一场靠近末尾时向前补足三条，全天已结束则展示前三条。
+    visible = select(schedule).where(
+        (schedule.c.position >= func.coalesce(schedule.c.next_position, 1)) |
+        (schedule.c.position > schedule.c.total - 3)
+    ).order_by(schedule.c.position).limit(3).subquery()
+    appointments = session.execute(select(
+        Interview, visible.c.total, visible.c.position, visible.c.next_position,
+    ).join(visible, Interview.id == visible.c.id).options(
+        joinedload(Interview.application).joinedload(Application.candidate).load_only(Candidate.name),
+        joinedload(Interview.application).joinedload(Application.job).load_only(Job.title, Job.recruitment_type),
+    ).order_by(visible.c.position)).all()
+    interview_count = appointments[0].total if appointments else 0
     interviews = [{
         "id": item.id,
         "time": appointment_time(item.confirmed_start_at).strftime("%H:%M"),
@@ -189,11 +207,11 @@ def build_workbench_context(
         "name": item.application.candidate.name or "待补充姓名",
         "job": item.application.job.title,
         "round": item.round,
-        "is_next": item is next_interview,
+        "is_next": position == next_position,
         "timing_label": "当前时段" if appointment_time(item.confirmed_start_at) <= now else "下一场",
         "is_completed": item.status == InterviewStatus.COMPLETED,
         "href": f"/interviews?recruitment_type={item.application.job.recruitment_type}#interview-{item.id}",
-    } for item in visible_interviews]
+    } for item, _, position, next_position in appointments]
 
     flow = [{"key": key, "label": label, "icon": icon, "count": summary.get("funnel", summary).get(key, 0), "href": href}
         for key, label, icon, href in [
@@ -211,14 +229,14 @@ def build_workbench_context(
         "timezone": DEFAULT_TIMEZONE,
         "flow": flow,
         "columns": columns,
-        "active_count": sum(len(column["cards"]) for column in columns),
+        "active_count": sum(column["count"] for column in columns),
         "jobs": [{"id": key, "title": title} for key, title in sorted(jobs.items(), key=lambda item: item[1])],
         "interviews": interviews,
-        "interview_count": len(today_interviews),
+        "interview_count": interview_count,
         "overdue_count": overdue_count,
         "reminders": [
             {"label": "待复核", "description": "查看资料与评估证据", "count": summary.get("pending_review", 0), "href": "/candidates", "icon": "file"},
             {"label": "待反馈", "description": "补充面试结论", "count": summary.get("pending_feedback", 0), "href": "/interviews", "icon": "calendar"},
-            {"label": "待审批", "description": "查看 Offer 方案", "count": sum(offer.status == OfferStatus.PENDING_APPROVAL for offer in offers), "href": "/offers", "icon": "audit"},
+            {"label": "待审批", "description": "查看 Offer 方案", "count": pending_offers, "href": "/offers", "icon": "audit"},
         ],
     }}

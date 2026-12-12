@@ -78,11 +78,12 @@ from itsdangerous import TimestampSigner
 from app.main import app
 from app.accounts import create_account
 from app.db import SessionLocal
-with TestClient(app) as client:
+with TestClient(app, base_url="https://testserver") as client:
     with SessionLocal.begin() as session:
         create_account(session, "session-reviewer", "synthetic-review-password")
     token=re.search(r'name="csrf_token" value="([^"]+)"',client.get('/login').text)[1]
-    assert client.post('/login',data={'username':'session-reviewer','password':'synthetic-review-password','csrf_token':token},follow_redirects=False).status_code==303
+    login = client.post('/login',data={'username':'session-reviewer','password':'synthetic-review-password','csrf_token':token},follow_redirects=False)
+    assert login.status_code == 303 and "secure" in login.headers["set-cookie"].lower().split("; ")
     assert client.get('/api/candidates').status_code==200
 with TestClient(app) as forged:
     payload=base64.b64encode(json.dumps({'user_id':1}).encode())

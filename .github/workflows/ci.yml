@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  files:
+    name: Repository checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate GitHub Actions workflows
+        uses: docker://rhysd/actionlint:1.7.12
+
+      - name: Check tracked files for merge conflict markers
+        run: |
+          no_markers() {
+            local status=0
+            git grep -nI -E "$@" || status=$?
+            test "$status" -eq 1
+          }
+          no_markers '^(<{7}|[|]{7}|>{7})([[:space:]]|$)' -- .
+          # A standalone line of equals signs is a valid heading underline in these formats.
+          no_markers '^={7}[[:space:]]*$' -- . ':(exclude,icase)*.md' ':(exclude,icase)*.markdown' ':(exclude,icase)*.rst' ':(exclude,icase)*.adoc'
+
+  regression:
+    name: Regression tests
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # 迁移测试需要读取旧版本的应用代码。
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Install test dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run the complete test suite
+        id: tests
+        shell: bash
+        run: |
+          mkdir -p .test-runs
+          python -u scripts/run_tests.py 2>&1 | tee .test-runs/regression.log
+          for result_dir in .test-runs/checks-*; do
+            test -s "$result_dir/pytest.xml"
+            test -s "$result_dir/isolation.json"
+          done
+
+      - name: Upload test reports
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-reports
+          path: |
+            .test-runs/regression.log
+            .test-runs/checks-*/pytest.xml
+            .test-runs/checks-*/isolation.json
+          include-hidden-files: true
+          if-no-files-found: error

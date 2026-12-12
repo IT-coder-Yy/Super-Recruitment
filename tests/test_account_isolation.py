@@ -378,6 +378,32 @@ def test_foreign_relationships_and_bulk_queries_remain_scoped(secure_env):
         session.rollback()
 
 
+def test_logout_revokes_only_this_login_in_storage(secure_env):
+    from app.models import LoginSession
+    first, _, headers, _, factory, (owner_id, _) = secure_env
+    sessions = select(LoginSession.id).where(LoginSession.user_id == owner_id)
+    with factory() as db:
+        first_id = db.scalars(sessions).one()
+    with TestClient(main.app) as second:
+        login(second, "owner-a")
+        assert first.post("/logout", data={"csrf_token": headers["X-CSRF-Token"]}, follow_redirects=False).status_code == 303
+        with factory() as db:
+            active_id = db.scalars(sessions).one()
+            assert active_id != first_id
+        code = """import json, sys
+from app.main import _user_for_login
+from app.db import SessionLocal
+owner, revoked, active = json.load(sys.stdin)
+with SessionLocal() as db:
+    assert _user_for_login(db, owner, revoked) is None
+    assert _user_for_login(db, owner, active).id == owner
+"""
+        subprocess.run([sys.executable, "-B", "-c", code], input=json.dumps([owner_id, first_id, active_id]),
+                       text=True, check=True, env={**os.environ, "DATABASE_URL": str(factory.kw["bind"].url)})
+        assert first.get("/api/candidates").status_code == 401
+        assert second.get("/api/candidates").status_code == 200
+
+
 def test_public_offer_capability_preserves_owner_without_logging_in(secure_env):
     import secrets
     from app.models import OfferStatus, OnboardingTask

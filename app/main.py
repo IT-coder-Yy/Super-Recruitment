@@ -13,9 +13,9 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request,
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import desc, func, or_, select, tuple_
+from sqlalchemy import delete, desc, func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy.orm import Session, defer, joinedload, load_only
 from starlette.middleware.sessions import SessionMiddleware
 
 from app.config import (
@@ -65,6 +65,7 @@ from app.models import (
     InterviewStatus,
     ImportTask,
     Job,
+    LoginSession,
     Notification,
     NotificationStatus,
     Offer,
@@ -74,7 +75,7 @@ from app.models import (
     User,
 )
 from app.schemas import CandidateListParams, EvaluationCreate, EvaluationDimension, InterviewCreate, InterviewSlotCreate
-from app.workbench import STAGES, appointment_time, build_workbench_context
+from app.workbench import STAGES, appointment_time, build_workbench_context, latest_application_record_id
 from app.interview_calendar import build_interview_calendar
 from app.services.auth import current_actor, current_user_id, normalize_username, verify_password
 from app.ownership import AccountAccessDenied, account_scope
@@ -164,6 +165,7 @@ PUBLIC_EXACT_PATHS = {"/health", "/login", "/register", "/favicon.ico"}
 PUBLIC_PATH_PREFIXES = ("/static/", "/schedule/", "/offer/")
 CSRF_EXEMPT_PREFIXES = ("/schedule/", "/offer/")
 LOGIN_ATTEMPTS: dict[str, list[float]] = {}
+SESSION_LIFETIME = timedelta(days=14)
 LOGIN_WINDOW_SECONDS = 10 * 60
 LOGIN_MAX_FAILURES = 5
 
@@ -280,6 +282,11 @@ def _session_auth_tag(user: User) -> str:
     return hmac.digest(SESSION_SECRET.encode(), user.password_hash.encode(), "sha256").hex()
 
 
+def _user_for_login(session: Session, user_id: int, sid: str):
+    return session.scalar(select(User).join(LoginSession).where(
+        LoginSession.id == sid, User.id == user_id, LoginSession.expires_at > datetime.now(timezone.utc)))
+
+
 @app.middleware("http")
 async def require_authentication(request: Request, call_next):
     path = request.url.path
@@ -300,9 +307,10 @@ async def require_authentication(request: Request, call_next):
 
     user_id = request.session.get("user_id")
     user = None
-    if isinstance(user_id, int):
+    sid = request.session.get("sid")
+    if isinstance(user_id, int) and isinstance(sid, str):
         with SessionLocal() as session:
-            user = session.get(User, user_id)
+            user = _user_for_login(session, user_id, sid)
 
     auth_tag = request.session.get("auth_tag")
     if user is None or not user.is_active or not isinstance(auth_tag, str) or not secrets.compare_digest(auth_tag, _session_auth_tag(user)):
@@ -338,9 +346,9 @@ app.add_middleware(
     secret_key=SESSION_SECRET,
     session_cookie="talentflow_session",
     same_site="lax",
-    https_only=False,
+    https_only=get_setting("APP_ENV", "production").strip().lower() == "production",
     path="/",
-    max_age=14 * 24 * 3600,
+    max_age=int(SESSION_LIFETIME.total_seconds()),
 )
 
 
@@ -381,13 +389,17 @@ def _value(value: Any) -> Any:
 
 
 def _latest(items: list[Any]) -> Any | None:
-    return max(items, key=lambda item: item.created_at) if items else None
+    return max(items, key=lambda item: (item.created_at, item.id), default=None)
 
 
 def _application_row(application: Application) -> dict[str, Any]:
     evaluation = _latest(application.evaluations)
     attempt = max(application.evaluation_attempts, key=lambda a: a.id) if application.evaluation_attempts else None
     interview = max(application.interviews, key=lambda item: item.round) if application.interviews else None
+    return _summary_row(application, evaluation, attempt, interview)
+
+
+def _summary_row(application, evaluation, attempt, interview) -> dict[str, Any]:
     return {
         "id": application.id,
         "candidate_id": application.candidate_id,
@@ -421,19 +433,21 @@ def _application_row(application: Application) -> dict[str, Any]:
 
 
 def _applications_query(ids):
-    return (select(Application).where(Application.id.in_(ids))
+    return (select(Application, Evaluation, EvaluationAttempt, Interview).select_from(Application)
+        .outerjoin(Evaluation, Evaluation.id == latest_application_record_id(Evaluation, Evaluation.created_at.desc(), Evaluation.id.desc()))
+        .outerjoin(EvaluationAttempt, EvaluationAttempt.id == latest_application_record_id(EvaluationAttempt, EvaluationAttempt.id.desc()))
+        .outerjoin(Interview, Interview.id == latest_application_record_id(Interview, Interview.round.desc()))
+        .where(Application.id.in_(ids))
         .options(joinedload(Application.candidate).load_only(Candidate.name, Candidate.email, Candidate.phone),
                  joinedload(Application.job).load_only(Job.title, Job.recruitment_type),
-                 selectinload(Application.evaluations).defer(Evaluation.input_snapshot),
-                 selectinload(Application.evaluation_attempts).defer(EvaluationAttempt.input_snapshot),
-                 selectinload(Application.interviews).load_only(Interview.round, Interview.confirmed_start_at,
-                                                               Interview.meeting_url, Interview.meeting_status))
+                 defer(Evaluation.input_snapshot), defer(EvaluationAttempt.input_snapshot),
+                 load_only(Interview.id, Interview.confirmed_start_at, Interview.meeting_url, Interview.meeting_status))
         .order_by(Application.updated_at.desc(), Application.id.desc()))
 
 
 def _application_rows(session: Session, recruitment_type: str = "all", *, ids=None) -> list[dict[str, Any]]:
     query = _applications_query(_application_ids(recruitment_type) if ids is None else ids)
-    return [_application_row(item) for item in session.scalars(query)]
+    return [_summary_row(*row) for row in session.execute(query)]
 
 
 def _candidate_page(session: Session, kind: str, params: CandidateListParams, *, board: bool = False):
@@ -453,7 +467,7 @@ def _candidate_page(session: Session, kind: str, params: CandidateListParams, *,
     keyword = params.q.strip()
     if keyword:
         query = query.where(or_(*(column.icontains(keyword, autoescape=True)
-                                  for column in (Candidate.name, Job.title, Application.owner))))
+                                  for column in (Candidate.name, Candidate.phone, Job.title, Application.owner))))
     counts = dict(session.execute(query.with_only_columns(Application.status, func.count()).group_by(Application.status)).all())
     total = sum(counts.values())
     ids = query.order_by(Application.updated_at.desc(), Application.id.desc()).offset((params.page - 1) * params.limit).limit(params.limit)
@@ -801,9 +815,17 @@ def login(
             status_code=401,
         )
     _clear_login_failures(request, username)
+    auth_tag = _session_auth_tag(user)
+    now = datetime.now(timezone.utc)
+    sid = secrets.token_urlsafe(32)
+    session.execute(delete(LoginSession).where(or_(
+        LoginSession.expires_at <= now, LoginSession.id == request.session.get("sid"))))
+    session.add(LoginSession(id=sid, user_id=user.id, expires_at=now + SESSION_LIFETIME))
+    session.commit()
     request.session.clear()
+    request.session["sid"] = sid
     request.session["user_id"] = user.id
-    request.session["auth_tag"] = _session_auth_tag(user)
+    request.session["auth_tag"] = auth_tag
     _csrf_token(request)
     return RedirectResponse("/", status_code=303)
 
@@ -814,8 +836,10 @@ def registration_closed():
 
 
 @app.post("/logout")
-def logout(request: Request, csrf_token: str = Form("")):
+def logout(request: Request, csrf_token: str = Form(""), session: Session = Depends(get_db)):
     _ensure_csrf_form(request, csrf_token)
+    session.execute(delete(LoginSession).where(LoginSession.id == request.session["sid"]))
+    session.commit()
     request.session.clear()
     return RedirectResponse("/login", status_code=303)
 
@@ -2174,8 +2198,8 @@ def resolve_followup(task_id: int, session: Session = Depends(get_db)) -> dict[s
 
 def _export_rows(session: Session, recruitment_type: str = "all") -> list[dict[str, Any]]:
     records = []
-    for application in session.scalars(_applications_query(_application_ids(recruitment_type))):
-        row = _application_row(application)
+    for application, evaluation, attempt, interview in session.execute(_applications_query(_application_ids(recruitment_type))):
+        row = _summary_row(application, evaluation, attempt, interview)
         records.append({
             "candidate_name": row["candidate_name"],
             "job_title": row["job_title"],

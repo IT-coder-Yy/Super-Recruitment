@@ -173,6 +173,14 @@ class TimestampMixin:
     )
 
 
+class LoginSession(Base):
+    __tablename__ = "login_sessions"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class User(TimestampMixin, Base):
     __tablename__ = "users"
     __table_args__ = (
@@ -509,6 +517,7 @@ class Evaluation(AccountOwned, TimestampMixin, Base):
     __tablename__ = "evaluations"
     __table_args__ = (
         Index("ix_evaluations_application_id", "application_id"),
+        Index("ix_evaluations_latest", "application_id", "created_at", "id"),
         Index("ix_evaluations_total_score", "total_score"),
     )
 
@@ -624,6 +633,7 @@ class Offer(AccountOwned, TimestampMixin, Base):
     __tablename__ = "offers"
     __table_args__ = (
         Index("ix_offers_application_id", "application_id"),
+        Index("ix_offers_latest", "application_id", "created_at", "id"),
         Index("ix_offers_status", "status"),
         Index("ix_offers_token", "candidate_token"),
     )

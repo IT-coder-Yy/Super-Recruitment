@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from datetime import datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.models import (
-    Application, FollowUpStatus, FollowUpTask, Interview, InterviewStatus, Job,
+    Application, Candidate, FollowUpStatus, FollowUpTask, Interview, InterviewStatus, Job,
     Offer, OfferStatus, OnboardingStatus, OnboardingTask,
 )
 from app.services.scheduling import DEFAULT_TIMEZONE
@@ -39,6 +38,10 @@ OFFER_LABELS = {
 }
 
 
+def month_day_label(value: datetime) -> str:
+    return f"{value.month:02d}月{value.day:02d}日"
+
+
 def _utc(value: datetime) -> datetime:
     # SQLite drops timezone information from the project's UTC timestamps.
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
@@ -48,6 +51,11 @@ def appointment_time(value: datetime) -> datetime:
     # 排期生成器写入北京时间；SQLite 去掉时区但保留这个本地钟面时间。
     zone = ZoneInfo(DEFAULT_TIMEZONE)
     return value.replace(tzinfo=zone) if value.tzinfo is None else value.astimezone(zone)
+
+
+def latest_application_record_id(model, *ordering):
+    return (select(model.id).where(model.application_id == Application.id)
+            .order_by(*ordering).limit(1).correlate(Application).scalar_subquery())
 
 
 def build_workbench_context(
@@ -67,16 +75,15 @@ def build_workbench_context(
 
     application_ids = [row["id"] for row in rows]
     job_ids = dict(session.execute(select(Application.id, Application.job_id).where(Application.id.in_(application_ids))).all())
-    offers = session.scalars(select(Offer).where(Offer.application_id.in_(application_ids)).order_by(Offer.created_at.desc(), Offer.id.desc())).all()
+    offers = select(Offer).select_from(Application).join(Offer, Offer.id == latest_application_record_id(
+        Offer, Offer.created_at.desc(), Offer.id.desc())).where(Application.id.in_(application_ids))
     scope = select(Application.id).join(Job).where(Job.recruitment_type == recruitment_type)
     pending_offers = session.scalar(select(func.count(Offer.id)).where(Offer.status == OfferStatus.PENDING_APPROVAL,
         True if recruitment_type == "all" else Offer.application_id.in_(scope)))
-    latest_offers: dict[int, Offer] = {}
-    for offer in offers:
-        latest_offers.setdefault(offer.application_id, offer)
-    onboarding = Counter(session.scalars(
-        select(OnboardingTask.application_id).where(OnboardingTask.status == OnboardingStatus.OPEN, OnboardingTask.application_id.in_(application_ids))
-    ).all())
+    latest_offers = {offer.application_id: offer for offer in session.scalars(offers)}
+    onboarding = dict(session.execute(select(OnboardingTask.application_id, func.count()).where(
+        OnboardingTask.status == OnboardingStatus.OPEN, OnboardingTask.application_id.in_(application_ids)
+    ).group_by(OnboardingTask.application_id)).all())
     overdue_count = summary.get("overdue")
     if overdue_count is None:
         overdue_count = session.scalar(select(func.count(FollowUpTask.id)).where(
@@ -101,7 +108,7 @@ def build_workbench_context(
             card["note"] = ""
             card["facts"] = []
             card["updated_label"] = (
-                _utc(row["updated_at"]).astimezone(local_zone).strftime("%m月%d日")
+                month_day_label(_utc(row["updated_at"]).astimezone(local_zone))
                 if row.get("updated_at") else ""
             )
             if stage_key == "review":
@@ -132,7 +139,8 @@ def build_workbench_context(
                 else:
                     card["action"] = "安排面试"
                 if row.get("interview_time"):
-                    card["facts"].append(("面试时间", appointment_time(row["interview_time"]).strftime("%m月%d日 %H:%M")))
+                    interview_time = appointment_time(row["interview_time"])
+                    card["facts"].append(("面试时间", f"{month_day_label(interview_time)} {interview_time:%H:%M}"))
                 card["facts"].append(("负责人", row.get("owner") or "未分配"))
                 card["note"] = {
                     "interview_pending": "等待安排面试时段。", "scheduling": "正在协调面试时间。",
@@ -151,7 +159,7 @@ def build_workbench_context(
                 card["action"] = "查看方案" if offer else "查看候选人"
                 card["tone"] = "warning"
             else:
-                card["note"] = f"{onboarding[row['id']]} 项入职事项待完成。" if onboarding[row["id"]] else "当前没有未完成的入职事项。"
+                card["note"] = f"{onboarding[row['id']]} 项入职事项待完成。" if onboarding.get(row["id"]) else "当前没有未完成的入职事项。"
                 card["action"] = "入职跟进"
                 card["action_href"] = f"/onboarding?recruitment_type={row.get('recruitment_type', 'autumn')}"
                 card["facts"].append(("负责人", row.get("owner") or "未分配"))
@@ -163,23 +171,35 @@ def build_workbench_context(
         count = len(cards) if status_counts is None else sum(status_counts.get(status, 0) for status in statuses)
         columns.append({"key": stage_key, "label": label, "description": description, "cards": cards, "count": count})
 
-    today_interviews = session.scalars(select(Interview).options(
-        joinedload(Interview.application).joinedload(Application.candidate),
-        joinedload(Interview.application).joinedload(Application.job),
-    ).where(
+    order = (Interview.confirmed_start_at, Interview.id)
+    today_filter = (
         Interview.status.in_([InterviewStatus.CONFIRMED, InterviewStatus.COMPLETED]),
         Interview.confirmed_start_at >= day_start,
         Interview.confirmed_start_at < day_end,
         True if recruitment_type == "all" else Interview.application_id.in_(scope),
-    ).order_by(Interview.confirmed_start_at, Interview.id)).all()
-    next_interview = next((item for item in today_interviews
-        if item.status == InterviewStatus.CONFIRMED and
-        appointment_time(item.confirmed_end_at or item.confirmed_start_at) >= now), None)
-    # Keep the next appointment visible even after the first three have passed.
-    start_index = today_interviews.index(next_interview) if next_interview else 0
-    visible_interviews = today_interviews[start_index:start_index + 3]
-    if len(visible_interviews) < 3 and start_index:
-        visible_interviews = today_interviews[max(0, len(today_interviews) - 3):]
+    )
+    upcoming = (Interview.status == InterviewStatus.CONFIRMED) & (
+        func.coalesce(Interview.confirmed_end_at, Interview.confirmed_start_at) >= now.astimezone(local_zone))
+    # 总数、下一场和三张卡片取自同一条查询，避免并发增删使位置偏移。
+    ranked = select(
+        Interview.id, func.row_number().over(order_by=order).label("position"), upcoming.label("upcoming"),
+    ).where(*today_filter).subquery()
+    schedule = select(
+        ranked.c.id, ranked.c.position, func.count().over().label("total"),
+        func.min(case((ranked.c.upcoming, ranked.c.position))).over().label("next_position"),
+    ).subquery()
+    # 下一场靠近末尾时向前补足三条，全天已结束则展示前三条。
+    visible = select(schedule).where(
+        (schedule.c.position >= func.coalesce(schedule.c.next_position, 1)) |
+        (schedule.c.position > schedule.c.total - 3)
+    ).order_by(schedule.c.position).limit(3).subquery()
+    appointments = session.execute(select(
+        Interview, visible.c.total, visible.c.position, visible.c.next_position,
+    ).join(visible, Interview.id == visible.c.id).options(
+        joinedload(Interview.application).joinedload(Application.candidate).load_only(Candidate.name),
+        joinedload(Interview.application).joinedload(Application.job).load_only(Job.title, Job.recruitment_type),
+    ).order_by(visible.c.position)).all()
+    interview_count = appointments[0].total if appointments else 0
     interviews = [{
         "id": item.id,
         "time": appointment_time(item.confirmed_start_at).strftime("%H:%M"),
@@ -187,11 +207,11 @@ def build_workbench_context(
         "name": item.application.candidate.name or "待补充姓名",
         "job": item.application.job.title,
         "round": item.round,
-        "is_next": item is next_interview,
+        "is_next": position == next_position,
         "timing_label": "当前时段" if appointment_time(item.confirmed_start_at) <= now else "下一场",
         "is_completed": item.status == InterviewStatus.COMPLETED,
         "href": f"/interviews?recruitment_type={item.application.job.recruitment_type}#interview-{item.id}",
-    } for item in visible_interviews]
+    } for item, _, position, next_position in appointments]
 
     flow = [{"key": key, "label": label, "icon": icon, "count": summary.get("funnel", summary).get(key, 0), "href": href}
         for key, label, icon, href in [
@@ -212,7 +232,7 @@ def build_workbench_context(
         "active_count": sum(column["count"] for column in columns),
         "jobs": [{"id": key, "title": title} for key, title in sorted(jobs.items(), key=lambda item: item[1])],
         "interviews": interviews,
-        "interview_count": len(today_interviews),
+        "interview_count": interview_count,
         "overdue_count": overdue_count,
         "reminders": [
             {"label": "待复核", "description": "查看资料与评估证据", "count": summary.get("pending_review", 0), "href": "/candidates", "icon": "file"},

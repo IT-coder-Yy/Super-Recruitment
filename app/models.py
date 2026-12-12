@@ -18,8 +18,10 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
+from app import config
+from app.backup_paths import file_identity, path_key
 from app.db import Base
 from app.ownership import AccountOwned
 
@@ -306,7 +308,19 @@ class ImportTask(AccountOwned, TimestampMixin, Base):
     )
 
 
-class ImportFile(AccountOwned, TimestampMixin, Base):
+class UploadReference:
+    file_key: Mapped[str | None] = mapped_column(String, index=True)
+    file_identity: Mapped[str | None] = mapped_column(String, index=True)
+
+    @validates("file_path")
+    def _index_file(self, key, value):
+        path = config.ROOT_DIR / value if value else None
+        self.file_key = path_key(path) if path else None
+        self.file_identity = file_identity(path, allow_unreadable=True) if path else None
+        return value
+
+
+class ImportFile(UploadReference, AccountOwned, TimestampMixin, Base):
     __tablename__ = "import_files"
     __table_args__ = (Index("ix_import_files_task_id", "task_id"),)
 
@@ -465,7 +479,7 @@ class ApplicationSource(AccountOwned, Base):
     source: Mapped[CandidateSource] = relationship()
 
 
-class ExamResource(AccountOwned, TimestampMixin, Base):
+class ExamResource(UploadReference, AccountOwned, TimestampMixin, Base):
     __tablename__ = "exam_resources"
     __table_args__ = (UniqueConstraint("owner_user_id", "request_key", name="uq_exam_resource_request"),)
     id: Mapped[int] = mapped_column(primary_key=True)

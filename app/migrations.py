@@ -18,18 +18,20 @@ from sqlalchemy import JSON, Engine, and_, func, inspect, literal, or_, select, 
 from sqlalchemy.schema import CreateTable
 
 from app import config
-from app.backup_paths import storage_path
+from app.backup_paths import file_identity, path_key, storage_path
 
 
 ADDED_COLUMNS = {
     "audit_logs": {"purged_at": "DATETIME"},
     "pending_upload_removals": {"file_identity": "VARCHAR"},
+    "import_files": {"file_identity": "VARCHAR", "file_key": "VARCHAR"},
     "candidates": {"archived": "BOOLEAN NOT NULL DEFAULT 0"},
     "users": {"is_active": "BOOLEAN NOT NULL DEFAULT 1", "is_admin": "BOOLEAN NOT NULL DEFAULT 0",
               "can_approve_offers": "BOOLEAN NOT NULL DEFAULT 0"},
     "interviews": {"meeting_id": "VARCHAR(32)", "meeting_request": "JSON"},
     "jobs": {"recruitment_type": "VARCHAR(20) NOT NULL DEFAULT 'autumn'"},
-    "exam_resources": {"job_id": "INTEGER REFERENCES jobs(id)", "request_key": "VARCHAR(64)"},
+    "exam_resources": {"job_id": "INTEGER REFERENCES jobs(id)", "request_key": "VARCHAR(64)",
+                       "file_identity": "VARCHAR", "file_key": "VARCHAR"},
     "evaluations": {"input_snapshot": "JSON", "is_stale": "BOOLEAN NOT NULL DEFAULT 0"},
     "offers": {"terms": "JSON"},
     "offer_approvals": {"snapshot": "JSON"},
@@ -214,7 +216,7 @@ def prepare_upgrade(engine: Engine) -> Path | None:
     backup = None
     with engine.connect() as connection:
         version_pending = ("app_schema_versions" not in tables or
-                           connection.scalar(text("SELECT COUNT(*) FROM app_schema_versions WHERE version BETWEEN 1 AND 9")) != 9)
+                           connection.scalar(text("SELECT COUNT(*) FROM app_schema_versions WHERE version BETWEEN 1 AND 10")) != 10)
     if (pending or version_pending) and engine.dialect.name == "sqlite" and engine.url.database not in (None, ":memory:"):
         backup = backup_database(engine)
     with engine.begin() as connection:
@@ -264,7 +266,6 @@ def _hold_legacy_file_audits(connection):
     names = connection.scalars(select(queue.c.filename)).all()
     if not names:
         return
-    from app.services.privacy import _file_identity
     # 旧待办没有对应凭证。用保留的编号 0 把升级时已有的待办归为一批。
     connection.execute(PendingPurgeFile.__table__.insert(), [{"receipt_id": 0, "filename": name} for name in names])
     held = logs.c.owner_user_id.is_not(None) & logs.c.purged_at.is_not(None)
@@ -276,7 +277,7 @@ def _hold_legacy_file_audits(connection):
         path = uploads / name
         try:
             if Path(name).name == name and path.resolve().parent == uploads:
-                connection.execute(queue.update().where(queue.c.filename == name).values(file_identity=_file_identity(path)))
+                connection.execute(queue.update().where(queue.c.filename == name).values(file_identity=file_identity(path)))
         except (OSError, RuntimeError):
             continue
 
@@ -412,7 +413,8 @@ def finish_upgrade(engine: Engine) -> list[dict]:
                 _record_backup_source(db, _initial_backup_id(_first_backup_marker(path)) or uuid.uuid4().hex, path)
         for table in Base.metadata.tables.values():
             for index in table.indexes:
-                if "owner_user_id" in index.columns or "file_identity" in index.columns:
+                if (any(name in index.columns for name in ("owner_user_id", "file_identity", "file_key"))
+                        or index.name in {"ix_evaluations_latest", "ix_offers_latest"}):
                     index.create(connection, checkfirst=True)
         connection.execute(text("""
             INSERT INTO application_sources (source_id, application_id, owner_user_id)
@@ -458,6 +460,16 @@ def finish_upgrade(engine: Engine) -> list[dict]:
         if not connection.scalar(text("SELECT 1 FROM app_schema_versions WHERE version=9")):
             _hold_legacy_file_audits(connection)
             connection.execute(text("INSERT INTO app_schema_versions(version) VALUES (9)"))
+        # 旧库升级时不可读的文件只有路径标识，后续启动只重试这些未取得物理标识的引用。
+        for table in ("import_files", "exam_resources"):
+            files = connection.execute(text(f"SELECT id, file_path FROM {table} WHERE file_path IS NOT NULL "
+                "AND (file_key IS NULL OR file_identity IS NULL OR file_identity = file_key)")).all()
+            if files:
+                connection.execute(text(f"UPDATE {table} SET file_identity=:identity, file_key=:key WHERE id=:id"), [
+                    {"id": key, "key": path_key(config.ROOT_DIR / path),
+                     "identity": file_identity(config.ROOT_DIR / path, allow_unreadable=True)} for key, path in files])
+        if not connection.scalar(text("SELECT 1 FROM app_schema_versions WHERE version=10")):
+            connection.execute(text("INSERT INTO app_schema_versions(version) VALUES (10)"))
         if engine.dialect.name == "sqlite" and connection.exec_driver_sql("PRAGMA foreign_key_check").fetchone():
             raise ValueError("迁移后的外键检查未通过，请保留失败副本并从备份恢复")
     return duplicates

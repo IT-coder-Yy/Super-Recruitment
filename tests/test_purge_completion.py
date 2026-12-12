@@ -6,7 +6,7 @@ from sqlalchemy import delete, func, select, update
 
 from app import config
 from app.db import init_db
-from app.models import (Application, AuditLog, Candidate, CandidateSource, FollowUpTask,
+from app.models import (Application, AuditLog, Candidate, CandidateSource, ExamResource, FollowUpTask,
                         ImportTask, Notification, PendingUploadRemoval)
 from app.ownership import account_scope
 from app.services import privacy
@@ -175,6 +175,83 @@ def test_busy_sibling_keeps_candidate_receipts_until_last_file(secure_env, monke
         day += timedelta(days=7)
         privacy.expire_purged_audits(db)
         assert not db.scalars(receipts).all()
+
+
+@pytest.mark.parametrize("denied", [False, True])
+def test_unrelated_business_attachments_do_not_block_purge(secure_env, monkeypatch, denied):
+    client, _, headers, _, factory, (_, other) = secure_env
+    record = upload(client, headers)
+    with account_scope(other), factory.begin() as db:
+        for number in range(85):
+            path = privacy.imports.UPLOAD_DIR / f"unrelated-{number}.txt"
+            path.write_text("fixture")
+            db.add(ExamResource(title="虚构试卷", kind="assessment", url="", file_path=str(path)))
+    with factory() as db:
+        target = Path(db.get(ImportTask, record["task_id"]).files[0].file_path)
+    checked = set()
+    stat = Path.stat
+    def observe(path, *args, **kwargs):
+        if path.name.startswith("unrelated-"):
+            checked.add(path.name)
+            if denied and path.name == "unrelated-0.txt":
+                raise PermissionError("无关文件不可读")
+        return stat(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "stat", observe)
+    result = client.post(f"/api/candidates/{record['candidate_id']}/delete", headers=headers, data={"confirm": "DELETE"})
+    with factory() as db:
+        remaining = privacy.finish_file_removals(db)
+    assert result.status_code == 200 and not target.exists() and remaining == 0
+    assert not checked
+
+
+@pytest.mark.parametrize("case", ["hardlink", "same-path-replaced", "alias-replaced", "unreadable-upgrade", "before-restart"])
+def test_upgrade_indexes_shared_files_across_accounts(secure_env, monkeypatch, case):
+    client, other, headers, other_headers, factory, (_, examiner) = secure_env
+    record = upload(client, headers)
+    with factory() as db:
+        source = Path(db.get(ImportTask, record["task_id"]).files[0].file_path)
+        engine = db.get_bind()
+    monkeypatch.setattr(config, "UPLOAD_DIR", source.parent)
+    alias = source if case == "same-path-replaced" else source.with_name("shared.txt")
+    if alias != source:
+        alias.hardlink_to(source)
+    with account_scope(examiner), factory.begin() as db:
+        resource = ExamResource(title="虚构试卷", kind="assessment", url="", file_path=str(alias))
+        db.add(resource)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DELETE FROM app_schema_versions WHERE version=10")
+        for table in ("import_files", "exam_resources"):
+            for field in ("file_identity", "file_key"):
+                conn.exec_driver_sql(f"DROP INDEX ix_{table}_{field}")
+                conn.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN {field}")
+    if case in ("unreadable-upgrade", "before-restart"):
+        stat = Path.stat
+        def deny(path, *args, **kwargs):
+            if path == alias:
+                raise PermissionError("升级时暂时无法读取共享文件")
+            return stat(path, *args, **kwargs)
+        with monkeypatch.context() as fault:
+            fault.setattr(Path, "stat", deny)
+            init_db(engine)
+        if case == "unreadable-upgrade":
+            engine.dispose()
+            init_db(engine)
+            with factory() as db:
+                assert db.get(ExamResource, resource.id).file_identity == privacy.file_identity(source)
+    else:
+        init_db(engine)
+    if case in ("same-path-replaced", "alias-replaced"):
+        new = source.with_name("new.txt")
+        new.write_text("fixture")
+        new.replace(alias)
+    result = client.post(f"/api/candidates/{record['candidate_id']}/delete", headers=headers, data={"confirm": "DELETE"})
+    shared = case != "alias-replaced"
+    assert result.status_code == (202 if shared else 200)
+    assert source.exists() == shared and alias.exists()
+    with factory() as db:
+        assert bool(db.get(PendingUploadRemoval, source.name)) == shared
+    assert other.post(f"/api/exams/resources/{resource.id}/delete", headers=other_headers).status_code == 200
+    assert not source.exists() and not alias.exists()
 
 
 def test_busy_file_starts_audit_retention_only_after_cleanup(secure_env, monkeypatch):

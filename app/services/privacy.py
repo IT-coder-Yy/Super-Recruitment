@@ -1,12 +1,12 @@
 """按本账号的业务关联清除个人资料，保留不含快照的审计事件。"""
 from datetime import timedelta
-import os
 from pathlib import Path
 
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import delete, func, or_, select, union_all, update
 from sqlalchemy.orm import Session
 
 from app import config
+from app.backup_paths import file_identity, path_key, storage_path, usable_path
 from app.models import (AuditLog, Candidate, CandidateSource, Evaluation, ExamDispatch, ExamResource, FollowUpTask,
                         ImportFile, ImportTask, ImportTaskStatus, InterviewSlot, Notification, NotificationStatus,
                         OnboardingTask, PendingPurgeAudit, PendingPurgeFile, PendingUploadRemoval, sqlite_timestamp, utc_now)
@@ -194,16 +194,16 @@ def _remove_import_tasks(session, tasks):
 
 def queue_upload_removals(session, files):
     filenames = set()
-    upload_dir = imports.UPLOAD_DIR.resolve()
+    upload_dir = storage_path(imports.UPLOAD_DIR)
     for file_path, name in files:
         path = config.ROOT_DIR / file_path
-        if path.parent.resolve() != upload_dir or path.resolve().parent != upload_dir or path.name != name:
+        if storage_path(path.parent) != upload_dir or storage_path(path).parent != upload_dir or path.name != name:
             raise ValueError("附件位置与上传记录不符，请检查存储目录后重试")
         if name in filenames:
             continue
         filenames.add(name)
         try:
-            identity = _file_identity(path)
+            identity = file_identity(path)
         except OSError:
             identity = None
         session.merge(PendingUploadRemoval(filename=name, file_identity=identity))
@@ -323,14 +323,6 @@ def _clear_onboarding_notes(session, application_id, start, end, cleared_at):
     return cleared
 
 
-def _file_identity(path: Path):
-    try:
-        info = path.stat()
-    except FileNotFoundError:
-        return os.path.normcase(str(path.resolve()))
-    return f"{info.st_dev}:{info.st_ino}" if info.st_ino else os.path.normcase(str(path.resolve()))
-
-
 def finish_file_removals(session: Session, filenames: set[str] | None = None) -> int:
     """提交清除事务后才删除原件。文件暂时被占用或进程中断时，待办留给下次执行。"""
     # 先认领本次文件和已登记的硬链接，在同一写事务中核对业务引用。
@@ -342,22 +334,29 @@ def finish_file_removals(session: Session, filenames: set[str] | None = None) ->
         aliases = select(PendingUploadRemoval.file_identity).where(direct)
         claim = claim.where(direct | PendingUploadRemoval.file_identity.in_(aliases))
     groups = {}
-    for name, identity in session.execute(claim.returning(PendingUploadRemoval.filename, PendingUploadRemoval.file_identity)):
-        groups.setdefault(identity or name, []).append(name)
     remaining = 0
-    receipts = set()
-    shared_files = None
-    for names in groups.values():
-        paths = [imports.UPLOAD_DIR / name for name in names]
+    for name, identity in session.execute(claim.returning(PendingUploadRemoval.filename, PendingUploadRemoval.file_identity)):
+        path = usable_path(imports.UPLOAD_DIR / name)
         try:
-            if any(Path(name).name != name or path.resolve().parent != imports.UPLOAD_DIR.resolve() for name, path in zip(names, paths)):
-                remaining += len(names)
+            if Path(name).name != name or storage_path(path).parent != storage_path(imports.UPLOAD_DIR):
+                remaining += 1
                 continue
-            if shared_files is None:
-                files, resources = ImportFile.__table__, ExamResource.__table__
-                references = select(files.c.file_path).union_all(select(resources.c.file_path).where(resources.c.file_path.is_not(None)))
-                shared_files = {_file_identity(config.ROOT_DIR / ref) for ref in session.scalars(references)}
-            if any(_file_identity(path) in shared_files for path in paths):
+            # 入队时文件可能被占用。恢复可读后，仍须与它的硬链接一起处理。
+            groups.setdefault(identity or file_identity(path), []).append(path)
+        except (OSError, RuntimeError):
+            remaining += 1
+    receipts = set()
+    for paths in groups.values():
+        names = [p.name for p in paths]
+        try:
+            # 按路径保护同名替换的文件，按物理标识保护硬链接。跨账号只查这两组索引。
+            keys, identities = {path_key(p) for p in paths}, {file_identity(p) for p in paths}
+            references = union_all(*(select(t.c.file_key, t.c.file_path).where(
+                t.c.file_key.in_(keys) | t.c.file_identity.in_(identities)) for t in (ImportFile.__table__, ExamResource.__table__)))
+            # 硬链接可能已换成另一份文件，只复核命中的别名。
+            # 升级时不可读的别名可能尚未进入索引，仍有未认领的硬链接时保留待办。
+            if (any(key in keys or file_identity(config.ROOT_DIR / ref) in identities for key, ref in session.execute(references))
+                    or any(p.exists() and p.stat().st_nlink > len(names) for p in paths)):
                 remaining += len(names)
                 continue
             for path in paths:

@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app import config
 from app.models import (AuditLog, Candidate, CandidateSource, Evaluation, ExamDispatch, ExamResource, FollowUpTask,
                         ImportFile, ImportTask, ImportTaskStatus, InterviewSlot, Notification, NotificationStatus,
-                        OnboardingTask, PendingPurgeAudit, PendingPurgeFile, PendingUploadRemoval, utc_now)
+                        OnboardingTask, PendingPurgeAudit, PendingPurgeFile, PendingUploadRemoval, sqlite_timestamp, utc_now)
 from app.services import imports
 from app.services.workflow import write_audit_log
 
@@ -20,7 +20,7 @@ def _identities(records, *kinds):
 
 def _import_events(task):
     return select(AuditLog).where(AuditLog.owner_user_id == task.owner_user_id, AuditLog.entity_type == "import_task",
-                                  AuditLog.entity_id == task.id, AuditLog.created_at >= task.created_at)
+                                  AuditLog.entity_id == task.id, AuditLog.created_at >= sqlite_timestamp(task.created_at))
 
 
 def _import_creation_id(task):
@@ -35,7 +35,7 @@ def _matches(model, targets, end):
         matches = []
         for target in targets[offset:offset + 100]:
             name, number, born = target[:3]
-            match = (kind == name) & (key == number) & (model.created_at >= born)
+            match = (kind == name) & (key == number) & (model.created_at >= sqlite_timestamp(born))
             if model is AuditLog and len(target) == 4:
                 match &= model.id >= target[3]
             matches.append(match)
@@ -52,9 +52,20 @@ def _clear_history(session, targets, cleared_at, end=None):
     groups = [(targets, end)]
     for model, kinds in ((FollowUpTask, ("follow_up", "follow_up_task")), (Notification, ("notification",))):
         copies = {}
+        # 提醒或通知恰好落在编号复用的时刻，上一笔可能早在数天前就已创建。
+        copied_at = sqlite_timestamp(model.created_at)
+        born = sqlite_timestamp(AuditLog.created_at)
+        conflict = select(func.max(AuditLog.id)).where(
+            AuditLog.owner_user_id == model.owner_user_id, AuditLog.entity_type == model.target_type,
+            AuditLog.entity_id == model.target_id, AuditLog.action == model.target_type + ".created",
+            born <= copied_at
+        ).having(func.count() > 1, func.max(born) == copied_at).scalar_subquery()
         for records, cutoff in groups:
             for where in _matches(model, records, cutoff):
-                for row in session.execute(select(model.id, model.created_at, model.status).where(where)):
+                for row in session.execute(select(model.id, model.created_at, model.status, conflict.label("conflict")).where(where)):
+                    if row.conflict is not None:
+                        label = "通知" if model is Notification else "跟进提醒"
+                        raise ValueError(f"同一秒内编号被复用，请先核对{label} #{row.id} 和审计 #{row.conflict}")
                     if model is Notification and row.status == NotificationStatus.SENDING:
                         raise ValueError("通知正在发送，请在发送结束后清除资料")
                     copies[row.id] = row
@@ -116,23 +127,43 @@ def _candidate_imports(session, candidate, app_ids):
                     and link.get("candidate_id") == candidate.id and link.get("application_id") in app_ids):
                 raise ValueError(f"导入 #{task.id} 与来源的创建时间相同，缺少可核对的投递确认记录")
         if birth_id is None:
-            confirmed = _import_events(task).where(AuditLog.action == "import_task.confirmed",
-                AuditLog.after_data["candidate_id"].as_integer() == candidate.id,
-                AuditLog.after_data["application_id"].as_integer().in_(app_ids))
-            birth_id = session.scalar(confirmed.with_only_columns(func.max(AuditLog.id)))
-            if birth_id is None and session.scalar(_import_events(task).with_only_columns(AuditLog.id).limit(1)):
-                raise ValueError(f"无法区分导入 #{task.id} 的历史记录，请先核对归属")
+            # 缺少创建事件时，只能认领唯一且匹配的确认。补录等其他记录须先核对。
+            events = session.scalars(_import_events(task).order_by(AuditLog.id).limit(2)).all()
+            if events:
+                first = events[0]
+                link = first.after_data if isinstance(first.after_data, dict) else {}
+                if (len(events) > 1 or first.action != "import_task.confirmed"
+                        or link.get("candidate_id") != candidate.id or link.get("application_id") not in app_ids):
+                    raise ValueError(f"缺少导入 #{task.id} 的创建记录，请先核对审计 #{first.id}")
+                birth_id = first.id
         result.append(task)
         targets.append(("import_task", task.id, task.created_at, birth_id or 0))
     return result, targets
+
+
+def _current_targets(session, candidate_id, targets):
+    # 秒级旧库中，多个同号对象可能拥有相同时间戳。以本次创建的审计编号为下限。
+    starts = {}
+    for where in _matches(AuditLog, targets, None):
+        events = select(AuditLog.action, AuditLog.entity_id, func.max(AuditLog.id)).where(where, or_(
+            AuditLog.action == AuditLog.entity_type + ".created", AuditLog.action == "candidate.deleted"
+        )).group_by(AuditLog.action, AuditLog.entity_id)
+        for action, number, event_id in session.execute(events):
+            starts[action, number] = event_id
+    birth = starts.get(("candidate.created", candidate_id), 0)
+    previous = starts.get(("candidate.deleted", candidate_id), 0)
+    if previous > birth:
+        raise ValueError(f"候选人 #{candidate_id} 的创建记录不完整，请先核对删除审计 #{previous}")
+    return [(name, number, born, max(birth, starts.get((name + ".created", number), 0)))
+            for name, number, born in targets]
 
 
 def purge_candidate(session: Session, candidate: Candidate) -> set[str]:
     applications = candidate.applications
     app_ids = [item.id for item in applications]
     interviews = [item for app in applications for item in app.interviews]
-    tasks, targets = _candidate_imports(session, candidate, app_ids)
-    targets += (_identities([candidate], "candidate") + _identities(applications, "application")
+    tasks, import_targets = _candidate_imports(session, candidate, app_ids)
+    targets = (_identities([candidate], "candidate") + _identities(applications, "application")
                + _identities(candidate.sources, "candidate_source")
                + _identities(interviews, "interview") + _identities((o for app in applications for o in app.offers), "offer"))
     for model, condition, kinds in (
@@ -143,9 +174,9 @@ def purge_candidate(session: Session, candidate: Candidate) -> set[str]:
     ):
         targets.extend(_identities(session.execute(select(model.id, model.created_at).where(condition)), *kinds))
     cleared_at = utc_now()
-    cleared = _clear_history(session, targets, cleared_at)
+    cleared = _clear_history(session, import_targets + _current_targets(session, candidate.id, targets), cleared_at)
     session.execute(update(ImportTask).where(ImportTask.duplicate_json["candidate_id"].as_integer() == candidate.id,
-                    ImportTask.updated_at >= candidate.created_at).values(duplicate_json=None))
+                    ImportTask.updated_at >= sqlite_timestamp(candidate.created_at)).values(duplicate_json=None))
     filenames = _remove_import_tasks(session, tasks)
     _record_purge(session, "candidate.deleted", "candidate", candidate.id, cleared_at, filenames, cleared)
     session.delete(candidate)
@@ -181,7 +212,8 @@ def queue_upload_removals(session, files):
 
 def purge_orphan_import(session: Session, task: ImportTask) -> set[str]:
     """通过确认与删除事件界定旧投递的生命周期，在清除快照前提取关联编号。"""
-    live_source = select(CandidateSource.id).where(CandidateSource.platform == "file", CandidateSource.created_at >= task.created_at,
+    live_source = select(CandidateSource.id).where(CandidateSource.platform == "file",
+        CandidateSource.created_at >= sqlite_timestamp(task.created_at),
         CandidateSource.raw_payload["import_task_id"].as_integer() == task.id)
     if task.status != ImportTaskStatus.CONFIRMED or task.confirmed_application_id or session.scalar(live_source.limit(1)):
         raise ValueError("只有候选人已删除的遗留导入可在这里清除")
@@ -244,7 +276,7 @@ def purge_orphan_import(session: Session, task: ImportTask) -> set[str]:
     sibling = session.scalar(select(ImportTask.id).join(AuditLog, AuditLog.entity_id == ImportTask.id).where(
         ImportTask.id != task.id, ImportTask.confirmed_application_id.is_(None), ImportTask.status == ImportTaskStatus.CONFIRMED,
         AuditLog.entity_type == "import_task", AuditLog.action == "import_task.confirmed", AuditLog.id > prior_delete,
-        AuditLog.id <= end.id, AuditLog.created_at >= ImportTask.created_at,
+        AuditLog.id <= end.id, AuditLog.created_at >= sqlite_timestamp(ImportTask.created_at),
         AuditLog.id > _import_creation_id(ImportTask).scalar_subquery(),
         AuditLog.after_data["candidate_id"].as_integer() == cid).limit(1))
     cleared.update(_clear_history(session, targets, cleared_at, end))
@@ -260,10 +292,10 @@ def purge_orphan_import(session: Session, task: ImportTask) -> set[str]:
 
 def _clear_onboarding_notes(session, application_id, start, end, cleared_at):
     notes = select(AuditLog, OnboardingTask.application_id).outerjoin(OnboardingTask,
-        (OnboardingTask.id == AuditLog.entity_id) & (OnboardingTask.created_at <= AuditLog.created_at)
+        (OnboardingTask.id == AuditLog.entity_id) & (sqlite_timestamp(OnboardingTask.created_at) <= AuditLog.created_at)
         & (OnboardingTask.owner_user_id == AuditLog.owner_user_id)).where(
         AuditLog.entity_type == "onboarding_task", AuditLog.action == "onboarding_task.completed",
-        AuditLog.id.between(start.id, end.id), AuditLog.created_at.between(start.created_at, end.created_at))
+        AuditLog.id.between(start.id, end.id), AuditLog.created_at.between(sqlite_timestamp(start.created_at), end.created_at))
     unresolved, cleared = [], set()
     for log, live_application in session.execute(notes):
         if not any((log.before_data, log.after_data, log.details)):

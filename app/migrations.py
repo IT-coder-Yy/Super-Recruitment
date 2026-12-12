@@ -227,7 +227,7 @@ def prepare_upgrade(engine: Engine) -> Path | None:
 
 def _date_legacy_purges(connection) -> None:
     """旧版没有清除时间。只给有清除凭证且快照已清空的同一代记录补日期。"""
-    from app.models import AuditLog, ImportTask
+    from app.models import AuditLog, ImportTask, sqlite_timestamp
 
     logs, tasks = AuditLog.__table__, ImportTask.__table__
     a, t = logs.c, tasks.c
@@ -244,7 +244,7 @@ def _date_legacy_purges(connection) -> None:
         if receipt.entity_type == "candidate":
             pending = select(t.id).join(logs, t.id == a.entity_id).where(owner, t.owner_user_id == receipt.owner_user_id,
                 t.confirmed_application_id.is_(None), t.status == "confirmed", a.entity_type == "import_task",
-                a.action == "import_task.confirmed", a.created_at >= t.created_at, period,
+                a.action == "import_task.confirmed", a.created_at >= sqlite_timestamp(t.created_at), period,
                 a.after_data["candidate_id"].as_integer() == receipt.entity_id).limit(1)
             if connection.scalar(pending) is not None:
                 continue

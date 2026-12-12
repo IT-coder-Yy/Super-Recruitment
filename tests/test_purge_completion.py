@@ -2,15 +2,16 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, func, select, update
 
 from app import config
 from app.db import init_db
-from app.models import AuditLog, ImportTask, PendingUploadRemoval
+from app.models import (Application, AuditLog, Candidate, CandidateSource, FollowUpTask,
+                        ImportTask, Notification, PendingUploadRemoval)
 from app.ownership import account_scope
 from app.services import privacy
 from tests.test_account_isolation import secure_env, upload
-from tests.test_privacy_review import legacy_delete
+from tests.test_privacy_review import legacy_delete, notice
 
 
 @pytest.mark.parametrize("current_confirmed", [False, True])
@@ -44,6 +45,99 @@ def test_orphan_confirmation_and_history_start_at_current_creation(secure_env, c
         assert db.get(AuditLog, past.id).after_data == prior
         assert db.get(AuditLog, past.id).purged_at is None
         assert (db.get(AuditLog, created.id).after_data is None) == current_confirmed
+
+
+@pytest.mark.parametrize("missing_creation", [True, False])
+def test_import_supplement_is_cleared_or_reported(secure_env, missing_creation):
+    client, _, headers, _, factory, (owner, _) = secure_env
+    email = "manual-review@example.test"
+    response = client.post("/api/import/files", headers=headers,
+        data={"job_title": "虚构岗位", "jd_text": "Python", "recruitment_type": "autumn"},
+        files={"files": ("test.txt", "姓名：虚构人员\n手机号：13900003333".encode(), "text/plain")})
+    tid = response.json()["task"]["id"]
+    url = f"/api/import/tasks/{tid}"
+    preview = client.post(url + "/parse", headers=headers).json()["task"]["preview"]
+    saved = client.post(url + "/supplement", headers=headers, data={"version": preview["revision"], "email": email})
+    assert saved.status_code == 200
+    cid = client.post(url + "/confirm", headers=headers).json()["candidate_id"]
+    with account_scope(owner), factory.begin() as db:
+        path = Path(db.get(ImportTask, tid).files[0].file_path)
+        if missing_creation:
+            db.execute(delete(AuditLog).where(AuditLog.action == "import_task.created", AuditLog.entity_id == tid))
+        note = db.scalar(select(AuditLog).where(AuditLog.action == "import_task.supplemented"))
+        first_id = db.scalar(select(AuditLog.id).where(AuditLog.entity_type == "import_task").order_by(AuditLog.id))
+    assert email in client.get("/audit").text
+    response = client.post(f"/api/candidates/{cid}/delete", headers=headers, data={"confirm": "DELETE"})
+    assert (email in client.get("/audit").text) == missing_creation
+    with factory() as db:
+        assert response.status_code == (409 if missing_creation else 200)
+        if missing_creation:
+            assert f"审计 #{first_id}" in response.json()["detail"] and email not in response.text
+        assert bool(db.get(Candidate, cid)) == bool(db.get(ImportTask, tid)) == path.exists() == missing_creation
+        assert db.get(AuditLog, note.id).after_data == (note.after_data if missing_creation else None)
+        assert (db.get(AuditLog, note.id).purged_at is None) == missing_creation
+
+
+@pytest.mark.parametrize("legacy_seconds", [True, False])
+def test_same_second_candidate_and_application_reuse_preserves_old_purge(secure_env, monkeypatch, legacy_seconds):
+    client, _, headers, _, factory, (owner, _) = secure_env
+    first = upload(client, headers)
+    cid = first["candidate_id"]
+    with account_scope(owner), factory.begin() as db:
+        path = Path(db.get(ImportTask, first["task_id"]).files[0].file_path)
+        births = select(AuditLog).where(AuditLog.action.in_(
+            ["candidate.created", "candidate_source.created", "application.created"]))
+        previous = db.scalars(births).all()
+        legacy_delete(db, cid)
+        receipt = db.scalar(select(AuditLog.id).where(AuditLog.action == "candidate.deleted"))
+    second = upload(client, headers, name="后来候选人", phone="13900004444")
+    assert second["candidate_id"] == cid and second["application_id"] == first["application_id"]
+    day = datetime.now(timezone.utc).replace(microsecond=0)
+    with account_scope(owner), factory.begin() as db:
+        for model in (Candidate, CandidateSource, Application, ImportTask, AuditLog):
+            db.execute(update(model).values(created_at=func.datetime(day) if legacy_seconds else day))
+    assert client.post(f"/api/candidates/{cid}/delete", headers=headers, data={"confirm": "DELETE"}).status_code == 200
+    with factory() as db:
+        current = db.scalars(births.where(AuditLog.id > receipt)).all()
+        assert len(current) == len(previous) == 3
+        assert all(log.after_data is None and log.purged_at for log in current)
+        assert all(db.get(AuditLog, log.id).after_data == log.after_data for log in previous)
+        assert db.get(AuditLog, receipt).purged_at is None
+        monkeypatch.setattr(privacy, "utc_now", lambda: day + timedelta(days=8))
+        privacy.expire_purged_audits(db)
+    result = client.post(f"/api/import/tasks/{first['task_id']}/purge", headers=headers, data={"confirm": "DELETE"})
+    assert result.status_code == 200 and not path.exists()
+
+
+@pytest.mark.parametrize("prior_days", [0, 3])
+@pytest.mark.parametrize("kind", ["通知", "跟进提醒"])
+def test_same_second_unattributed_copy_requires_review(secure_env, kind, prior_days):
+    client, _, headers, _, factory, (owner, _) = secure_env
+    old = upload(client, headers)
+    aid = old["application_id"]
+    with account_scope(owner), factory.begin() as db:
+        copy = notice("application", aid, "old") if kind == "通知" else FollowUpTask(
+            target_type="application", target_id=aid, rule_code="demo", window_key="day")
+        db.add(copy)
+        db.flush()
+        if kind == "跟进提醒":
+            db.add(notice("follow_up", copy.id, "old-child"))
+        legacy_delete(db, old["candidate_id"])
+        end = db.scalar(select(AuditLog.id).where(AuditLog.action == "candidate.deleted"))
+    new = upload(client, headers, phone="13900004444")
+    assert new["application_id"] == aid
+    day = datetime.now(timezone.utc).replace(microsecond=0)
+    with account_scope(owner), factory.begin() as db:
+        for model in (Candidate, Application, ImportTask, AuditLog, FollowUpTask, Notification):
+            db.execute(update(model).values(created_at=day))
+        db.execute(update(AuditLog).where(AuditLog.id < end).values(created_at=day - timedelta(days=prior_days)))
+        db.get(ImportTask, old["task_id"]).created_at = day - timedelta(days=prior_days)
+    for url in (f"candidates/{new['candidate_id']}/delete", f"import/tasks/{old['task_id']}/purge"):
+        result = client.post(f"/api/{url}", headers=headers, data={"confirm": "DELETE"})
+        assert result.status_code == 409 and f"{kind} #{copy.id}" in result.json()["detail"]
+    with factory() as db:
+        assert db.get(type(copy), copy.id) and db.get(Candidate, new["candidate_id"]) and db.get(ImportTask, old["task_id"])
+        assert db.scalar(select(Notification))
 
 
 def test_busy_file_starts_audit_retention_only_after_cleanup(secure_env, monkeypatch):

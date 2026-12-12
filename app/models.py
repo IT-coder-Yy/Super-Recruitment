@@ -16,6 +16,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    func,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -25,6 +26,11 @@ from app.ownership import AccountOwned
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def sqlite_timestamp(value):
+    # SQLite 按文本比较。旧库的整秒没有 .000000，非零微秒仍须精确区分。
+    return func.replace(value, ".000000", "")
 
 
 def enum_column(enum_type: type[Enum], *, name: str) -> SAEnum:

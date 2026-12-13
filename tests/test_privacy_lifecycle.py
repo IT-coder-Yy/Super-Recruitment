@@ -9,9 +9,10 @@ from sqlalchemy import event, select
 
 from app import config, main
 from app.db import init_db
-from app.models import AuditLog, Candidate, ImportTask, ImportTaskStatus, ResumeParseRun
+from app.models import (AuditLog, Candidate, ImportTask, ImportTaskStatus, Notification, NotificationStatus,
+                        ResumeParseRun)
 from app.ownership import account_scope
-from app.services import imports, privacy
+from app.services import imports, offers, privacy
 from tests.test_account_isolation import csrf, secure_env, upload
 from tests.test_privacy_review import legacy_delete
 
@@ -149,3 +150,42 @@ def test_confirmed_link_survives_a_legacy_reject_race(secure_env, monkeypatch, o
     else:
         assert remove(client, headers, f"candidates/{record['candidate_id']}/delete").status_code == 200
     assert_import_removed(factory, tid, path)
+
+
+@pytest.mark.parametrize("new_first", [True, False])
+def test_legacy_purge_follows_retries_after_deletion_only(secure_env, monkeypatch, new_first):
+    client, _, headers, _, factory, (owner, _) = secure_env
+    record = upload(client, headers)
+    message = "旧通知姓名和预约链接"
+    with account_scope(owner), factory.begin() as db:
+        failed = Notification(channel="wecom", status=NotificationStatus.FAILED, content=message,
+                              target_type="application", target_id=record["application_id"])
+        db.add(failed)
+        db.flush()
+        legacy_delete(db, record["candidate_id"])
+    new = upload(client, headers, name="后来的人", phone="13900009992")
+    assert new["application_id"] == record["application_id"]
+    monkeypatch.setattr(offers, "send_wecom_notification", lambda _: {"ok": False})
+    nid = failed.id
+    for _ in range(2):
+        nid = client.post(f"/api/notifications/{nid}/retry", headers=headers).json()["notification_id"]
+    with account_scope(owner), factory.begin() as db:
+        later = Notification(channel="wecom", status=NotificationStatus.FAILED, content="另一笔通知",
+                             target_type="application", target_id=failed.target_id)
+        db.add(later)
+    if new_first:
+        assert remove(client, headers, f"candidates/{new['candidate_id']}/delete").status_code == 200
+        with factory() as db:
+            assert db.scalars(select(Notification.content)).all() == [message] * 3
+    assert remove(client, headers, f"import/tasks/{record['task_id']}/purge").status_code == 200
+    with factory() as db:
+        assert db.scalars(select(Notification.id)).all() == ([] if new_first else [later.id])
+        retries = db.scalars(select(AuditLog).where(AuditLog.action == "notification.retried")).all()
+        assert len(retries) == 2 and all(r.purged_at and not r.details for r in retries)
+    assert message not in client.get("/notifications").text
+    assert client.post(f"/api/notifications/{nid}/retry", headers=headers).status_code == 409
+    if not new_first:
+        assert remove(client, headers, f"candidates/{new['candidate_id']}/delete").status_code == 200
+    with account_scope(owner), factory.begin() as db:
+        db.add(Notification(channel="wecom", status=NotificationStatus.FAILED, content="新提醒"))
+    assert client.post(f"/api/notifications/{failed.id}/retry", headers=headers).status_code == 409

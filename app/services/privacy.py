@@ -2,8 +2,8 @@
 from datetime import timedelta
 from pathlib import Path
 
-from sqlalchemy import delete, func, or_, select, union_all, update
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, delete, func, or_, select, union_all, update
+from sqlalchemy.orm import Session, aliased
 
 from app import config
 from app.backup_paths import file_identity, path_key, storage_path, usable_path
@@ -47,6 +47,22 @@ def _matches(model, targets, end):
         yield where
 
 
+def _retry_link(parent):
+    # 只接受同账号、同业务对象、同渠道且双向一致的重试记录。
+    return and_(parent.provider_response["retry_id"].as_integer() == Notification.id,
+        Notification.provider_response["retry_of"].as_integer() == parent.id, Notification.owner_user_id == parent.owner_user_id,
+        Notification.target_type == parent.target_type, Notification.target_id == parent.target_id,
+        Notification.channel == parent.channel, Notification.id > parent.id)
+
+
+def _include_retries(session, copies):
+    parent = aliased(Notification)
+    linked = select(Notification.id, Notification.created_at, Notification.status).join(parent, _retry_link(parent))
+    chain = linked.where(parent.id.in_(copies)).cte(recursive=True)
+    chain = chain.union_all(linked.join(chain, parent.id == chain.c.id))
+    copies.update((row.id, row) for row in session.execute(select(chain)))
+
+
 def _clear_history(session, targets, cleared_at, end=None):
     cleared = set()
     groups = [(targets, end)]
@@ -60,15 +76,22 @@ def _clear_history(session, targets, cleared_at, end=None):
             AuditLog.entity_id == model.target_id, AuditLog.action == model.target_type + ".created",
             born <= copied_at
         ).having(func.count() > 1, func.max(born) == copied_at).scalar_subquery()
+        query = select(model.id, model.created_at, model.status, conflict.label("conflict"))
+        if model is Notification:
+            # 重试可能晚于删除，甚至晚于下一人建档。按首条通知的时点判断归属。
+            parent = aliased(Notification)
+            query = query.where(~select(parent.id).where(_retry_link(parent)).exists())
         for records, cutoff in groups:
             for where in _matches(model, records, cutoff):
-                for row in session.execute(select(model.id, model.created_at, model.status, conflict.label("conflict")).where(where)):
+                for row in session.execute(query.where(where)):
                     if row.conflict is not None:
                         label = "通知" if model is Notification else "跟进提醒"
                         raise ValueError(f"同一秒内编号被复用，请先核对{label} #{row.id} 和审计 #{row.conflict}")
-                    if model is Notification and row.status == NotificationStatus.SENDING:
-                        raise ValueError("通知正在发送，请在发送结束后清除资料")
                     copies[row.id] = row
+        if copies and model is Notification:
+            _include_retries(session, copies)
+            if any(row.status == NotificationStatus.SENDING for row in copies.values()):
+                raise ValueError("通知正在发送，请在发送结束后清除资料")
         if copies:
             # 这些提醒/通知至今仍在库中，删除候选人后产生的下游副本也属于它们。
             groups.append((_identities(copies.values(), *kinds), None))

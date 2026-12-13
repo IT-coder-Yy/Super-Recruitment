@@ -335,6 +335,37 @@ def upgrade_account_constraints(engine: Engine) -> None:
             connection.commit()
 
 
+def _repair_rejected_imports(connection):
+    """旧版废弃可能晚于确认提交。只恢复能核实的入库状态，不自动清除资料。"""
+    from app.models import AuditLog, ImportTask, ImportTaskStatus, PendingPurgeAudit
+    from app.services.privacy import _import_creation_id, _import_events
+
+    confirmed = _import_events(ImportTask).where(
+        AuditLog.action == "import_task.confirmed", AuditLog.id > _import_creation_id(ImportTask).scalar_subquery(),
+        AuditLog.after_data["candidate_id"].as_integer().is_not(None),
+        AuditLog.after_data["application_id"].as_integer().is_not(None)).correlate(ImportTask)
+    rejected = ImportTask.status == ImportTaskStatus.REJECTED
+    # 旧版可能已清除候选人并开始计时。只暂停这次确认所属的创建和删除凭证。
+    orphans = confirmed.where(rejected, ImportTask.confirmed_application_id.is_(None)).with_only_columns(
+        AuditLog.id, AuditLog.owner_user_id, AuditLog.after_data["candidate_id"].as_integer())
+    for event_id, owner, cid in connection.execute(orphans):
+        events = select(AuditLog.id, AuditLog.action).where(AuditLog.owner_user_id == owner,
+            AuditLog.entity_type == "candidate", AuditLog.entity_id == cid,
+            AuditLog.action.in_(["candidate.created", "candidate.deleted"]))
+        end = connection.execute(events.where(AuditLog.id > event_id).order_by(AuditLog.id).limit(1)).first()
+        if not end or end.action != "candidate.deleted":
+            continue
+        birth = connection.execute(events.where(AuditLog.id < event_id).order_by(AuditLog.id.desc()).limit(1)).first()
+        ids = [end.id] + ([birth.id] if birth and birth.action == "candidate.created" else [])
+        connection.execute(update(AuditLog).where(AuditLog.id.in_(ids)).values(purged_at=None))
+        # 其他原件先清完时不能重启计时，最后一笔遗留清除会重新关联待办。
+        held = PendingPurgeAudit.__table__
+        connection.execute(held.delete().where(held.c.receipt_id == end.id, held.c.audit_id.in_(ids)))
+    connection.execute(update(ImportTask).where(rejected,
+        or_(ImportTask.confirmed_application_id.is_not(None), confirmed.exists())
+    ).values(status=ImportTaskStatus.CONFIRMED, updated_at=ImportTask.updated_at))
+
+
 def _repair_legacy_mail_history(connection) -> None:
     from app.models import AuditLog, Notification
 
@@ -480,6 +511,7 @@ def finish_upgrade(engine: Engine) -> list[dict]:
         if not connection.scalar(text("SELECT 1 FROM app_schema_versions WHERE version=10")):
             connection.execute(text("INSERT INTO app_schema_versions(version) VALUES (10)"))
         if not connection.scalar(text("SELECT 1 FROM app_schema_versions WHERE version=11")):
+            _repair_rejected_imports(connection)
             # 旧页面仍可能携带已删除的最大编号。升级时同时计入审计中留下的编号。
             if engine.dialect.name == "sqlite":
                 for table in Base.metadata.tables.values():

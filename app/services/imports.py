@@ -397,8 +397,8 @@ def supplement_import_task(session: Session, task_id: int, changes: dict[str, An
 
 
 def reject_import_task(session: Session, task_id: int) -> ImportTask:
-    task = _get_task(session, task_id)
-    if task.status == ImportTaskStatus.CONFIRMED:
+    task = lock_record(session, ImportTask, task_id)
+    if task.status == ImportTaskStatus.CONFIRMED or task.confirmed_application_id is not None:
         raise ValueError("已入库的导入任务不能废弃")
     task.status = ImportTaskStatus.REJECTED
     write_audit_log(
@@ -618,13 +618,6 @@ IMPORT_STATUS_LABELS = {
     "rejected": "已废弃",
     "failed": "解析失败",
 }
-
-
-def _get_task(session: Session, task_id: int) -> ImportTask:
-    task = session.get(ImportTask, task_id)
-    if task is None:
-        raise ValueError("导入任务不存在")
-    return task
 
 
 def _record_parse_run(

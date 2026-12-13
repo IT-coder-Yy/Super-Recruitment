@@ -1,9 +1,19 @@
 """清除与旧页面、并发写入及遗留副本之间的边界。"""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Event
 
-from app import main
-from app.models import Candidate, ImportTask
+import pytest
+from sqlalchemy import event, select
+
+from app import config, main
+from app.db import init_db
+from app.models import AuditLog, Candidate, ImportTask, ImportTaskStatus, ResumeParseRun
+from app.ownership import account_scope
+from app.services import imports, privacy
 from tests.test_account_isolation import csrf, secure_env, upload
+from tests.test_privacy_review import legacy_delete
 
 
 def preview(client, headers, name="虚构新候选人", phone="13900009991"):
@@ -62,3 +72,80 @@ def test_stale_preview_cannot_edit_or_confirm_another_import(secure_env):
         assert response.status_code in (404, 409, 422), action
     current = client.get(f"/api/import/tasks/{new['id']}").json()
     assert current["preview"] == new["preview"] and current["status"] == "needs_review"
+
+
+def assert_import_removed(factory, tid, path):
+    with factory() as db:
+        assert not path.exists() and db.get(ImportTask, tid) is None
+        assert not db.scalar(select(ResumeParseRun).where(ResumeParseRun.task_id == tid))
+
+
+@pytest.mark.parametrize("first, delayed", [("confirm", "reject"), ("reject", "confirm")])
+def test_confirm_and_reject_cannot_both_succeed(secure_env, first, delayed):
+    client, _, headers, _, factory, _ = secure_env
+    tid = preview(client, headers)["id"]
+    engine = factory.kw["bind"]
+    paused, release = Event(), Event()
+    def pause_first_write(conn, cursor, statement, parameters, context, executemany):
+        if not paused.is_set() and statement.startswith(("UPDATE ", "INSERT ")):
+            paused.set()
+            assert release.wait(10)
+    event.listen(engine, "before_cursor_execute", pause_first_write)
+    try:
+        with ThreadPoolExecutor(1) as worker:
+            other = worker.submit(client.post, f"/api/import/tasks/{tid}/{delayed}", headers=headers)
+            try:
+                assert paused.wait(5)
+                result = client.post(f"/api/import/tasks/{tid}/{first}", headers=headers)
+                assert result.status_code == 200
+            finally:
+                release.set()
+            assert other.result(timeout=10).status_code in (409, 422)
+    finally:
+        event.remove(engine, "before_cursor_execute", pause_first_write)
+    with factory() as db:
+        task = db.get(ImportTask, tid)
+        if first == "reject":
+            assert task.status == ImportTaskStatus.REJECTED and not db.scalar(select(Candidate.id))
+            return
+        assert task.status == ImportTaskStatus.CONFIRMED
+        path = Path(task.files[0].file_path)
+    assert remove(client, headers, f"candidates/{result.json()['candidate_id']}/delete").status_code == 200
+    assert_import_removed(factory, tid, path)
+
+
+@pytest.mark.parametrize("orphan", [False, True])
+def test_confirmed_link_survives_a_legacy_reject_race(secure_env, monkeypatch, orphan):
+    client, _, headers, _, factory, (owner, _) = secure_env
+    record = upload(client, headers)
+    tid = record["task_id"]
+    with account_scope(owner), factory.begin() as db:
+        task = db.get(ImportTask, tid)
+        path = Path(task.files[0].file_path)
+        task.status = ImportTaskStatus.REJECTED
+        if orphan:
+            legacy_delete(db, record["candidate_id"])
+            # 旧版漏掉已误标为废弃的导入，却已经给候选人凭证计时。
+            for log in db.scalars(select(AuditLog).where(AuditLog.entity_type == "candidate")):
+                log.after_data = None
+                log.purged_at = datetime.now(timezone.utc)
+            db.connection().exec_driver_sql("DELETE FROM app_schema_versions WHERE version=11")
+    if orphan:
+        other = preview(client, headers)
+        assert client.post(f"/api/import/tasks/{other['id']}/reject", headers=headers).status_code == 200
+        monkeypatch.setattr(config, "UPLOAD_DIR", imports.UPLOAD_DIR)
+        init_db(factory.kw["bind"])
+        day = datetime.now(timezone.utc) + timedelta(days=8)
+        monkeypatch.setattr(privacy, "utc_now", lambda: day)
+        with factory() as db:
+            privacy.expire_purged_audits(db)
+            assert len(db.scalars(select(AuditLog).where(AuditLog.entity_type == "candidate")).all()) == 2
+        assert f"/api/import/tasks/{tid}/purge" in client.get("/import").text
+        assert client.get(f"/api/import/tasks/{other['id']}").json()["status"] == "rejected"
+        assert remove(client, headers, f"import/tasks/{tid}/purge").status_code == 200
+        with factory() as db:
+            logs = db.scalars(select(AuditLog).where(AuditLog.entity_type == "candidate")).all()
+            assert len(logs) == 2 and all(log.purged_at == day.replace(tzinfo=None) for log in logs)
+    else:
+        assert remove(client, headers, f"candidates/{record['candidate_id']}/delete").status_code == 200
+    assert_import_removed(factory, tid, path)

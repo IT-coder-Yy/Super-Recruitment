@@ -109,9 +109,10 @@ def expire_purged_audits(session: Session) -> None:
 def _candidate_imports(session, candidate, app_ids):
     sources = {s.raw_payload["import_task_id"]: s.created_at for s in candidate.sources if s.platform == "file"
                and type((s.raw_payload or {}).get("import_task_id")) is int}
+    # 旧版并发废弃可能改写状态，但已确认的投递外键仍能证明归属。
     tasks = select(ImportTask, _import_creation_id(ImportTask).scalar_subquery()).where(ImportTask.owner_user_id == candidate.owner_user_id,
-        ImportTask.status == ImportTaskStatus.CONFIRMED, or_(ImportTask.confirmed_application_id.in_(app_ids),
-        ImportTask.confirmed_application_id.is_(None) & ImportTask.id.in_(sources)))
+        or_(ImportTask.confirmed_application_id.in_(app_ids), (ImportTask.status == ImportTaskStatus.CONFIRMED)
+            & ImportTask.confirmed_application_id.is_(None) & ImportTask.id.in_(sources)))
     result, targets = [], []
     for task, birth_id in session.execute(tasks):
         if task.confirmed_application_id is None:

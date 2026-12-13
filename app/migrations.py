@@ -14,7 +14,7 @@ import re
 import shutil
 import warnings
 
-from sqlalchemy import JSON, Engine, and_, func, inspect, literal, or_, select, text, update
+from sqlalchemy import JSON, Engine, MetaData, Table, and_, func, inspect, literal, or_, select, text, update
 from sqlalchemy.schema import CreateTable
 
 from app import config
@@ -216,7 +216,7 @@ def prepare_upgrade(engine: Engine) -> Path | None:
     backup = None
     with engine.connect() as connection:
         version_pending = ("app_schema_versions" not in tables or
-                           connection.scalar(text("SELECT COUNT(*) FROM app_schema_versions WHERE version BETWEEN 1 AND 10")) != 10)
+                           connection.scalar(text("SELECT COUNT(*) FROM app_schema_versions WHERE version BETWEEN 1 AND 11")) != 11)
     if (pending or version_pending) and engine.dialect.name == "sqlite" and engine.url.database not in (None, ":memory:"):
         backup = backup_database(engine)
     with engine.begin() as connection:
@@ -283,12 +283,18 @@ def _hold_legacy_file_audits(connection):
 
 
 def upgrade_account_constraints(engine: Engine) -> None:
-    """SQLite 的表内 UNIQUE 不能直接删除，按官方重建流程保留全部行及索引。"""
+    """SQLite 需重建表才能调整唯一约束或启用 AUTOINCREMENT，保留全部行及索引。"""
     from app.db import Base
     inspector = inspect(engine)
     tables = [name for name in ("candidates", "candidate_sources", "jobs", "exam_resources")
               if any("owner_user_id" not in item["column_names"] for item in inspector.get_unique_constraints(name))]
-    if not tables:
+    sequence_only = []
+    if engine.dialect.name == "sqlite":
+        with engine.connect() as connection:
+            ordinary = connection.scalars(text("SELECT name FROM sqlite_master WHERE type='table' AND sql NOT LIKE '%AUTOINCREMENT%'"))
+            sequence_only = [name for name in ordinary if name not in tables and name in Base.metadata.tables
+                             and Base.metadata.tables[name].dialect_options["sqlite"]["autoincrement"]]
+    if not tables and not sequence_only:
         return
     if engine.dialect.name != "sqlite":
         raise ValueError("旧库账号隔离迁移目前支持 SQLite")
@@ -297,11 +303,14 @@ def upgrade_account_constraints(engine: Engine) -> None:
         connection.commit()
         try:
             connection.exec_driver_sql("BEGIN IMMEDIATE")
-            for name in tables:
+            for name in tables + sequence_only:
                 table = Base.metadata.tables[name]
                 old_columns = {item["name"] for item in inspect(connection).get_columns(name)}
                 if old_columns - set(table.c.keys()):
                     raise ValueError(f"{name} 含未知字段，停止迁移以保留数据")
+                if name in sequence_only:
+                    # 只改变新编号的分配，不给已有重复投递的旧表强加唯一约束。
+                    table = Table(name, MetaData(), autoload_with=connection, sqlite_autoincrement=True)
                 schema_objects = connection.exec_driver_sql(
                     "SELECT sql FROM sqlite_master WHERE tbl_name=? AND type IN ('index','trigger') AND sql IS NOT NULL", (name,),
                 ).scalars().all()
@@ -470,6 +479,16 @@ def finish_upgrade(engine: Engine) -> list[dict]:
                      "identity": file_identity(config.ROOT_DIR / path, allow_unreadable=True)} for key, path in files])
         if not connection.scalar(text("SELECT 1 FROM app_schema_versions WHERE version=10")):
             connection.execute(text("INSERT INTO app_schema_versions(version) VALUES (10)"))
+        if not connection.scalar(text("SELECT 1 FROM app_schema_versions WHERE version=11")):
+            # 旧页面仍可能携带已删除的最大编号。升级时同时计入审计中留下的编号。
+            if engine.dialect.name == "sqlite":
+                for table in Base.metadata.tables.values():
+                    if not table.dialect_options["sqlite"]["autoincrement"]:
+                        continue
+                    connection.execute(text("UPDATE sqlite_sequence SET seq=max(seq, coalesce("
+                        "(SELECT max(entity_id) FROM audit_logs WHERE entity_type=:kind), 0)) WHERE name=:table"),
+                        {"table": table.name, "kind": table.name.removesuffix("s")})
+            connection.execute(text("INSERT INTO app_schema_versions(version) VALUES (11)"))
         if engine.dialect.name == "sqlite" and connection.exec_driver_sql("PRAGMA foreign_key_check").fetchone():
             raise ValueError("迁移后的外键检查未通过，请保留失败副本并从备份恢复")
     return duplicates

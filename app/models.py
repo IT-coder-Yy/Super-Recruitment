@@ -226,6 +226,7 @@ class Candidate(AccountOwned, TimestampMixin, Base):
         ),
         Index("ix_candidates_normalized_name", "normalized_name"),
         Index("ix_candidates_normalized_phone", "normalized_phone"),
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -284,6 +285,7 @@ class ImportTask(AccountOwned, TimestampMixin, Base):
     __table_args__ = (
         Index("ix_import_tasks_status", "status"),
         Index("ix_import_tasks_created_at", "created_at"),
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -432,6 +434,7 @@ class Application(AccountOwned, TimestampMixin, Base):
         Index("ix_applications_candidate_id", "candidate_id"),
         Index("ix_applications_job_status", "job_id", "status"),
         Index("ix_applications_owner_status", "owner", "status"),
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -566,6 +569,7 @@ class Interview(AccountOwned, TimestampMixin, Base):
         Index("ix_interviews_status", "status"),
         Index("ix_interviews_confirmed_start", "confirmed_start_at"),
         Index("uq_interview_meeting_id_idx", "meeting_id", unique=True),
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -636,6 +640,7 @@ class Offer(AccountOwned, TimestampMixin, Base):
         Index("ix_offers_latest", "application_id", "created_at", "id"),
         Index("ix_offers_status", "status"),
         Index("ix_offers_token", "candidate_token"),
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -698,6 +703,7 @@ class OnboardingTask(AccountOwned, TimestampMixin, Base):
     __table_args__ = (
         Index("ix_onboarding_offer_id", "offer_id"),
         Index("ix_onboarding_status_due", "status", "due_at"),
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -726,6 +732,7 @@ class Notification(AccountOwned, TimestampMixin, Base):
     __table_args__ = (
         Index("ix_notifications_status", "status"),
         Index("ix_notifications_target", "target_type", "target_id"),
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -779,6 +786,7 @@ class FollowUpTask(AccountOwned, TimestampMixin, Base):
         ),
         Index("ix_follow_up_status_due", "status", "due_at"),
         Index("ix_follow_up_owner_status", "owner", "status"),
+        {"sqlite_autoincrement": True},
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

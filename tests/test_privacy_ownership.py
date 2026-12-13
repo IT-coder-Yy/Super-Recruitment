@@ -31,7 +31,7 @@ def test_reused_import_id_keeps_new_task(secure_env, status, same_time):
     with account_scope(owner), factory.begin() as db:
         db.delete(db.get(ImportTask, record["task_id"]))
     with account_scope(owner), factory.begin() as db:
-        new = ImportTask(status=status, job_title="另一笔导入")
+        new = ImportTask(id=record["task_id"], status=status, job_title="另一笔导入")
         if same_time:
             new.created_at = db.get(Candidate, record["candidate_id"]).sources[0].created_at
         db.add(new)

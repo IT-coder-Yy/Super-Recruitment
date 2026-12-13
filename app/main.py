@@ -164,6 +164,8 @@ templates.env.filters["appointment_time"] = appointment_time
 PUBLIC_EXACT_PATHS = {"/health", "/login", "/register", "/favicon.ico"}
 PUBLIC_PATH_PREFIXES = ("/static/", "/schedule/", "/offer/")
 CSRF_EXEMPT_PREFIXES = ("/schedule/", "/offer/")
+# 升级前编号可能已经复用。保留登录，但旧表单必须刷新后才能提交。
+CSRF_SESSION_KEY = "csrf_token_v2"
 LOGIN_ATTEMPTS: dict[str, list[float]] = {}
 SESSION_LIFETIME = timedelta(days=14)
 LOGIN_WINDOW_SECONDS = 10 * 60
@@ -353,15 +355,15 @@ app.add_middleware(
 
 
 def _csrf_token(request: Request) -> str:
-    token = request.session.get("csrf_token")
+    token = request.session.get(CSRF_SESSION_KEY)
     if not isinstance(token, str) or len(token) < 24:
         token = secrets.token_urlsafe(32)
-        request.session["csrf_token"] = token
+        request.session[CSRF_SESSION_KEY] = token
     return token
 
 
 async def _csrf_request_valid(request: Request) -> bool:
-    expected = request.session.get("csrf_token")
+    expected = request.session.get(CSRF_SESSION_KEY)
     provided = request.headers.get("x-csrf-token") or request.query_params.get("csrf_token")
     if not isinstance(expected, str) or not expected:
         return False
@@ -369,7 +371,7 @@ async def _csrf_request_valid(request: Request) -> bool:
 
 
 def _csrf_form_valid(request: Request, csrf_token: str) -> bool:
-    expected = request.session.get("csrf_token")
+    expected = request.session.get(CSRF_SESSION_KEY)
     if not isinstance(expected, str) or not expected:
         return False
     return bool(csrf_token) and secrets.compare_digest(expected, csrf_token)

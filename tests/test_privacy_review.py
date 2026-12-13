@@ -23,6 +23,8 @@ def legacy_delete(db, cid):
     db.add(AuditLog(actor="HR", action="candidate.deleted", entity_type="candidate", entity_id=cid))
     db.flush()
     db.delete(db.get(Candidate, cid))
+    # 模拟旧库允许复用已删除编号，继续覆盖历史同号记录的归属判断。
+    db.connection().exec_driver_sql("DELETE FROM sqlite_sequence WHERE name IN ('candidates', 'applications')")
 
 
 def test_legacy_purge_removes_confirmed_reminders_and_delivery_copies(secure_env):

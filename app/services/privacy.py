@@ -182,6 +182,17 @@ def _current_targets(session, candidate_id, targets):
             for name, number, born in targets]
 
 
+def _clear_duplicate_snapshots(session, candidate_id):
+    # 改任务状态也会改 updated_at。只有同号在库候选人的资料仍与快照相符，才能保留查重结果。
+    data = ImportTask.duplicate_json
+    live = select(Candidate.id).where(Candidate.id == candidate_id,
+        sqlite_timestamp(Candidate.created_at) <= sqlite_timestamp(ImportTask.updated_at),
+        Candidate.name.is_not_distinct_from(data["name"].as_string()),
+        Candidate.phone.is_not_distinct_from(data["phone"].as_string())).exists()
+    session.execute(update(ImportTask).where(data["candidate_id"].as_integer() == candidate_id, ~live)
+                    .values(duplicate_json=None, updated_at=ImportTask.updated_at))
+
+
 def purge_candidate(session: Session, candidate: Candidate) -> set[str]:
     applications = candidate.applications
     app_ids = [item.id for item in applications]
@@ -199,11 +210,11 @@ def purge_candidate(session: Session, candidate: Candidate) -> set[str]:
         targets.extend(_identities(session.execute(select(model.id, model.created_at).where(condition)), *kinds))
     cleared_at = utc_now()
     cleared = _clear_history(session, import_targets + _current_targets(session, candidate.id, targets), cleared_at)
-    session.execute(update(ImportTask).where(ImportTask.duplicate_json["candidate_id"].as_integer() == candidate.id,
-                    ImportTask.updated_at >= sqlite_timestamp(candidate.created_at)).values(duplicate_json=None))
     filenames = _remove_import_tasks(session, tasks)
     _record_purge(session, "candidate.deleted", "candidate", candidate.id, cleared_at, filenames, cleared)
     session.delete(candidate)
+    session.flush()
+    _clear_duplicate_snapshots(session, candidate.id)
     session.commit()
     return filenames
 
@@ -305,6 +316,7 @@ def purge_orphan_import(session: Session, task: ImportTask) -> set[str]:
         AuditLog.after_data["candidate_id"].as_integer() == cid).limit(1))
     cleared.update(_clear_history(session, targets, cleared_at, end))
     cleared.update(_clear_history(session, [("import_task", task.id, task.created_at, birth_id)], cleared_at))
+    _clear_duplicate_snapshots(session, cid)
     filenames = _remove_import_tasks(session, [task])
     # 用原删除凭证串起同一人的多笔遗留导入。最后一笔还要等待前面被占用的原件。
     pending = sibling is not None or session.scalar(select(

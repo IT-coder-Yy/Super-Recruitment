@@ -189,3 +189,29 @@ def test_legacy_purge_follows_retries_after_deletion_only(secure_env, monkeypatc
     with account_scope(owner), factory.begin() as db:
         db.add(Notification(channel="wecom", status=NotificationStatus.FAILED, content="新提醒"))
     assert client.post(f"/api/notifications/{failed.id}/retry", headers=headers).status_code == 409
+
+
+@pytest.mark.parametrize("case", ["pending", "later-status", "same-second"])
+def test_legacy_purge_clears_duplicate_only_not_pending_resume(secure_env, case):
+    client, _, headers, _, factory, (owner, _) = secure_env
+    record = upload(client, headers)
+    pending = preview(client, headers, "隔离测试人", "13900008881")
+    assert pending["duplicate"]["candidate_id"] == record["candidate_id"]
+    with account_scope(owner), factory.begin() as db:
+        legacy_delete(db, record["candidate_id"])
+    new = upload(client, headers, name="后来的人", phone="13900009992")
+    newer = preview(client, headers, "后来的人", "13900009992")
+    assert newer["duplicate"]["candidate_id"] == new["candidate_id"] == record["candidate_id"]
+    if case == "later-status":
+        assert client.post(f"/api/import/tasks/{pending['id']}/reject", headers=headers).status_code == 200
+    elif case == "same-second":
+        with account_scope(owner), factory.begin() as db:
+            stamp = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=1)
+            db.get(Candidate, new["candidate_id"]).created_at = stamp
+            db.scalar(select(AuditLog).where(AuditLog.action == "candidate.deleted")).created_at = stamp
+            for task in (pending, newer):
+                db.get(ImportTask, task["id"]).updated_at = stamp
+    assert remove(client, headers, f"import/tasks/{record['task_id']}/purge").status_code == 200
+    kept = client.get(f"/api/import/tasks/{pending['id']}").json()
+    assert kept["duplicate"]["status"] == "unchecked" and kept["preview"] == pending["preview"]
+    assert client.get(f"/api/import/tasks/{newer['id']}").json()["duplicate"] == newer["duplicate"]

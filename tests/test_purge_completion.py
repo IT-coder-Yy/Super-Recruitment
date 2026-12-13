@@ -251,7 +251,7 @@ def test_unrelated_business_attachments_do_not_block_purge(secure_env, monkeypat
     assert not checked
 
 
-@pytest.mark.parametrize("case", ["hardlink", "same-path-replaced", "alias-replaced", "unreadable-upgrade", "before-restart"])
+@pytest.mark.parametrize("case", ["hardlink", "same-path-replaced", "alias-replaced", "unreadable-upgrade", "before-restart", "moved"])
 def test_upgrade_indexes_shared_files_across_accounts(secure_env, monkeypatch, case):
     client, other, headers, other_headers, factory, (_, examiner) = secure_env
     record = upload(client, headers)
@@ -297,7 +297,21 @@ def test_upgrade_indexes_shared_files_across_accounts(secure_env, monkeypatch, c
     assert source.exists() == shared and alias.exists()
     with factory() as db:
         assert bool(db.get(PendingUploadRemoval, source.name)) == shared
-    assert other.post(f"/api/exams/resources/{resource.id}/delete", headers=other_headers).status_code == 200
+    if case == "moved":
+        # 迁移后文件内容和硬链接不变，物理编号改变。
+        moved = source.with_name("moved.txt")
+        moved.write_bytes(source.read_bytes())
+        alias.unlink()
+        moved.replace(source)
+        alias.hardlink_to(source)
+    result = other.post(f"/api/exams/resources/{resource.id}/delete", headers=other_headers)
+    if case == "moved":
+        assert result.status_code in (200, 202)
+        with factory() as db:
+            assert privacy.finish_file_removals(db) == 0
+            assert not db.scalar(select(PendingUploadRemoval))
+    else:
+        assert result.status_code == 200
     assert not source.exists() and not alias.exists()
 
 

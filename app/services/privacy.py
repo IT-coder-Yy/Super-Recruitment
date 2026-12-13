@@ -371,27 +371,27 @@ def finish_file_removals(session: Session, filenames: set[str] | None = None) ->
         claim = claim.where(direct | PendingUploadRemoval.file_identity.in_(aliases))
     groups = {}
     remaining = 0
-    for name, identity in session.execute(claim.returning(PendingUploadRemoval.filename, PendingUploadRemoval.file_identity)):
+    for name in session.scalars(claim.returning(PendingUploadRemoval.filename)):
         path = usable_path(imports.UPLOAD_DIR / name)
         try:
             if Path(name).name != name or storage_path(path).parent != storage_path(imports.UPLOAD_DIR):
                 remaining += 1
                 continue
-            # 入队时文件可能被占用。恢复可读后，仍须与它的硬链接一起处理。
-            groups.setdefault(identity or file_identity(path), []).append(path)
+            # 缓存只用于缩小认领范围。文件迁移后必须按当前物理标识合并硬链接。
+            groups.setdefault(file_identity(path), []).append(path)
         except (OSError, RuntimeError):
             remaining += 1
     receipts = set()
-    for paths in groups.values():
+    for identity, paths in groups.items():
         names = [p.name for p in paths]
         try:
             # 按路径保护同名替换的文件，按物理标识保护硬链接。跨账号只查这两组索引。
-            keys, identities = {path_key(p) for p in paths}, {file_identity(p) for p in paths}
+            keys = {path_key(p) for p in paths}
             references = union_all(*(select(t.c.file_key, t.c.file_path).where(
-                t.c.file_key.in_(keys) | t.c.file_identity.in_(identities)) for t in (ImportFile.__table__, ExamResource.__table__)))
+                t.c.file_key.in_(keys) | (t.c.file_identity == identity)) for t in (ImportFile.__table__, ExamResource.__table__)))
             # 硬链接可能已换成另一份文件，只复核命中的别名。
             # 升级时不可读的别名可能尚未进入索引，仍有未认领的硬链接时保留待办。
-            if (any(key in keys or file_identity(config.ROOT_DIR / ref) in identities for key, ref in session.execute(references))
+            if (any(key in keys or file_identity(config.ROOT_DIR / ref) == identity for key, ref in session.execute(references))
                     or any(p.exists() and p.stat().st_nlink > len(names) for p in paths)):
                 remaining += len(names)
                 continue

@@ -30,6 +30,11 @@ def test_retention_uses_configured_days_and_only_our_backup_sets(tmp_path, monke
                                                       "original_database": str(origin)}), encoding="utf-8")
         return db
     expired = backup(8, database)
+    nested = expired.with_suffix(".files") / "uploads" / "resume.txt"
+    nested.parent.mkdir()
+    nested.write_text("synthetic")
+    for item in (nested, expired, expired.with_suffix(".json")):
+        item.chmod(0o444)
     recent = backup(6, database)
     foreign = backup(12, tmp_path / "unrelated.db")
     monkeypatch.setenv("BACKUP_RETENTION_DAYS", "14")

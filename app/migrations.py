@@ -12,6 +12,7 @@ import json
 import hashlib
 import re
 import shutil
+import stat
 import warnings
 
 from sqlalchemy import JSON, Engine, MetaData, Table, and_, func, inspect, literal, or_, select, text, update
@@ -77,6 +78,18 @@ def _backup_tag(identifier, database):
     return base64.urlsafe_b64encode(hashlib.sha256(value).digest()[:16]).decode().rstrip("=")
 
 
+def _retry_readonly(remove, path, error):
+    # Windows 的 copy2 会复制只读属性。仅解除本份副本的只读位，不跟随链接或修改共享原件。
+    if os.name != "nt" or not isinstance(error, PermissionError) or remove not in (os.unlink, os.rmdir):
+        raise error
+    info = os.lstat(path)
+    if (info.st_nlink > 1 or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or not info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY):
+        raise error
+    os.chmod(path, stat.S_IWRITE)
+    remove(path)
+
+
 def expire_backups(engine: Engine) -> None:
     try:
         days = int(config.get_setting("BACKUP_RETENTION_DAYS", "7"))
@@ -135,10 +148,12 @@ def expire_backups(engine: Engine) -> None:
                 warnings.warn(f"无清单备份 {backup.name} 缺少来源凭证，请核对归属", stacklevel=2)
                 continue
             if assets.is_dir():
-                shutil.rmtree(assets)
-            backup.unlink(missing_ok=True)
-            manifest.with_suffix(".partial").unlink(missing_ok=True)
-            manifest.unlink(missing_ok=True)
+                shutil.rmtree(assets, onerror=lambda remove, path, exc: _retry_readonly(remove, path, exc[1]))
+            for path in (backup, manifest.with_suffix(".partial"), manifest):
+                try:
+                    path.unlink(missing_ok=True)
+                except PermissionError as exc:
+                    _retry_readonly(os.unlink, path, exc)
         except (OSError, ValueError, RuntimeError) as exc:
             warnings.warn(f"保留未能清理的备份 {manifest.name}，下次重试：{exc}", stacklevel=2)
 

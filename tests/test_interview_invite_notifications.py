@@ -3,9 +3,39 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from app.models import Notification, NotificationStatus
+from app import main
+from app.models import AuditLog, Notification, NotificationStatus
 from app.services.periodic import recover_inflight
 from tests.test_tencent_meeting_booking import env, invite
+
+
+@pytest.mark.parametrize("phase", ["send_email_notification", "notify_internal"])
+def test_invite_cannot_recreate_private_data_after_purge(env, monkeypatch, phase):
+    client, headers, factory = env
+    record, booking = invite(env)
+    send = getattr(main, phase)
+    deleted = []
+    def purge():
+        response = client.post(f"/api/candidates/{record.candidate_id}/delete", headers=headers, data={"confirm": "DELETE"})
+        deleted.append(response.status_code)
+    def purge_after_delivery(*args, **kwargs):
+        result = send(*args, **kwargs)
+        purge()
+        return result
+    def announce(message):
+        purge()  # 群通知仍在发送时不能清除，发送结束后可重试。
+        return {"ok": True}
+    monkeypatch.setattr(main, phase, purge_after_delivery)
+    monkeypatch.setattr("app.services.offers.send_wecom_notification", announce)
+    url = f"/api/interviews/{booking['interview_id']}/send-invite"
+    response = client.post(url, headers=headers)
+    assert response.status_code == (409 if phase == "send_email_notification" else 200)
+    assert deleted == ([200] if phase == "send_email_notification" else [409, 200])
+    with factory() as db:
+        assert db.scalar(select(Notification)) is None
+        assert not any(log.after_data for log in db.scalars(select(AuditLog).where(AuditLog.action == "interview.invite_sent")))
+    invite(env)
+    assert client.post(url, headers=headers).status_code == 404
 
 
 @pytest.mark.parametrize(("setting", "value"), [("MEETING_PROVIDER", "disabled"), ("TENCENT_MEETING_TOKEN", "")])

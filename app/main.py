@@ -1843,9 +1843,10 @@ def send_interview_invite_api(
     request: Request,
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    interview = session.get(Interview, interview_id)
-    if interview is None:
-        raise HTTPException(404, "面试记录不存在")
+    try:
+        interview = lock_record(session, Interview, interview_id)
+    except ValueError as exc:
+        raise HTTPException(404, "面试记录不存在") from exc
     if not interview.booking_token:
         raise HTTPException(409, "当前面试没有可发送的预约链接")
     if interview.meeting_status in meetings.PENDING or interview.meeting_status == "real_failed":
@@ -1855,7 +1856,8 @@ def send_interview_invite_api(
     candidate = interview.application.candidate
     if not candidate.email:
         raise HTTPException(422, "候选人邮箱缺失，请先在候选人详情补充邮箱")
-    booking_url = public_url(f"/schedule/{interview.booking_token}")
+    token = interview.booking_token
+    booking_url = public_url(f"/schedule/{token}")
     try:
         TencentMeetingAdapter()  # 在发出预约链接前校验建会配置。
         result = send_email_notification(
@@ -1870,20 +1872,14 @@ def send_interview_invite_api(
             ),
             target_type="interview",
             target_id=interview.id,
-            template="interview_invite_" + interview.booking_token[-24:],
+            template="interview_invite_" + token[-24:],
         )
+        # 发信会提交事务。登记群通知和审计前，再次核对面试及预约链接。
+        if lock_record(session, Interview, interview_id).booking_token != token:
+            raise ValueError("预约链接已变更，请刷新后重试")
     except ValueError as exc:
         session.rollback()
         raise HTTPException(409, str(exc)) from exc
-    if result.status == NotificationStatus.SENT:
-        notify_internal(
-            session,
-            title="面试预约链接已生成",
-            content=f"{candidate.name or '候选人'} 的预约链接已发送：{booking_url}",
-            target_type="interview",
-            target_id=interview.id,
-            dedupe_template=f"interview_invite_{result.id}",
-        )
     write_audit_log(
         session,
         actor="排期Agent",
@@ -1896,6 +1892,15 @@ def send_interview_invite_api(
             "booking_url": booking_url,
         },
     )
+    if result.status == NotificationStatus.SENT:
+        notify_internal(
+            session,
+            title="面试预约链接已生成",
+            content=f"{candidate.name or '候选人'} 的预约链接已发送：{booking_url}",
+            target_type="interview",
+            target_id=interview.id,
+            dedupe_template=f"interview_invite_{result.id}",
+        )
     session.commit()
     return {
         **notification_result(result),

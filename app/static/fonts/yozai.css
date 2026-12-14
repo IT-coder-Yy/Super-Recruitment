@@ -1,0 +1,33 @@
+/* 悠哉（Yozai Regular），配套许可见同目录 OFL.txt。
+   https://github.com/HsiangNianian/IntelligentMixVideo/blob/cadbebe2fa88cdedc7abadf8495272c6ac1b7e9d/client/src/styles/studio.css */
+@font-face {
+  font-family: "Yozai Regular";
+  src: url("./yozai-regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  size-adjust: 118%;
+}
+
+:root {
+  --yozai-font: "Yozai Regular", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
+}
+
+body {
+  font-family: var(--yozai-font);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+button, input, select, textarea {
+  font-family: inherit;
+}
+
+/* 给手写风格的标题或标签加上 class="sketch-text"。 */
+.sketch-text {
+  font-family: var(--yozai-font);
+  font-weight: 400;
+  letter-spacing: 0.035em;
+}

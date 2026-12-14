@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from zoneinfo import ZoneInfo
 import hmac
+import mimetypes
 import secrets
 import re
 import time
@@ -157,6 +158,7 @@ app = FastAPI(
     description="低成本、本地运行、人工审批优先的 AI 招聘工作流。",
     version="1.0.0",
 )
+mimetypes.add_type("font/woff2", ".woff2")
 app.mount("/static", StaticFiles(directory=ROOT_DIR / "app" / "static"), name="static")
 templates = Jinja2Templates(directory=ROOT_DIR / "app" / "templates")
 templates.env.filters["appointment_time"] = appointment_time

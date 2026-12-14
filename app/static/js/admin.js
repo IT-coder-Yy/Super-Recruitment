@@ -88,6 +88,18 @@
     });
   });
 
+  document.querySelectorAll("[data-schedule-form]").forEach((form) => {
+    const mode = form.elements.meeting_mode;
+    const place = form.elements.location;
+    function updateLocation() {
+      place.required = mode.value === "onsite";
+      place.disabled = !place.required;
+      place.parentElement.hidden = place.disabled;
+    }
+    mode.addEventListener("change", updateLocation);
+    updateLocation();
+  });
+
   document.querySelectorAll("[data-file-zone]").forEach((zone) => {
     const input = zone.querySelector('input[type="file"]');
     const target = document.querySelector(zone.dataset.fileZone);

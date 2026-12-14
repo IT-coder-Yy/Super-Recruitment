@@ -9,7 +9,9 @@
       {% if error %}
       <div class="notice notice-warning" role="alert" tabindex="-1" data-error-summary><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#alert"/></svg><div><strong>暂时无法预约</strong><p>{{ error }}</p><p>请联系招聘负责人获取新的预约链接。</p></div></div>
       {% else %}
-      <p class="public-lead">以下均为北京时间（UTC+8）。请选择一个可用时段；确认后时段将被锁定，如需改期请联系招聘负责人。</p>
+      {% set onsite = interview and (interview.meeting_request or {}).get('mode') == 'onsite' %}
+      <p>{% if onsite %}<strong>线下面试</strong> · {{ interview.meeting_request.location }}{% else %}<strong>线上面试</strong> · 腾讯会议{% endif %}</p>
+      {% if slots %}<p class="public-lead">以下均为北京时间（UTC+8）。请选择一个可用时段，确认后将锁定该时段。</p>{% endif %}
       <div class="public-slots">
         {% for slot in slots %}
         {% set start = slot.start_at|appointment_time %}{% set end = slot.end_at|appointment_time %}
@@ -22,7 +24,7 @@
         <div class="empty-state"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#calendar"/></svg><h2>暂无可用时段</h2><p>请联系招聘负责人重新生成候选时间。</p></div>
         {% endfor %}
       </div>
-      <p class="public-footnote">会议方式与参与信息，请以招聘负责人后续通知为准。</p>
+      {% if slots %}<p class="public-footnote">如需改期，请联系招聘负责人。</p>{% endif %}
       {% endif %}
     </div>
   </article>

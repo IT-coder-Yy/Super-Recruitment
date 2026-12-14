@@ -9,8 +9,17 @@
     <p>已收到你的时段选择，会议尚未确认。请联系招聘负责人核实结果，无需重复提交。</p>
     {% else %}
     <h1 id="booking-success-title">面试时间已确认</h1>
-    <p>系统已锁定所选时段，招聘负责人可以查看你的预约结果。</p>
-    <div class="public-success-next"><h2>接下来</h2><p><a class="button button-primary" href="{{ meeting_url }}" target="_blank" rel="noopener">打开腾讯会议</a></p><p>请保存会议链接，按约定时间参加面试；如需改期，请联系招聘负责人。</p></div>
+    {% if interview %}
+    {% set start = interview.confirmed_start_at|appointment_time %}{% set end = interview.confirmed_end_at|appointment_time %}
+    <p><time datetime="{{ start.isoformat() }}">{{ start.strftime('%Y-%m-%d %H:%M') }}</time> – <time datetime="{{ end.isoformat() }}">{{ end.strftime('%Y-%m-%d %H:%M' if end.date() != start.date() else '%H:%M') }}</time>（北京时间）</p>
+    {% endif %}
+    <div class="public-success-next">
+      {% if interview and interview.meeting_status == 'onsite_confirmed' %}
+      <h2>线下面试地点</h2><p>{{ interview.meeting_request.location }}</p><p>请保存面试时间和地点。如需改期，请联系招聘负责人。</p>
+      {% else %}
+      <h2>接下来</h2><p><a class="button button-primary" href="{{ meeting_url }}" target="_blank" rel="noopener">打开腾讯会议</a></p><p>请保存会议链接，按约定时间参加面试。如需改期，请联系招聘负责人。</p>
+      {% endif %}
+    </div>
     <p class="public-footnote">预约已完成，你可以关闭此页面。</p>
     {% endif %}
   </article>

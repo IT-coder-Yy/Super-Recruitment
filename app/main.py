@@ -771,6 +771,7 @@ def _base_context(
         "recruitment_types": RECRUITMENT_TYPES,
         "active_page": active_page,
         "ai_enabled": llm_provider() != "disabled",
+        "meeting_configured": get_setting("MEETING_PROVIDER") == "tencent_mcp" and bool(get_setting("TENCENT_MEETING_TOKEN")),
         "pending_evaluations": summary["pending_review"],
         "overdue_count": summary["overdue"],
         "notification_count": summary["overdue"] + summary["notification_failed"],
@@ -1174,9 +1175,8 @@ def interviews_page(request: Request, session: Session = Depends(get_db)):
     interviews = session.scalars(
         select(Interview).where(Interview.application_id.in_(_application_ids(_recruitment_type(request)))).order_by(desc(Interview.created_at))
     ).unique().all()
-    base_url = str(request.base_url).rstrip("/")
     booking_urls = {
-        item.id: f"{base_url}/schedule/{item.booking_token}"
+        item.id: public_url(f"/schedule/{item.booking_token}")
         for item in interviews
         if item.booking_token
     }
@@ -1715,6 +1715,10 @@ def decide_application(
 def schedule_application(
     application_id: int,
     request: Request,
+    meeting_mode: str = Form(""),
+    interviewer: str = Form(""),
+    location: str = Form(""),
+    booking_token: str = Form(""),
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
@@ -1743,7 +1747,10 @@ def schedule_application(
         key=lambda item: item.created_at,
         default=None,
     )
-    if interview is None:
+    if booking_token and (interview is None or interview.booking_token != booking_token):
+        raise HTTPException(409, "预约安排已变化，请刷新后再修改")
+    is_new = interview is None
+    if is_new:
         token = create_booking_token(
             {"application_id": application.id},
             SESSION_SECRET,
@@ -1753,18 +1760,19 @@ def schedule_application(
             application.id,
             InterviewCreate(
                 round=max((i.round for i in application.interviews), default=0) + 1,
-                interviewers=[
-                    {"name": "虚构面试官-陈老师", "email": "interviewer@example.test"}
-                ],
                 booking_token=token,
                 booking_token_expires_at=datetime.now(timezone.utc) + timedelta(hours=48),
             ),
             actor="排期Agent",
         )
-    else:
-        if interview.meeting_status == "real_failed":
-            write_audit_log(session, actor="HR", action="interview.meeting_replanned", entity_type="interview", entity_id=interview.id)
-            interview.meeting_status, interview.meeting_request = None, None
+    elif interview.meeting_status == "real_failed":
+        write_audit_log(session, actor="HR", action="interview.meeting_replanned", entity_type="interview", entity_id=interview.id)
+        interview.meeting_status, interview.meeting_request = None, None
+    try:
+        changed = meetings.configure_interview(session, interview, meeting_mode, location, interviewer)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not is_new:
         token = interview.booking_token
         expired = not interview.booking_token_expires_at or interview.booking_token_expires_at.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc)
         if token:
@@ -1772,7 +1780,7 @@ def schedule_application(
                 verify_booking_token(token, SESSION_SECRET)
             except BookingTokenError:
                 expired = True
-        if token is None or expired:
+        if token is None or expired or changed:
             token = create_booking_token(
                 {"application_id": application.id},
                 SESSION_SECRET,
@@ -1813,6 +1821,7 @@ def schedule_application(
         "ok": True,
         "interview_id": interview.id,
         "booking_url": public_url(f"/schedule/{token}"),
+        "redirect": f"/interviews?recruitment_type={application.job.recruitment_type}#interview-{interview.id}",
         "slots": [
             {
                 "id": item.id,
@@ -1840,6 +1849,8 @@ def submit_interview_feedback_api(
             comment=comment,
             next_action=next_action,
         )
+        if payload.get("offer_id"):
+            payload["redirect"] = f"/offers?offer_id={payload['offer_id']}"
         session.commit()
         return {"ok": True, **payload}
     except ValueError as exc:
@@ -1911,14 +1922,19 @@ def send_interview_invite_api(
     token = interview.booking_token
     booking_url = public_url(f"/schedule/{token}")
     try:
-        TencentMeetingAdapter()  # 在发出预约链接前校验建会配置。
+        booking = interview.meeting_request or {}
+        if booking.get("mode") == "onsite":
+            instructions = f"面试地点：{booking['location']}。"
+        else:
+            TencentMeetingAdapter()  # 在发出预约链接前校验建会配置。
+            instructions = "确认后请按预约结果页显示的会议信息参加面试。"
         result = send_email_notification(
             session,
             recipient=candidate.email,
             subject=f"{interview.application.job.title} 面试时间确认",
             content=(
                 f"{candidate.name or '同学'}，你好。\n\n"
-                "请打开以下链接选择一个面试时间。确认后请按预约结果页显示的会议信息参加面试。\n\n"
+                f"请打开以下链接选择一个面试时间。{instructions}\n\n"
                 f"{booking_url}\n\n"
                 "如时间不合适，请联系招聘负责人。"
             ),
@@ -2157,9 +2173,11 @@ def booking_page(token: str, request: Request, session: Session = Depends(get_db
         )
     interview = session.scalar(select(Interview).where(Interview.booking_token == token))
     if interview is None or payload.get("application_id") != interview.application_id:
-        raise HTTPException(404, "预约不存在或已完成")
+        return templates.TemplateResponse(request=request, name="booking.html",
+            context={"error": "此链接已失效或预约已完成。"}, status_code=404)
     if not interview.booking_token_expires_at or interview.booking_token_expires_at.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc):
-        raise HTTPException(410, "预约已过期，请联系 HR 在原轮次重签")
+        return templates.TemplateResponse(request=request, name="booking.html",
+            context={"error": "预约链接已过期。"}, status_code=410)
     if interview.meeting_status in meetings.PENDING or interview.meeting_status == "real_failed":
         return templates.TemplateResponse(request=request, name="booking_success.html",
             context={"pending": True}, status_code=202)
@@ -2170,9 +2188,7 @@ def booking_page(token: str, request: Request, session: Session = Depends(get_db
             "token": token,
             "interview": interview,
             "application": interview.application,
-            "slots": [
-                item for item in interview.slots if item.status == InterviewSlotStatus.AVAILABLE
-            ],
+            "slots": meetings.available_slots(session, interview),
         },
     )
 
@@ -2225,7 +2241,7 @@ def confirm_booking(
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
     return templates.TemplateResponse(request=request, name="booking_success.html",
-        context={"meeting_url": interview.meeting_url})
+        context={"meeting_url": interview.meeting_url, "interview": interview})
 
 
 @app.get("/api/follow-ups")

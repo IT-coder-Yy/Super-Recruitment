@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer, selectinload
 
 from app.backup_paths import usable_path
 from app.config import ROOT_DIR, UPLOAD_DIR, get_setting
@@ -28,7 +28,7 @@ from app.schemas import ApplicationCreate, CandidateCreate, CandidateSourceCreat
 from app.services.candidates import find_duplicate_candidate, ingest_candidate, validate_identity
 from app.services.redaction import iter_contacts
 from copy import deepcopy
-from app.services.workflow import create_application, get_or_create_job_version, write_audit_log, lock_record
+from app.services.workflow import create_application, get_or_create_job_version, hash_jd_content, lock_record, write_audit_log
 
 
 SUPPORTED_EXTENSIONS = {"txt", "md", "pdf", "docx"}
@@ -73,6 +73,25 @@ def store_upload_bytes(
     )
 
 
+def _import_job_id(session: Session, metadata: dict) -> int | None:
+    # 同批首份入库后，其余任务也必须沿用并核对这个岗位的最新版本。
+    if metadata.get("job_id") or not metadata.get("new_job_source_id"):
+        return metadata.get("job_id")
+    return session.scalar(select(Job.id).where(
+        Job.platform == "file", Job.source_job_id == metadata["new_job_source_id"],
+    ))
+
+
+def _selected_job(session: Session, job_id: int):
+    job = session.get(Job, job_id)
+    if job is None:
+        raise ValueError("所选岗位不存在")
+    current = next((v for v in reversed(job.versions) if v.is_current), None)
+    if current is None:
+        raise ValueError("所选岗位没有有效 JD 版本")
+    return job, current
+
+
 def create_file_import_task(
     session: Session,
     *,
@@ -88,10 +107,9 @@ def create_file_import_task(
 ) -> ImportTask:
     if len(uploads) != 1:
         raise ValueError("每个导入任务只能包含一份简历")
-    job = session.get(Job, job_id) if job_id is not None else None
-    if job_id is not None and job is None:
-        raise ValueError("所选岗位不存在")
-    recruitment_type = job.recruitment_type if job else recruitment_type
+    if job_id is not None:
+        job, current = _selected_job(session, job_id)
+        job_title, jd_text, owner, recruitment_type = job.title, current.jd_raw, job.owner, job.recruitment_type
     if recruitment_type not in {"autumn", "internship"}:
         raise ValueError("请选择秋招或实习招聘类型")
 
@@ -152,6 +170,10 @@ def parse_import_task(session: Session, task_id: int) -> ImportTask:
         raise ValueError("历史多文件任务只读，请按一人一份重新导入")
     previous = deepcopy(task.preview_json or {})
     metadata = dict(task.summary_json or {})
+    if job_id := _import_job_id(session, metadata):
+        job, current = _selected_job(session, job_id)
+        task.job_title, task.jd_text, task.owner = job.title, current.jd_raw, job.owner or "HR"
+        metadata.update(job_id=job_id, job_version_id=current.id, recruitment_type=job.recruitment_type)
 
     task.status = ImportTaskStatus.EXTRACTING_TEXT
     task.error_message = None
@@ -217,6 +239,7 @@ def parse_import_task(session: Session, task_id: int) -> ImportTask:
     )
 
     structured = previous if previous.get("manual_fields") else partial
+    structured["job"] = partial["job"]
     structured["revision"] = int(previous.get("revision", 0)) + 1
     structured["human_summary"] = build_human_summary(structured, raw_text=raw_text)
 
@@ -307,29 +330,29 @@ def confirm_import_task(
     if not candidate.structured_data:
         candidate.structured_data = structured
 
-    selected_job_id = (task.summary_json or {}).get("job_id")
-    new_job_source_id = (task.summary_json or {}).get("new_job_source_id")
-    job = session.get(Job, selected_job_id) if selected_job_id else None
-    if not selected_job_id and new_job_source_id:
-        job = session.scalar(select(Job).where(Job.platform == "file", Job.source_job_id == new_job_source_id))
-    if job:
-        job_version = next((version for version in reversed(job.versions) if version.is_current), None)
-        if job_version is None:
-            raise ValueError("所选岗位没有有效 JD 版本")
+    metadata = task.summary_json or {}
+    if selected_job_id := _import_job_id(session, metadata):
+        job, job_version = _selected_job(session, selected_job_id)
+        preview_version = metadata.get("job_version_id")
+        jd_changed = (preview_version != job_version.id if preview_version
+                      else hash_jd_content(jd_raw) != job_version.version_hash)
+        if jd_changed or job_title != job.title or metadata.get("recruitment_type") != job.recruitment_type:
+            raise ValueError("岗位或 JD 已更新，请重新解析并核对，已保存的人工补充将保留")
+        task.owner = job.owner or "HR"
     else:
         job, job_version, _ = get_or_create_job_version(
-        session,
-        JobCreate(
-            platform="file",
-            source_job_id=new_job_source_id or f"local-import-{task.id}",
-            title=job_title,
-            recruitment_type=(task.summary_json or {}).get("recruitment_type", "autumn"),
-            department=None,
-            owner=task.owner,
-            jd_raw=jd_raw,
-            structured_jd=job_data,
-        ),
-        actor="本地导入",
+            session,
+            JobCreate(
+                platform="file",
+                source_job_id=metadata.get("new_job_source_id") or f"local-import-{task.id}",
+                title=job_title,
+                recruitment_type=metadata.get("recruitment_type", "autumn"),
+                department=None,
+                owner=task.owner,
+                jd_raw=jd_raw,
+                structured_jd=job_data,
+            ),
+            actor="本地导入",
         )
     application, _ = create_application(
         session,
@@ -416,7 +439,9 @@ def reject_import_task(session: Session, task_id: int) -> ImportTask:
 
 def import_task_rows(session: Session, *, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
     tasks = session.scalars(
-        select(ImportTask).order_by(ImportTask.created_at.desc(), ImportTask.id.desc()).offset(offset).limit(limit)
+        select(ImportTask).options(
+            selectinload(ImportTask.files).defer(ImportFile.raw_text), defer(ImportTask.jd_text)
+        ).order_by(ImportTask.created_at.desc(), ImportTask.id.desc()).offset(offset).limit(limit)
     ).unique().all()
     return [serialize_import_task(task, include_detail=False) for task in tasks]
 
@@ -432,6 +457,7 @@ def serialize_import_task(
         "id": task.id,
         "status": task.status.value,
         "status_label": IMPORT_STATUS_LABELS.get(task.status.value, task.status.value),
+        "error_message": task.error_message,
         "job_title": task.job_title or (task.preview_json or {}).get("job", {}).get("title") or "待补充岗位",
         "recruitment_type": (task.summary_json or {}).get("recruitment_type", "autumn"),
         "channel": task.channel or "本地上传",
@@ -461,6 +487,7 @@ def serialize_import_task(
         row.update(
             {
                 "preview": task.preview_json,
+                "resume_text": "\n".join(item.raw_text or "" for item in task.files),
                 "summary": task.summary_json,
                 "parse_runs": [
                     {

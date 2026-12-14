@@ -71,6 +71,9 @@
               <div class="info-item"><span>缺失字段</span><strong>{{ profile.missing_fields|join('；') if profile.missing_fields else '无明显缺失' }}</strong></div>
               <div class="info-item"><span>数据来源</span><strong>{{ candidate.sources|length }} 条来源记录</strong></div>
             </div>
+            {% for source in candidate.sources if source.raw_resume %}
+            <details class="technical-details"><summary>简历原文 · 来源 #{{ source.id }} · {{ source.channel or source.platform }}</summary><pre>{{ source.raw_resume }}</pre></details>
+            {% endfor %}
             {% if profile.warnings %}
             <div class="notice notice-warning">
               <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#alert"/></svg>

@@ -546,7 +546,8 @@ def _candidate_profile(candidate: Candidate) -> dict[str, Any]:
         "work_experience": work_experience,
         "chat_summary": chat_summary,
         "availability": availability or "待人工确认",
-        "missing_fields": missing_fields or [],
+        "missing_fields": [{"candidate.name": "姓名", "candidate.phone": "手机", "candidate.email": "邮箱",
+                            "candidate.skills": "技能", "job.title": "岗位名称"}.get(key, key) for key in missing_fields or []],
         "warnings": warnings or [],
         "note": note or "",
     }
@@ -751,6 +752,7 @@ def _base_context(
         "recruitment_type": recruitment_type,
         "recruitment_types": RECRUITMENT_TYPES,
         "active_page": active_page,
+        "ai_enabled": llm_provider() != "disabled",
         "pending_evaluations": summary["pending_review"],
         "overdue_count": summary["overdue"],
         "notification_count": summary["overdue"] + summary["notification_failed"],
@@ -1123,7 +1125,10 @@ def _purge_response(session: Session, filenames: set[str], redirect: str):
 
 
 @app.get("/import")
-def import_page(request: Request, page: int = Query(1, ge=1, le=2_147_483_647), session: Session = Depends(get_db)):
+def import_page(request: Request, job_id: int | None = None, page: int = Query(1, ge=1, le=2_147_483_647),
+                session: Session = Depends(get_db)):
+    if job_id is not None and session.get(Job, job_id) is None:
+        raise HTTPException(404, "所选岗位不存在")
     tasks = import_task_rows(session, limit=51, offset=(page - 1) * 50)
     return _render(
         request,
@@ -1131,6 +1136,7 @@ def import_page(request: Request, page: int = Query(1, ge=1, le=2_147_483_647), 
         "import.html",
         "import",
         import_tasks=tasks[:50], page=page, has_next=len(tasks) > 50,
+        selected_job_id=job_id,
         jobs=session.scalars(select(Job).order_by(Job.id)).all(),
     )
 
@@ -1468,7 +1474,10 @@ def get_import_task(task_id: int, session: Session = Depends(get_db)) -> dict[st
     task = session.get(ImportTask, task_id)
     if task is None:
         raise HTTPException(404, "导入任务不存在")
-    return serialize_import_task(task)
+    payload = serialize_import_task(task)
+    if task.confirmed_application_id:
+        payload["candidate_id"] = session.scalar(select(Application.candidate_id).where(Application.id == task.confirmed_application_id))
+    return payload
 
 
 @app.post("/api/import/tasks/{task_id}/parse")
@@ -1543,7 +1552,7 @@ def confirm_import_task_api(
             "application_id": application.id,
             "evaluation": evaluation_result,
             "evaluation_error": evaluation_error,
-            "candidate_url": f"/candidates/{application.candidate_id}",
+            "candidate_url": f"/candidates/{application.candidate_id}?application_id={application.id}",
         }
     except ValueError as exc:
         session.rollback()

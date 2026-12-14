@@ -19,6 +19,27 @@ def revision(client, job_id):
     return re.search(r'name="revision" value="([^"]+)"', page.text)[1]
 
 
+def test_batch_detects_job_changes_after_first_confirmation(env):
+    client, headers, factory = env
+    files = [("files", (f"{i}.txt", f"姓名：虚构{i}\n手机：1381111000{i}\n邮箱：cv{i}@example.test".encode()))
+             for i in range(2)]
+    result = client.post("/api/import/files", headers=headers, files=files,
+                         data=dict(job_title="研发实习生", recruitment_type="internship", jd_text="熟悉 SQL"))
+    paths = [f"/api/import/tasks/{task['id']}" for task in result.json()["tasks"]]
+    for path in paths:
+        post(client, headers, path + "/parse")
+    post(client, headers, paths[0] + "/confirm", version=1)
+    with factory() as session:
+        job_id = session.scalar(select(Job.id))
+    post(client, headers, f"/api/jobs/{job_id}", **FIELDS, revision=revision(client, job_id))
+    assert client.post(paths[1] + "/confirm", headers=headers, data={"version": 1}).status_code == 422
+    updated = post(client, headers, paths[1] + "/parse")["task"]
+    assert updated["job_title"] == FIELDS["title"] and updated["preview"]["job"]["raw_jd"] == FIELDS["jd_raw"]
+    post(client, headers, paths[1] + "/confirm", version=2)
+    with factory() as session:
+        assert list(session.scalars(select(Application.job_id))) == [job_id, job_id]
+
+
 def test_empty_account_can_create_job_without_duplicate_or_cross_account_access(secure_env):
     admin, hr, admin_headers, headers, factory, (_, owner_id) = secure_env
     page = hr.get("/jobs")

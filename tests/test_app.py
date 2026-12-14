@@ -102,6 +102,14 @@ def test_health(client: TestClient) -> None:
     assert response.json()["status"] == "ok"
 
 
+def test_local_ui_font_is_available_before_login(client: TestClient) -> None:
+    page = client.get("/login")
+    assert "/static/fonts/yozai.css" in page.text
+    font = client.head("/static/fonts/yozai-regular.woff2")
+    assert font.status_code == 200
+    assert font.headers["content-type"] == "font/woff2"
+
+
 def test_unauthenticated_page_redirects_to_login(client: TestClient) -> None:
     client.cookies.clear()
     response = client.get("/", follow_redirects=False)
@@ -363,6 +371,7 @@ def test_all_management_pages_render(
         response = authenticated_client.get(path)
         assert response.status_code == 200, path
         assert "TalentFlow" in response.text
+        assert "/static/fonts/yozai.css" in response.text, path
         if path == "/":
             picker = re.search(r'<form [^>]*aria-label="招聘类型筛选"[^>]*>(.*?)</form>', response.text, re.S)
             assert picker and 'id="recruitment-type"' in picker[1] and "<button" not in picker[1]

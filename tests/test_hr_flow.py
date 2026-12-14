@@ -1,0 +1,152 @@
+"""验证不连接模型、会议和邮箱时，HR 可按真实状态完成人工招聘。"""
+from datetime import timedelta
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import select
+
+from app.models import (Application, ApplicationStatus, AuditLog, Evaluation, Notification,
+                        NotificationStatus, Offer, OfferStatus, OnboardingTask, utc_now)
+from app.services import offers
+from app.services.workflow import get_or_create_job_version
+from tests.test_demo_contracts import env, post, ready_offer
+
+
+def upload(client, headers, **params):
+    raw = "姓名：林小雨\n手机：13900001111\n邮箱：lin@example.test\n技能：Python"
+    response = client.post("/api/import/files", headers=headers, data=params,
+                           files={"files": ("简历.txt", raw.encode(), "text/plain")})
+    return f"/api/import/tasks/{response.json()['task']['id']}"
+
+
+def test_selected_job_uses_current_version_and_preserves_edits(env):
+    client, headers, factory = env
+    fields = dict(platform="file", source_job_id="qa", title="测试工程师", owner="王老师", recruitment_type="autumn")
+    with factory.begin() as session:
+        job, _, _ = get_or_create_job_version(session, {**fields, "jd_raw": "要求 SQL"})
+    path = upload(client, headers, job_id=job.id, job_title="错岗", owner="错人", jd_text="错版")
+    first = post(client, headers, path + "/parse")["task"]
+    assert (first["job_title"], first["owner"], first["preview"]["job"]["raw_jd"]) == ("测试工程师", "王老师", "要求 SQL")
+    post(client, headers, path + "/supplement", version=1, skills="Python,SQL")
+    with factory.begin() as session:
+        get_or_create_job_version(session, {**fields, "jd_raw": "要求 Python"})
+    assert client.post(path + "/confirm", headers=headers, data={"version": 2}).status_code == 422
+    preview = post(client, headers, path + "/parse")["task"]["preview"]
+    assert preview["job"]["raw_jd"] == "要求 Python" and preview["candidate"]["skills"] == ["Python", "SQL"]
+    confirmed = post(client, headers, path + "/confirm", version=preview["revision"])
+    aid = confirmed["application_id"]
+    assert client.get(path).json()["candidate_id"] == confirmed["candidate_id"]
+    assert f"application_id={aid}" in confirmed["candidate_url"]
+    decision = f"/api/applications/{aid}/decision"
+    for values in [dict(status="assessment_pending"), dict(manual=True, status="assessment_pending", reason=" "),
+                   dict(manual=True, status="interview_pending", reason="禁止跨阶段")]:
+        assert client.post(decision, headers=headers, data=values).status_code == 409
+    assert post(client, headers, decision, manual=True, status="assessment_pending", reason="项目符合要求")["status"] == "assessment_pending"
+
+
+def test_manual_hiring_from_resume_to_joining(env, monkeypatch):
+    client, headers, factory = env
+    monkeypatch.setenv("LLM_PROVIDER", "disabled")
+    monkeypatch.setenv("MEETING_PROVIDER", "disabled")
+    monkeypatch.setenv("SMTP_HOST", "")
+    path = upload(client, headers, recruitment_type="internship", job_title="开发实习生")
+    post(client, headers, path + "/parse")
+    confirmed = post(client, headers, path + "/confirm", version=1)
+    aid = confirmed["application_id"]
+    base = f"/api/applications/{aid}"
+    assert "提交人工初筛" in client.get(confirmed["candidate_url"]).text
+    assert client.post(base + "/evaluate", headers=headers).status_code == 502
+    decision = dict(manual=True, status="interview_pending", reason="已核对项目经历")
+    assert post(client, headers, base + "/decision", **decision)["status"] == "interview_pending"
+    assert client.post(base + "/decision", headers=headers, data=decision).status_code == 409
+    booking = post(client, headers, base + "/schedule", meeting_mode="onsite", location="一楼大厅", interviewer="王老师")
+    assert client.post(booking["booking_url"] + "/confirm", data={"slot_id": booking["slots"][0]["id"]}).status_code == 200
+    feedback = post(client, headers, f"/api/interviews/{booking['interview_id']}/feedback",
+                    result="通过", comment="核对项目", next_action="offer")
+    oid = feedback["offer_id"]
+    url = f"/api/offers/{oid}"
+    assert client.post(url + "/share", headers=headers, data={"version": 0}).status_code == 409
+    today = utc_now().astimezone(ZoneInfo("Asia/Shanghai")).date()
+    expiry = (today + timedelta(days=3)).isoformat() + "T12:30"
+    post(client, headers, url + "/terms", version=0, company_name="示例", job_title="开发实习生",
+         salary="300 元/天", subsidy="无", office_location="办公区", report_location="一楼大厅",
+         report_time=today.isoformat(), expires_local=expiry)
+    post(client, headers, url + "/approve", version=1)
+    public = post(client, headers, url + "/share", version=1)["offer_url"]
+    assert post(client, headers, url + "/share", version=1)["offer_url"] == public
+    assert "12:30（北京时间）" in client.get(public).text
+    with factory() as session:
+        assert session.scalar(select(Evaluation)) is None
+        assert session.scalar(select(Notification).where(Notification.channel == "email")) is None
+        assert session.get(Offer, oid).sent_at is None
+        log = session.scalars(select(AuditLog).where(AuditLog.action == "offer.link_issued")).one()
+        assert "demo-hr" in log.actor and public.split("/")[-1] not in str(log.after_data)
+        assert session.get(Application, aid).status.value == "offer_pending"
+    assert client.post(public + "/respond", data={"accepted": "true"}).status_code == 200
+    post(client, headers, base + "/onboarding", action="update", version=0, expected_date=today, location="一楼大厅")
+    confirm = dict(action="join", version=1, actual_date=today, note="现场核实")
+    assert client.post(base + "/onboarding", headers=headers, data=confirm).status_code == 409
+    with factory() as session:
+        tasks = session.scalars(select(OnboardingTask.id).where(OnboardingTask.application_id == aid)).all()
+    assert len(tasks) == 4
+    for task in tasks:
+        post(client, headers, f"/api/onboarding/{task}/complete")
+    assert post(client, headers, base + "/onboarding", **confirm)["status"] == "joined"
+
+
+def test_offer_link_does_not_survive_changes_or_bypass_approval(env):
+    client, headers, factory = env
+    with factory() as session:
+        offer, values = ready_offer(session)
+    url = f"/api/offers/{offer.id}"
+    original = post(client, headers, url + "/share", version=1)["offer_url"]
+    post(client, headers, url + "/terms", version=1, **{**values, "salary": "350 元/天"})
+    assert client.get(original).status_code == 404
+    assert client.post(url + "/share", headers=headers, data={"version": 2}).status_code == 409
+    post(client, headers, url + "/approve", version=2)
+    assert client.post(url + "/share", headers=headers, data={"version": 1}).status_code == 409
+    assert post(client, headers, url + "/share", version=2)["offer_url"] != original
+
+
+def test_returned_link_stays_invalid_after_reapproval_and_email(env):
+    client, headers, factory = env
+    with factory() as session:
+        offer, _ = ready_offer(session)
+    url = f"/api/offers/{offer.id}"
+    link = post(client, headers, url + "/share", version=1)["offer_url"]
+    assert client.post(link + "/respond", data={"accepted": "typo"}).status_code == 422
+    post(client, headers, url + "/return", version=1, reason="收回转交链接")
+    post(client, headers, url + "/approve", version=1)
+    post(client, headers, url + "/send")
+    old = client.get(link, headers={"Accept": "text/html"})
+    assert old.status_code == 404 and "请重新打开最新的链接" in old.text
+    assert old.headers["cache-control"] == "no-store" and old.headers["referrer-policy"] == "no-referrer"
+    assert client.post(link + "/respond", data={"accepted": "true"}).status_code == 422
+    with factory() as session:
+        record = session.get(Offer, offer.id)
+        assert record.status == OfferStatus.SENT and not link.endswith(record.candidate_token)
+
+
+def test_unknown_email_delivery_blocks_offer_link(env):
+    client, headers, factory = env
+    with factory() as session:
+        record, _ = ready_offer(session)
+        record = offers.send_offer(session, record.id)
+        session.commit()
+        notification = session.scalar(select(Notification).filter_by(target_type="offer", channel="email"))
+        notification.status = NotificationStatus.UNKNOWN
+        record.status = OfferStatus.APPROVED
+        record.application.status = ApplicationStatus.OFFER_PENDING
+        session.commit()
+    assert client.get(f"/offer/{record.candidate_token}").status_code == 404
+    response = client.post(f"/api/offers/{record.id}/share", headers=headers, data={"version": 1})
+    assert response.status_code == 409 and "核实邮件" in response.json()["detail"]
+
+
+def test_manual_review_can_pause_then_continue_internship(env):
+    client, headers, _ = env
+    path = upload(client, headers, recruitment_type="internship", job_title="测试实习生")
+    post(client, headers, path + "/parse")
+    aid = post(client, headers, path + "/confirm", version=1)["application_id"]
+    decision = f"/api/applications/{aid}/decision"
+    assert post(client, headers, decision, manual=True, status="on_hold", reason="待补充项目")["status"] == "on_hold"
+    assert post(client, headers, decision, status="interview_pending", reason="已核对项目")["status"] == "interview_pending"

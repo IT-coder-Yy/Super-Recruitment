@@ -42,6 +42,7 @@ reload_env(override=False)
 SESSION_SECRET = session_secret()
 
 from app.adapters.tencent_meeting import MeetingError, TencentMeetingAdapter
+from app.api.jobs import jobs_router
 from app.services import meetings
 from app.services.privacy import expire_purged_audits, finish_file_removals, purge_candidate, purge_orphan_import, queue_upload_removals
 from app.ai.service import AIService
@@ -271,7 +272,7 @@ def _public_account(path: str) -> int:
 
 def _foreign_resource(request: Request, user_id: int) -> bool:
     """直接访问其他账号的 ID 返回 403；列表和关联查询由账号范围统一过滤。"""
-    models = {"candidates": Candidate, "applications": Application, "interviews": Interview,
+    models = {"jobs": Job, "candidates": Candidate, "applications": Application, "interviews": Interview,
               "offers": Offer, "onboarding": OnboardingTask, "follow-ups": FollowUpTask,
               "notifications": Notification, "import/tasks": ImportTask, "exams/resources": ExamResource}
     match = re.match(r"^/(?:api/)?(" + "|".join(models) + r")/(\d+)(?:/|$)", request.url.path)
@@ -773,6 +774,9 @@ def _render(
     merged = _base_context(request, session, active_page, context.get("summary"))
     merged.update(context)
     return templates.TemplateResponse(request=request, name=template, context=merged)
+
+
+app.include_router(jobs_router(_render, _recruitment_type))
 
 
 @app.get("/login")

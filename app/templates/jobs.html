@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block title %}岗位管理{% endblock %}
+{% block page_title %}岗位管理{% endblock %}
+{% block page_subtitle %}维护岗位要求和负责人，按岗位导入简历、查看投递{% endblock %}
+{% block topbar_actions %}
+  {% if job %}<a class="button button-primary" href="/import?job_id={{ job.id }}&amp;recruitment_type={{ job.recruitment_type }}">为此岗位导入简历</a>{% endif %}
+{% endblock %}
+{% block content %}
+<div class="workflow-page review-layout">
+  <aside class="work-surface review-queue">
+    <header class="surface-header">
+      <h2 class="surface-title">岗位 <span class="count-badge">{{ rows|length }}</span></h2>
+      {% if job %}<a class="button button-sm" href="/jobs?recruitment_type={{ recruitment_type }}">新建岗位</a>{% endif %}
+    </header>
+    <nav class="workflow-queue" aria-label="选择岗位" style="overflow-wrap:anywhere">
+      {% for item, total, visible in rows %}
+      <a class="review-item{% if item == job %} is-active{% endif %}" href="/jobs?job_id={{ item.id }}&amp;recruitment_type={{ recruitment_type }}"{% if item == job %} aria-current="page"{% endif %}>
+        <strong>#{{ item.id }} {{ item.title }}</strong>
+        <p>{{ recruitment_types[item.recruitment_type] }} · {{ item.owner or '未分配' }} · {{ visible }} 份投递{% if total > visible %}，另有 {{ total - visible }} 份已归档{% endif %}</p>
+      </a>
+      {% else %}
+      <div class="empty-state"><h3>暂无岗位</h3><p>创建岗位后，导入简历时可以直接选用。</p></div>
+      {% endfor %}
+    </nav>
+  </aside>
+  <section class="work-surface">
+    <header class="surface-header">
+      <h2 class="surface-title">{% if job %}编辑岗位 #{{ job.id }}{% else %}新建岗位{% endif %}</h2>
+      {% if count %}
+      <a class="button button-sm" href="/candidates?job_id={{ job.id }}&amp;recruitment_type={{ job.recruitment_type }}">查看投递（{{ count }}）</a>
+      {% elif total %}
+      <a class="button button-sm" href="/candidates?job_id={{ job.id }}&amp;recruitment_type={{ job.recruitment_type }}&amp;archived=true">查看已归档投递（{{ total }}）</a>
+      {% elif job %}<span class="muted">暂无投递</span>{% endif %}
+    </header>
+    <div class="surface-body stack">
+      <form class="stack" method="post" action="/api/jobs{% if job %}/{{ job.id }}{% endif %}" data-unsaved-warning>
+        {% if job %}<input type="hidden" name="revision" value="{{ revision }}">
+        {% else %}<input type="hidden" name="request_key" value="{{ request_key }}">{% endif %}
+        <div class="form-grid">
+          <label class="field">岗位名称<input class="input" name="title" value="{{ job.title if job else '' }}" maxlength="200" placeholder="后端开发工程师" required></label>
+          <label class="field">招聘类型
+            <select class="select" name="recruitment_type" {{ 'disabled' if total else 'required' }}>
+              <option value="">请选择招聘类型</option>
+              {% for value, label in recruitment_types.items() if value != 'all' %}
+              <option value="{{ value }}"{% if value == (job.recruitment_type if job else recruitment_type) %} selected{% endif %}>{{ label }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          {% if total %}<input type="hidden" name="recruitment_type" value="{{ job.recruitment_type }}">{% endif %}
+          <label class="field">所属部门（可选）<input class="input" name="department" value="{{ (job.department or '') if job else '' }}" maxlength="120"></label>
+          <label class="field">负责人<input class="input" name="owner" value="{{ (job.owner or '') if job else current_user.username }}" maxlength="120"></label>
+        </div>
+        <label class="field">岗位职责与要求（JD{% if current %} · 第 {{ current.version_number }} 版{% endif %}）
+          <textarea class="textarea" name="jd_raw" rows="8" maxlength="10000" required placeholder="填写工作内容、必备技能与加分项">{{ current.jd_raw if current else '' }}</textarea>
+        </label>
+        {% if total %}
+        <small class="muted">已有投递，招聘类型已锁定。修改岗位名称或 JD 后，已有评估会标记为过期，招聘进度不变。</small>
+        {% else %}
+        <small class="muted">秋招初筛通过后进入测评和笔试，实习直接进入面试。有投递后不能更改招聘类型。</small>
+        {% endif %}
+        <div class="button-row"><button class="button button-primary" type="submit">{{ '保存修改' if job else '创建岗位' }}</button></div>
+      </form>
+      {% if job and job.versions|length > 1 %}
+      <div class="stack-sm">
+        <h3 class="surface-title">历史 JD</h3>
+        {% for version in job.versions|reverse if not version.is_current %}
+        <details class="technical-details">
+          <summary>第 {{ version.version_number }} 版</summary>
+          <pre style="white-space:pre-wrap;overflow-wrap:anywhere">{{ version.jd_raw }}</pre>
+        </details>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </div>
+  </section>
+</div>
+{% endblock %}

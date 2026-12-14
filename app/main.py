@@ -99,6 +99,8 @@ from app.services.imports import (
 from app.services.offers import (
     authorize_handover_resend,
     approve_offer,
+    beijing_time,
+    issue_offer_link,
     offer_reply_status,
     save_offer_terms,
     return_offer,
@@ -153,12 +155,6 @@ async def lifespan(application):
         yield
     finally:
         scheduler.shutdown(wait=True)
-
-
-def beijing_time(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(ZoneInfo("Asia/Shanghai"))
 
 
 app = FastAPI(
@@ -425,7 +421,9 @@ def _application_row(application: Application) -> dict[str, Any]:
     evaluation = _latest(application.evaluations)
     attempt = max(application.evaluation_attempts, key=lambda a: a.id) if application.evaluation_attempts else None
     interview = max(application.interviews, key=lambda item: item.round) if application.interviews else None
-    return _summary_row(application, evaluation, attempt, interview)
+    row = _summary_row(application, evaluation, attempt, interview)
+    row["offer_id"] = max((item.id for item in application.offers), default=None)
+    return row
 
 
 def _summary_row(application, evaluation, attempt, interview) -> dict[str, Any]:
@@ -728,6 +726,7 @@ def _offer_detail(session: Session, offer: Offer | None) -> dict[str, Any] | Non
     )
     return {
         "pending_terms": pending_terms,
+        "reply_url": public_url(f"/offer/{offer.candidate_token}") if offer.candidate_token and offer_reply_status(session, offer) == OfferStatus.SENT else None,
         "approval_summary": approval_summary,
         "email_draft": offer.content,
         "notifications": notifications,
@@ -2051,6 +2050,18 @@ def generate_offer_draft_api(
     }
 
 
+@app.post("/api/offers/{offer_id}/share")
+def share_offer(offer_id: int, version: int = Form(...), session: Session = Depends(get_db)):
+    try:
+        offer = issue_offer_link(session, offer_id, version=version)
+        url = public_url(f"/offer/{offer.candidate_token}")
+        session.commit()
+        return {"ok": True, "offer_url": url, "message": "已生成答复链接，请单独转交给候选人"}
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(409, str(exc)) from exc
+
+
 @app.post("/api/offers/{offer_id}/send")
 def send_offer_api(
     offer_id: int, session: Session = Depends(get_db)
@@ -2093,17 +2104,20 @@ def public_offer_page(token: str, request: Request, session: Session = Depends(g
     offer = session.scalar(select(Offer).where(Offer.candidate_token == token))
     if offer is None:
         raise HTTPException(404, "Offer 链接不存在")
+    reply_status = offer_reply_status(session, offer)
+    if not reply_status and offer.status in {OfferStatus.DRAFT, OfferStatus.PENDING_APPROVAL, OfferStatus.APPROVED}:
+        raise HTTPException(404, "Offer 链接已失效，请联系招聘负责人")
     return templates.TemplateResponse(
         request=request,
         name="offer_public.html",
-        context={"offer": offer, "token": token, "public_status": (offer_reply_status(session, offer) or offer.status).value},
+        context={"offer": offer, "token": token, "public_status": (reply_status or offer.status).value},
     )
 
 
 @app.post("/offer/{token}/respond")
 def respond_offer_page(
     token: str,
-    accepted: str = Form(...),
+    accepted: Literal["true", "false"] = Form(...),
     note: str = Form(""),
     session: Session = Depends(get_db),
 ):

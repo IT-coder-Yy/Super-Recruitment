@@ -5,19 +5,24 @@ const path = require("node:path");
 const vm = require("node:vm");
 const source = fs.readFileSync(path.join(__dirname, "../app/static/js/admin.js"), "utf8");
 
-test("招聘类型选择后仅提交一次所属筛选表单", () => {
-  let submissions = 0;
+test("选中后只提交一次新类型，取消跳转或后退时保留原页面的类型", () => {
+  const submissions = [];
   const filter = new EventTarget();
-  filter.form = { requestSubmit() { submissions++; } };
+  filter.value = "internship";
+  filter.form = {
+    requestSubmit() { submissions.push(filter.value); },
+    reset() { filter.value = "autumn"; }
+  };
   const document = {
     getElementById: id => id === "recruitment-type" ? filter : null,
     querySelector: () => null, querySelectorAll: () => [], addEventListener() {}
   };
   vm.runInNewContext(source, { document, window: { matchMedia: () => ({ addEventListener() {} }) } });
   filter.dispatchEvent(new Event("input"));
-  assert.equal(submissions, 0);
+  assert.equal(submissions.length, 0);
   filter.dispatchEvent(new Event("change"));
-  assert.equal(submissions, 1);
+  assert.deepEqual(submissions, ["internship"]);
+  assert.equal(filter.value, "autumn");
 });
 
 async function submitWith(redirect) {

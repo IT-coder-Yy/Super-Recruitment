@@ -30,22 +30,24 @@
   --z-backdrop: 50;
   --z-drawer: 60;
   --z-toast: 70;
-  font-family: Inter, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  font-family: var(--yozai-font);
   color: var(--ink);
   background: var(--canvas);
 }
 
 * { box-sizing: border-box; }
 html { min-width: 320px; background: var(--canvas); }
-body { margin: 0; min-height: 100vh; color: var(--ink); background: var(--canvas); font-size: 13px; line-height: 1.6; }
+body { margin: 0; min-height: 100vh; color: var(--ink); background: var(--canvas); }
 body.sidebar-open { overflow: hidden; }
-button, input, select, textarea { font: inherit; }
+button, input, select, textarea, optgroup, option { font: inherit; }
+::file-selector-button { font: inherit; }
 button, a { -webkit-tap-highlight-color: transparent; }
 a { color: inherit; text-decoration: none; }
 svg { display: block; }
 h1, h2, h3 { text-wrap: balance; }
 p { text-wrap: pretty; }
-pre { max-width: 100%; margin: 0; overflow-x: auto; font-family: "SFMono-Regular", Consolas, monospace; }
+pre { max-width: 100%; margin: 0; overflow-x: auto; }
+pre, code, kbd, samp, body .sidebar-search kbd { font-family: "SFMono-Regular", Consolas, monospace; }
 .icon { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .muted { color: var(--ink-muted); }
 .text-danger { color: var(--danger); }
@@ -163,6 +165,7 @@ pre { max-width: 100%; margin: 0; overflow-x: auto; font-family: "SFMono-Regular
 .search-icon { position: absolute; top: 10px; left: 10px; width: 17px; height: 17px; color: var(--ink-muted); pointer-events: none; }
 .field-help { color: var(--ink-muted); font-size: 11px; }
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.form-grid > .button { align-self: end; }
 .form-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
 
 .table-wrap { width: 100%; overflow: auto; }
@@ -172,6 +175,7 @@ pre { max-width: 100%; margin: 0; overflow-x: auto; font-family: "SFMono-Regular
 .data-table tbody tr:hover { background: var(--surface-hover); }
 .data-table a:not(.button) { color: var(--primary); font-weight: 600; }
 .data-table .action-cell { position: sticky; right: 0; background: inherit; }
+.data-table .button { white-space: nowrap; }
 .person-cell { display: flex; min-width: 150px; align-items: center; gap: 9px; }
 .person-avatar, .profile-avatar { display: grid; place-items: center; color: var(--primary); background: var(--primary-soft); font-weight: 700; }
 .person-avatar { width: 32px; height: 32px; flex: 0 0 32px; border-radius: 8px; }
@@ -214,7 +218,7 @@ pre { max-width: 100%; margin: 0; overflow-x: auto; font-family: "SFMono-Regular
 .risk-item strong { font-size: 12px; }
 .risk-item small { color: var(--ink-muted); font-size: 11px; }
 
-.funnel { display: grid; grid-template-columns: repeat(5, minmax(70px, 1fr)); gap: 8px; align-items: end; min-height: 190px; }
+.funnel { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(max-content, 1fr); gap: 8px; align-items: end; min-height: 190px; overflow-x: auto; }
 .funnel-step { display: flex; flex-direction: column; align-items: stretch; gap: 7px; text-align: center; }
 .funnel-bar { display: grid; min-height: 38px; place-items: end center; border-radius: 5px 5px 2px 2px; color: #fff; background: var(--primary); }
 .funnel-step:not(:first-child) .funnel-bar { background: #6684bd; }
@@ -424,7 +428,7 @@ pre { max-width: 100%; margin: 0; overflow-x: auto; font-family: "SFMono-Regular
   .info-grid, .import-summary, .offer-info-grid { grid-template-columns: 1fr; }
   .info-item, .import-summary div { border-right: 0; border-bottom: 1px solid var(--line); }
   .info-item:last-child, .import-summary div:last-child { border-bottom: 0; }
-  .funnel { grid-template-columns: repeat(5, minmax(54px, 1fr)); overflow-x: auto; }
+  .funnel { gap: 4px; }
   .decision-bar { align-items: stretch; flex-direction: column; }
   .decision-bar .button { flex: 1; min-height: 44px; }
   .calendar-row { grid-template-columns: 1fr; }

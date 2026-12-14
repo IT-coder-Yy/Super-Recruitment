@@ -102,6 +102,17 @@ def test_health(client: TestClient) -> None:
     assert response.json()["status"] == "ok"
 
 
+def test_local_ui_font_is_available_before_login(client: TestClient) -> None:
+    page = client.get("/login")
+    assert 'rel="icon" href="/static/favicon.svg"' in page.text
+    icon = client.get("/static/favicon.svg")
+    assert icon.status_code == 200 and icon.headers["content-type"] == "image/svg+xml"
+    assert "/static/fonts/yozai.css" in page.text
+    font = client.head("/static/fonts/yozai-regular.woff2")
+    assert font.status_code == 200
+    assert font.headers["content-type"] == "font/woff2"
+
+
 def test_unauthenticated_page_redirects_to_login(client: TestClient) -> None:
     client.cookies.clear()
     response = client.get("/", follow_redirects=False)
@@ -363,6 +374,12 @@ def test_all_management_pages_render(
         response = authenticated_client.get(path)
         assert response.status_code == 200, path
         assert "TalentFlow" in response.text
+        assert 'rel="icon" href="/static/favicon.svg"' in response.text, path
+        assert "/static/fonts/yozai.css" in response.text, path
+        if path in ("/", "/candidates"):
+            picker = re.search(r'<form [^>]*aria-label="招聘类型筛选"[^>]*>(.*?)</form>', response.text, re.S)
+            assert picker and "<button" not in picker[1]
+            assert re.search(r'<select [^>]*id="recruitment-type"[^>]*\bdisabled\b', picker[1])
 
 
 def test_offer_and_onboarding_full_loop(
@@ -566,6 +583,8 @@ def test_settings_never_echoes_plain_api_key(
     assert marker not in response.text
     assert response.json()["api_key_configured"] is True
     assert response.json()["api_key_hint"] == "••••cret"
+    cleared_url = "/settings?api_key_cleared=1#model"
+    assert "API Key 已清空" not in authenticated_client.get(cleared_url).text
 
     cleared = authenticated_client.post(
         "/api/settings/llm/clear",
@@ -574,6 +593,7 @@ def test_settings_never_echoes_plain_api_key(
     assert cleared.status_code == 200
     assert cleared.json()["api_key_configured"] is False
     assert cleared.json()["provider"] == "disabled"
+    assert "API Key 已清空" in authenticated_client.get(cleared_url).text
 
 
 @pytest.fixture()

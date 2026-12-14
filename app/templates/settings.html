@@ -17,7 +17,7 @@
     {% if section == 'model' %}
     <section class="work-surface settings-section" id="model"><header class="surface-header"><div><h2 class="surface-title">AI 模型</h2><p class="card-subtitle">配置 OpenAI-compatible 服务后可执行在线评估</p></div></header><div class="surface-body">
       {% if params.get('saved') == '1' %}<p class="notice" role="status">模型配置已保存。</p>{% endif %}
-      {% if params.get('api_key_cleared') == '1' %}<p class="notice" role="status">API Key 已清空，在线评估已停用。</p>{% endif %}
+      {% if params.get('api_key_cleared') == '1' and not settings.api_key_configured and settings.provider == 'disabled' %}<p class="notice" role="status">API Key 已清空，在线评估已停用。</p>{% endif %}
       <form method="post" action="/settings" data-unsaved-warning>
         <div class="form-grid"><div class="field"><label for="provider">运行模式</label><select class="select" id="provider" name="provider"><option value="disabled" {% if settings.provider == 'disabled' %}selected{% endif %}>未启用</option><option value="openai_compatible" {% if settings.provider in ['openai_compatible', 'openai-compatible', 'openai', 'compatible'] %}selected{% endif %}>OpenAI-compatible</option></select></div><div class="field"><label for="llmModel">模型名称</label><input class="input" id="llmModel" name="model" value="{{ settings.model }}" placeholder="deepseek-chat"></div><div class="field"><label for="base_url">API Base URL</label><input class="input" id="base_url" name="base_url" value="{{ settings.base_url }}" placeholder="https://api.deepseek.com"></div><div class="field"><label for="api_key">API Key</label><div class="workflow-password"><input class="input" type="password" id="api_key" name="api_key" autocomplete="new-password" placeholder="留空则保留现有密钥"><button class="button" type="button" data-password-toggle="api_key">显示</button></div></div></div>
         <div class="key-status" style="margin-top:14px"><div><strong>密钥状态</strong><small>仅显示末尾 4 位，不回显完整密钥</small></div><span class="status {% if settings.api_key_configured %}status-success{% else %}status-warning{% endif %}">{% if settings.api_key_configured %}已配置 {{ settings.api_key_hint }}{% else %}未配置{% endif %}</span></div>
@@ -96,6 +96,9 @@ function openSettingsAnchor() {
   const link = document.getElementById("settings-link-" + location.hash.slice(1));
   if (link && !link.hasAttribute("aria-current")) location.replace(link.href);
 }
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted && document.getElementById("model")) location.reload();
+});
 window.addEventListener("hashchange", openSettingsAnchor);
 openSettingsAnchor();
 </script>{% endblock %}

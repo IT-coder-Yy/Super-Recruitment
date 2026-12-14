@@ -583,6 +583,8 @@ def test_settings_never_echoes_plain_api_key(
     assert marker not in response.text
     assert response.json()["api_key_configured"] is True
     assert response.json()["api_key_hint"] == "••••cret"
+    cleared_url = "/settings?api_key_cleared=1#model"
+    assert "API Key 已清空" not in authenticated_client.get(cleared_url).text
 
     cleared = authenticated_client.post(
         "/api/settings/llm/clear",
@@ -591,6 +593,7 @@ def test_settings_never_echoes_plain_api_key(
     assert cleared.status_code == 200
     assert cleared.json()["api_key_configured"] is False
     assert cleared.json()["provider"] == "disabled"
+    assert "API Key 已清空" in authenticated_client.get(cleared_url).text
 
 
 @pytest.fixture()

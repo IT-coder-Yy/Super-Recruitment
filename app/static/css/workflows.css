@@ -148,7 +148,7 @@
 }
 @media (max-width: 719px) {
   .workflow-toolbar { padding: 12px; }
-  .workflow-toolbar .search-field, .workflow-toolbar .select { flex: none; max-width: none; }
+  .workflow-toolbar .button-row, .workflow-toolbar .search-field, .workflow-toolbar .select { flex: none; max-width: 100%; }
 }
 @media (max-width: 639px) {
   .workflow-page .settings-nav { display: grid; grid-template-columns: repeat(2, 1fr); }

@@ -376,9 +376,10 @@ def test_all_management_pages_render(
         assert "TalentFlow" in response.text
         assert 'rel="icon" href="/static/favicon.svg"' in response.text, path
         assert "/static/fonts/yozai.css" in response.text, path
-        if path == "/":
+        if path in ("/", "/candidates"):
             picker = re.search(r'<form [^>]*aria-label="招聘类型筛选"[^>]*>(.*?)</form>', response.text, re.S)
-            assert picker and 'id="recruitment-type"' in picker[1] and "<button" not in picker[1]
+            assert picker and "<button" not in picker[1]
+            assert re.search(r'<select [^>]*id="recruitment-type"[^>]*\bdisabled\b', picker[1])
 
 
 def test_offer_and_onboarding_full_loop(

@@ -8,6 +8,7 @@ const source = fs.readFileSync(path.join(__dirname, "../app/static/js/admin.js")
 test("选中后只提交一次新类型，取消跳转或后退时保留原页面的类型", () => {
   const submissions = [];
   const filter = new EventTarget();
+  filter.disabled = true;
   filter.value = "internship";
   filter.form = {
     requestSubmit() { submissions.push(filter.value); },
@@ -18,6 +19,7 @@ test("选中后只提交一次新类型，取消跳转或后退时保留原页�
     querySelector: () => null, querySelectorAll: () => [], addEventListener() {}
   };
   vm.runInNewContext(source, { document, window: { matchMedia: () => ({ addEventListener() {} }) } });
+  assert.equal(filter.disabled, false);
   filter.dispatchEvent(new Event("input"));
   assert.equal(submissions.length, 0);
   filter.dispatchEvent(new Event("change"));

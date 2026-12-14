@@ -25,6 +25,7 @@
     // 请求已取到新值。取消离开或从历史缓存恢复时，旧页仍应显示原筛选。
     form.reset();
   });
+  if (recruitmentType) recruitmentType.disabled = false;
 
   const mobileNavigation = window.matchMedia("(max-width: 979px)");
   function setSidebar(opening) {

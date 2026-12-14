@@ -104,6 +104,9 @@ def test_health(client: TestClient) -> None:
 
 def test_local_ui_font_is_available_before_login(client: TestClient) -> None:
     page = client.get("/login")
+    assert 'rel="icon" href="/static/favicon.svg"' in page.text
+    icon = client.get("/static/favicon.svg")
+    assert icon.status_code == 200 and icon.headers["content-type"] == "image/svg+xml"
     assert "/static/fonts/yozai.css" in page.text
     font = client.head("/static/fonts/yozai-regular.woff2")
     assert font.status_code == 200
@@ -371,6 +374,7 @@ def test_all_management_pages_render(
         response = authenticated_client.get(path)
         assert response.status_code == 200, path
         assert "TalentFlow" in response.text
+        assert 'rel="icon" href="/static/favicon.svg"' in response.text, path
         assert "/static/fonts/yozai.css" in response.text, path
         if path == "/":
             picker = re.search(r'<form [^>]*aria-label="招聘类型筛选"[^>]*>(.*?)</form>', response.text, re.S)

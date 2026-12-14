@@ -10,7 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from app import config
 from app.accounts import assign_data, create_account
 from app.db import Base, create_db_engine, init_db
-from app.models import AuditLog, Candidate, Notification, User
+from app.models import Application, AuditLog, Candidate, ImportTask, Job, JobVersion, Notification, User
 from app.ownership import account_scope
 from app.services.candidates import get_or_create_candidate
 from app.services.auth import hash_password
@@ -21,6 +21,7 @@ def legacy_schema(engine):
     for table in Base.metadata.sorted_tables:
         table.to_metadata(metadata)
     for table in metadata.tables.values():
+        table.dialect_options["sqlite"]["autoincrement"] = False
         if "owner_user_id" in table.c:
             owner = table.c.owner_user_id
             for constraint in list(table.constraints):
@@ -38,6 +39,27 @@ def legacy_schema(engine):
     return metadata
 
 
+def test_new_sequence_keeps_legacy_duplicate_applications():
+    engine = create_db_engine("sqlite://")
+    old = MetaData()
+    for table in Base.metadata.sorted_tables:
+        table.to_metadata(old)
+    applications = old.tables["applications"]
+    applications.dialect_options["sqlite"]["autoincrement"] = False
+    applications.constraints.remove(next(c for c in applications.constraints if c.name == "uq_application_candidate_job"))
+    old.create_all(engine)
+    with sessionmaker(engine).begin() as db:
+        candidate = Candidate(name="历史候选人")
+        job = Job(title="历史岗位", platform="file", source_job_id="legacy")
+        version = JobVersion(job=job, version_number=1, version_hash="old", jd_raw="Python")
+        db.add_all(Application(candidate=candidate, job=job, job_version=version) for _ in range(2))
+    with pytest.warns(UserWarning, match="历史重复投递保留"):
+        init_db(engine)
+    with engine.connect() as connection:
+        assert connection.scalars(select(Application.id).order_by(Application.id)).all() == [1, 2]
+        assert not connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
+
+
 def test_upgrade_preserves_legacy_data_and_account_dedup(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(config, "UPLOAD_DIR", tmp_path / "uploads")
@@ -46,6 +68,9 @@ def test_upgrade_preserves_legacy_data_and_account_dedup(tmp_path, monkeypatch):
     engine = create_db_engine(f"sqlite:///{path.as_posix()}")
     old = legacy_schema(engine)
     with engine.begin() as connection:
+        for kind in ("candidate", "import_task"):
+            connection.execute(old.tables["audit_logs"].insert(), {"actor": "HR", "action": kind + ".created",
+                               "entity_type": kind, "entity_id": 42})
         connection.execute(old.tables["users"].insert(), {"id": 1, "username": "legacy-owner", "normalized_username": "legacy-owner", "password_hash": hash_password("synthetic-password-123")})
         connection.execute(old.tables["candidates"].insert(), {"id": 1, "name": "历史虚构人", "normalized_name": "历史虚构人", "phone": "13900007771", "normalized_phone": "13900007771", "email": "legacy@example.test"})
         connection.execute(old.tables["jobs"].insert(), {"id": 1, "platform": "file", "source_job_id": "legacy-job", "title": "历史岗位"})
@@ -95,7 +120,10 @@ def test_upgrade_preserves_legacy_data_and_account_dedup(tmp_path, monkeypatch):
         assert audit.action == "account.legacy_assigned" and audit.entity_id == 1
     with account_scope(other_id), factory.begin() as session:
         own, created = get_or_create_candidate(session, {"name": "历史虚构人", "phone": "13900007771"})
-        assert created and own.id != 1
+        task = ImportTask()
+        session.add(task)
+        session.flush()
+        assert created and own.id > 42 and task.id > 42
     init_db(engine)
     assert len(list((tmp_path / "backups").glob("*.db"))) == 1
     with engine.connect() as connection:

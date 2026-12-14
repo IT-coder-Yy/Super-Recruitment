@@ -133,10 +133,9 @@ def lock_record(session: Session, model, record_id: int):
     """Demo SQLite 写事务锁；读取当前版本后再校验和变更。"""
     session.flush()
     session.execute(update(model).where(model.id == record_id).values(id=model.id))
-    record = session.get(model, record_id)
+    record = session.get(model, record_id, populate_existing=True)
     if record is None:
         raise ValueError("记录不存在")
-    session.refresh(record)
     return record
 
 

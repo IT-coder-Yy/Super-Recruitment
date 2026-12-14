@@ -93,6 +93,11 @@
                     <button class="button button-sm" type="button" data-import-action="parse" data-task-id="{{ task.id }}">开始解析</button>
                     {% endif %}
                     <button class="button button-sm" type="button" data-import-action="view" data-task-id="{{ task.id }}">查看预览</button>
+                    {% if task.status == 'confirmed' and not task.confirmed_application_id %}
+                    <form method="post" action="/api/import/tasks/{{ task.id }}/purge">
+                      <input class="input" name="confirm" aria-label="输入 DELETE 清除遗留导入" placeholder="输入 DELETE">
+                      <button class="button button-danger" type="submit" data-confirm="永久清除这次遗留导入的原件、解析结果和关联审计快照？">清除遗留导入</button>
+                    </form>{% endif %}
                   </div>
                 </td>
               </tr>
@@ -107,6 +112,11 @@
           <p>上传简历后会先生成任务队列，解析和确认都在这里完成。</p>
         </div>
         {% endif %}
+        {% if page > 1 or has_next %}<nav class="button-row" aria-label="导入记录分页">
+          {% if page > 1 %}<a rel="prev" class="button" href="?page={{ page - 1 }}">上一页</a>{% endif %}
+          <span>第 {{ page }} 页</span>
+          {% if has_next %}<a rel="next" class="button" href="?page={{ page + 1 }}">下一页</a>{% endif %}
+        </nav>{% endif %}
       </div>
     </article>
   </div>

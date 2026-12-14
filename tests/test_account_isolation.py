@@ -81,6 +81,83 @@ def upload(client, headers, *, name="隔离测试人", phone="13900008881"):
 
 
 
+def test_archive_restore_and_purge_include_files_and_history(secure_env, monkeypatch):
+    from app.models import ImportTaskStatus, PendingUploadRemoval
+    from app.services.privacy import finish_file_removals
+    a, b, headers, other_headers, factory, (owner, _) = secure_env
+    record, other = upload(a, headers), upload(b, other_headers)
+    cid, tid = record["candidate_id"], record["task_id"]
+    url = f"/api/candidates/{cid}"
+    revision = a.get(url).json()["structured_data"]["revision"]
+    assert a.post(url + "/supplement", headers=headers, data={"version": revision, "note": "私有备注"}).status_code == 200
+    with factory() as db:
+        file = Path(db.get(ImportTask, tid).files[0].file_path)
+    assert a.post(url + "/archive", headers=headers, data={"archived": "true"}).status_code == 200
+    assert not a.get("/api/candidates").json() and file.is_file()
+    assert a.get("/api/candidates?archived=true").json()[0]["candidate_id"] == cid
+    assert a.post(url + "/archive", headers=headers, data={"archived": "false"}).status_code == 200
+    assert a.get("/api/candidates").json()[0]["candidate_id"] == cid
+    with account_scope(owner), factory() as db:
+        separate_task = ImportTask(status=ImportTaskStatus.CONFIRMED, confirmed_application_id=make_application(db).id)
+        db.add(separate_task)
+        db.flush()
+        db.get(Candidate, cid).sources[0].raw_payload = {"import_task_id": separate_task.id}
+        db.commit()
+    original_unlink = Path.unlink
+    def busy(path, *args, **kwargs):
+        if path == file:
+            raise PermissionError("测试文件暂时被占用")
+        return original_unlink(path, *args, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", busy)
+        assert a.post(url + "/delete", headers=headers, data={"confirm": "DELETE"}).status_code == 202
+    assert a.get(url).status_code == a.get(f"/api/import/tasks/{tid}").status_code == 404
+    assert "synthetic@example.test" not in a.get("/audit").text
+    with account_scope(owner), factory() as db:
+        assert db.get(ImportTask, separate_task.id)
+        assert db.get(PendingUploadRemoval, file.name)
+        assert finish_file_removals(db) == 0
+        assert not file.exists()
+        log = db.scalar(select(AuditLog).where(AuditLog.action == "candidate.supplemented"))
+        assert log.entity_id == cid and log.before_data is None and log.after_data is None and log.details is None
+    assert b.get(f"/api/import/tasks/{other['task_id']}").status_code == 200
+
+
+def test_purge_preserves_shared_file_with_legacy_relative_path(secure_env, monkeypatch):
+    from app.models import ExamResource
+    a, _, headers, _, factory, (owner, other_owner) = secure_env
+    record = upload(a, headers)
+    with account_scope(owner), factory() as db:
+        file = Path(db.get(ImportTask, record["task_id"]).files[0].file_path)
+    monkeypatch.setattr(config, "ROOT_DIR", file.parent.parent)
+    with account_scope(other_owner), factory.begin() as db:
+        db.add(ExamResource(kind="assessment", title="共享试卷", url="", file_path=file.relative_to(config.ROOT_DIR).as_posix()))
+    assert a.post(f"/api/candidates/{record['candidate_id']}/delete", headers=headers, data={"confirm": "DELETE"}).status_code == 202
+    assert file.is_file()
+
+
+def test_purge_legacy_import_preserves_later_reuse_of_candidate_id(secure_env):
+    a, _, headers, _, factory, (owner, _) = secure_env
+    record = upload(a, headers)
+    cid, tid = record["candidate_id"], record["task_id"]
+    url = f"/api/import/tasks/{tid}/purge"
+    assert a.post(url, headers=headers, data={"confirm": "DELETE"}).status_code == 409
+    with account_scope(owner), factory.begin() as db:
+        file = Path(db.get(ImportTask, tid).files[0].file_path)
+        db.add(AuditLog(actor="HR", action="candidate.deleted", entity_type="candidate", entity_id=cid,
+                        before_data={"email": "synthetic@example.test"}))
+        db.delete(db.get(Candidate, cid))
+    with account_scope(owner), factory.begin() as db:
+        db.add(Candidate(id=cid, name="后来候选人"))
+        later = AuditLog(actor="HR", action="candidate.created", entity_type="candidate", entity_id=cid,
+                         after_data={"name": "后来候选人"})
+        db.add(later)
+    assert a.post(url, headers=headers, data={"confirm": "DELETE"}).status_code == 200
+    with account_scope(owner), factory() as db:
+        assert db.get(Candidate, cid).name == db.get(AuditLog, later.id).after_data["name"]
+        assert not db.get(ImportTask, tid) and not file.exists()
+
+
 def test_paged_candidates_and_workbench_use_bounded_queries(secure_env):
     from sqlalchemy import event
     from app.models import JobVersion

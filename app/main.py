@@ -42,9 +42,11 @@ SESSION_SECRET = session_secret()
 
 from app.adapters.tencent_meeting import MeetingError, TencentMeetingAdapter
 from app.services import meetings
+from app.services.privacy import expire_purged_audits, finish_file_removals, purge_candidate, purge_orphan_import, queue_upload_removals
 from app.ai.service import AIService
 from app.ai.prompts import EVALUATION_VERSION
 from app.db import SessionLocal, get_db, init_db, session_scope
+from app.migrations import expire_backups
 from app.models import (
     Application,
     ApplicationStatus,
@@ -136,18 +138,17 @@ from app.services.periodic import recover_inflight, run_account_followups
 @asynccontextmanager
 async def lifespan(application):
     startup()
-    scheduler = None
+    scheduler = BackgroundScheduler(timezone="UTC")
+    scheduler.add_job(cleanup_storage, "interval", hours=1)
     if get_setting("FOLLOWUP_ENABLED", "true").lower() not in {"false", "0", "no"}:
-        scheduler = BackgroundScheduler(timezone="UTC")
         scheduler.add_job(run_account_followups, "interval", seconds=max(1, int(get_setting("FOLLOWUP_INTERVAL_SECONDS", "900"))),
                           args=[SessionLocal], max_instances=1, coalesce=True, next_run_time=datetime.now(timezone.utc))
-        scheduler.start()
+    scheduler.start()
     application.state.followup_scheduler = scheduler
     try:
         yield
     finally:
-        if scheduler:
-            scheduler.shutdown(wait=True)
+        scheduler.shutdown(wait=True)
 
 
 app = FastAPI(
@@ -163,6 +164,8 @@ templates.env.filters["appointment_time"] = appointment_time
 PUBLIC_EXACT_PATHS = {"/health", "/login", "/register", "/favicon.ico"}
 PUBLIC_PATH_PREFIXES = ("/static/", "/schedule/", "/offer/")
 CSRF_EXEMPT_PREFIXES = ("/schedule/", "/offer/")
+# 升级前编号可能已经复用。保留登录，但旧表单必须刷新后才能提交。
+CSRF_SESSION_KEY = "csrf_token_v2"
 LOGIN_ATTEMPTS: dict[str, list[float]] = {}
 SESSION_LIFETIME = timedelta(days=14)
 LOGIN_WINDOW_SECONDS = 10 * 60
@@ -223,6 +226,7 @@ def _followup_scope(application_ids):
 
 def startup() -> None:
     init_db()
+    cleanup_storage()
     with account_scope(None), session_scope(SessionLocal) as session:
         demo_user = session.scalar(select(User).where(User.normalized_username == "demo-admin"))
         if demo_user and demo_user.is_active and verify_password("demo123456", demo_user.password_hash):
@@ -233,6 +237,13 @@ def startup() -> None:
     for user_id in user_ids:
         with account_scope(user_id), session_scope(SessionLocal) as session:
             recover_inflight(session)
+
+
+def cleanup_storage() -> None:
+    with SessionLocal() as session:
+        finish_file_removals(session)
+        expire_purged_audits(session)
+        expire_backups(session.get_bind())
 
 
 @app.exception_handler(AccountAccessDenied)
@@ -344,15 +355,15 @@ app.add_middleware(
 
 
 def _csrf_token(request: Request) -> str:
-    token = request.session.get("csrf_token")
+    token = request.session.get(CSRF_SESSION_KEY)
     if not isinstance(token, str) or len(token) < 24:
         token = secrets.token_urlsafe(32)
-        request.session["csrf_token"] = token
+        request.session[CSRF_SESSION_KEY] = token
     return token
 
 
 async def _csrf_request_valid(request: Request) -> bool:
-    expected = request.session.get("csrf_token")
+    expected = request.session.get(CSRF_SESSION_KEY)
     provided = request.headers.get("x-csrf-token") or request.query_params.get("csrf_token")
     if not isinstance(expected, str) or not expected:
         return False
@@ -360,7 +371,7 @@ async def _csrf_request_valid(request: Request) -> bool:
 
 
 def _csrf_form_valid(request: Request, csrf_token: str) -> bool:
-    expected = request.session.get("csrf_token")
+    expected = request.session.get(CSRF_SESSION_KEY)
     if not isinstance(expected, str) or not expected:
         return False
     return bool(csrf_token) and secrets.compare_digest(expected, csrf_token)
@@ -699,15 +710,6 @@ def _split_lines(value: str) -> list[str]:
     return [item.strip() for item in value.replace("；", "\n").splitlines() if item.strip()]
 
 
-def _mask_phone(value: str | None) -> str:
-    if not value:
-        return ""
-    digits = "".join(character for character in value if character.isdigit())
-    if len(digits) >= 7:
-        return f"{digits[:3]}****{digits[-4:]}"
-    return "****"
-
-
 def _mask_email(value: str | None) -> str:
     if not value or "@" not in value:
         return ""
@@ -966,8 +968,9 @@ def candidate_detail(
     audits = session.scalars(
         select(AuditLog)
         .where(
-            (AuditLog.entity_type == "candidate") & (AuditLog.entity_id == candidate_id)
-            | ((AuditLog.entity_type == "application") & AuditLog.entity_id.in_([a.id for a in candidate.applications]))
+            (AuditLog.entity_type == "candidate") & (AuditLog.entity_id == candidate_id) & (AuditLog.created_at >= candidate.created_at)
+            | ((AuditLog.entity_type == "application") & AuditLog.entity_id.in_(select(Application.id).where(
+                Application.candidate_id == candidate_id, Application.created_at <= AuditLog.created_at)))
         )
         .order_by(desc(AuditLog.created_at))
         .limit(20)
@@ -1045,6 +1048,19 @@ def update_candidate_profile_api(
     )
 
 
+@app.post("/api/candidates/{candidate_id}/archive")
+def archive_candidate(candidate_id: int, archived: bool = Form(...), session: Session = Depends(get_db)):
+    candidate = session.get(Candidate, candidate_id)
+    if candidate is None:
+        raise HTTPException(404, "候选人不存在")
+    if candidate.archived != archived:
+        candidate.archived = archived
+        write_audit_log(session, actor="HR", action="candidate.archived" if archived else "candidate.restored",
+                        entity_type="candidate", entity_id=candidate.id)
+        session.commit()
+    return {"ok": True, "redirect": "/candidates?archived=" + str(archived).lower()}
+
+
 @app.post("/api/candidates/{candidate_id}/delete")
 def delete_candidate_api(
     candidate_id: int,
@@ -1057,7 +1073,7 @@ def delete_candidate_api(
 @app.delete("/api/candidates/{candidate_id}")
 def delete_candidate_rest_api(
     candidate_id: int,
-    confirm: str = "DELETE",
+    confirm: str = "",
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:
     return _delete_candidate(candidate_id, confirm, session)
@@ -1079,32 +1095,29 @@ def _delete_candidate(
     if any(i.meeting_status in meetings.PENDING or i.meeting_status == "real_created"
            for a in candidate.applications for i in a.interviews):
         raise HTTPException(409, "候选人存在真实会议或待核实建会记录，请先保留资料并处理会议")
-    write_audit_log(
-        session,
-        actor="本地管理员",
-        action="candidate.deleted",
-        entity_type="candidate",
-        entity_id=candidate.id,
-        before_data={
-            "name": candidate.name,
-            "phone": _mask_phone(candidate.phone),
-            "email": _mask_email(candidate.email),
-            "application_count": len(candidate.applications),
-        },
-    )
-    session.delete(candidate)
-    session.commit()
-    return {"ok": True, "message": "候选人数据已删除", "redirect": "/candidates"}
+    try:
+        filenames = purge_candidate(session, candidate)
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(409, str(exc)) from exc
+    return _purge_response(session, filenames, "/candidates")
+
+
+def _purge_response(session: Session, filenames: set[str], redirect: str):
+    if finish_file_removals(session, filenames):
+        return JSONResponse({"ok": True, "message": "业务资料已清除，原件将在后台重试清理。", "redirect": redirect}, status_code=202)
+    return {"ok": True, "message": "资料及关联原件已清除", "redirect": redirect}
 
 
 @app.get("/import")
-def import_page(request: Request, session: Session = Depends(get_db)):
+def import_page(request: Request, page: int = Query(1, ge=1, le=2_147_483_647), session: Session = Depends(get_db)):
+    tasks = import_task_rows(session, limit=51, offset=(page - 1) * 50)
     return _render(
         request,
         session,
         "import.html",
         "import",
-        import_tasks=import_task_rows(session),
+        import_tasks=tasks[:50], page=page, has_next=len(tasks) > 50,
         jobs=session.scalars(select(Job).order_by(Job.id)).all(),
     )
 
@@ -1431,8 +1444,8 @@ async def upload_import_files(
 
 
 @app.get("/api/import/tasks")
-def list_import_tasks(session: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    return import_task_rows(session)
+def list_import_tasks(page: int = Query(1, ge=1, le=2_147_483_647), session: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    return import_task_rows(session, offset=(page - 1) * 50)
 
 
 @app.get("/api/import/tasks/{task_id}")
@@ -1460,6 +1473,19 @@ def parse_import_task_api(
     except ValueError as exc:
         session.rollback()
         raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/import/tasks/{task_id}/purge")
+def purge_legacy_import(task_id: int, confirm: str = Form(""), session: Session = Depends(get_db)):
+    if confirm != "DELETE":
+        raise HTTPException(422, "请输入 DELETE 确认清除遗留导入")
+    try:
+        task = lock_record(session, ImportTask, task_id)
+        filenames = purge_orphan_import(session, task)
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(409, str(exc)) from exc
+    return _purge_response(session, filenames, "/import")
 
 
 @app.post("/api/import/tasks/{task_id}/supplement")
@@ -1817,9 +1843,10 @@ def send_interview_invite_api(
     request: Request,
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    interview = session.get(Interview, interview_id)
-    if interview is None:
-        raise HTTPException(404, "面试记录不存在")
+    try:
+        interview = lock_record(session, Interview, interview_id)
+    except ValueError as exc:
+        raise HTTPException(404, "面试记录不存在") from exc
     if not interview.booking_token:
         raise HTTPException(409, "当前面试没有可发送的预约链接")
     if interview.meeting_status in meetings.PENDING or interview.meeting_status == "real_failed":
@@ -1829,7 +1856,8 @@ def send_interview_invite_api(
     candidate = interview.application.candidate
     if not candidate.email:
         raise HTTPException(422, "候选人邮箱缺失，请先在候选人详情补充邮箱")
-    booking_url = public_url(f"/schedule/{interview.booking_token}")
+    token = interview.booking_token
+    booking_url = public_url(f"/schedule/{token}")
     try:
         TencentMeetingAdapter()  # 在发出预约链接前校验建会配置。
         result = send_email_notification(
@@ -1844,20 +1872,14 @@ def send_interview_invite_api(
             ),
             target_type="interview",
             target_id=interview.id,
-            template="interview_invite_" + interview.booking_token[-24:],
+            template="interview_invite_" + token[-24:],
         )
+        # 发信会提交事务。登记群通知和审计前，再次核对面试及预约链接。
+        if lock_record(session, Interview, interview_id).booking_token != token:
+            raise ValueError("预约链接已变更，请刷新后重试")
     except ValueError as exc:
         session.rollback()
         raise HTTPException(409, str(exc)) from exc
-    if result.status == NotificationStatus.SENT:
-        notify_internal(
-            session,
-            title="面试预约链接已生成",
-            content=f"{candidate.name or '候选人'} 的预约链接已发送：{booking_url}",
-            target_type="interview",
-            target_id=interview.id,
-            dedupe_template=f"interview_invite_{result.id}",
-        )
     write_audit_log(
         session,
         actor="排期Agent",
@@ -1870,6 +1892,15 @@ def send_interview_invite_api(
             "booking_url": booking_url,
         },
     )
+    if result.status == NotificationStatus.SENT:
+        notify_internal(
+            session,
+            title="面试预约链接已生成",
+            content=f"{candidate.name or '候选人'} 的预约链接已发送：{booking_url}",
+            target_type="interview",
+            target_id=interview.id,
+            dedupe_template=f"interview_invite_{result.id}",
+        )
     session.commit()
     return {
         **notification_result(result),
@@ -2371,9 +2402,10 @@ def delete_exam_resource(resource_id: int, session: Session = Depends(get_db)):
         resource = session.get(ExamResource, resource_id)
         path = Path(resource.file_path) if resource and resource.file_path else None
         action = exams.delete_or_disable(session, resource_id)
+        filenames = queue_upload_removals(session, [(path, path.name)]) if action == "deleted" and path else set()
         session.commit()
-        if action == "deleted" and path:
-            path.unlink(missing_ok=True)
+        if filenames and finish_file_removals(session, filenames):
+            return JSONResponse({"ok": True, "message": "资源已删除，共用或占用中的附件将在后台重试清理。"}, status_code=202)
         return {"ok": True, "message": "资源已停用，历史发放保留" if action == "disabled" else "资源已删除"}
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc

@@ -9,8 +9,10 @@ import secrets
 import re
 import time
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -170,6 +172,7 @@ app.mount("/static", StaticFiles(directory=ROOT_DIR / "app" / "static"), name="s
 templates = Jinja2Templates(directory=ROOT_DIR / "app" / "templates")
 templates.env.filters["appointment_time"] = appointment_time
 templates.env.filters["beijing_time"] = beijing_time
+templates.env.tests["local_link"] = lambda url: urlsplit(url).hostname in {"localhost", "127.0.0.1", "::1"}
 
 PUBLIC_EXACT_PATHS = {"/health", "/login", "/register", "/favicon.ico"}
 PUBLIC_PATH_PREFIXES = ("/static/", "/schedule/", "/offer/")
@@ -261,6 +264,15 @@ async def account_access_denied(request, exc):
     return JSONResponse({"detail": str(exc)}, status_code=403)
 
 
+@app.exception_handler(HTTPException)
+async def candidate_link_error(request: Request, exc: HTTPException):
+    if request.url.path.startswith(("/schedule/", "/offer/")) and "text/html" in request.headers.get("accept", ""):
+        message = "在线会议未能确认，请联系招聘负责人核实预约结果。" if exc.status_code == 503 else exc.detail
+        return templates.TemplateResponse(request=request, name="public_base.html",
+            context={"error": message}, status_code=exc.status_code)
+    return await http_exception_handler(request, exc)
+
+
 def _public_account(path: str) -> int:
     parts = path.split("/")
     model, field = (Interview, Interview.booking_token) if parts[1] == "schedule" else (Offer, Offer.candidate_token)
@@ -313,9 +325,14 @@ async def require_authentication(request: Request, call_next):
             return Response("CSRF 校验失败，请刷新页面后重试", status_code=403)
 
     if path in PUBLIC_EXACT_PATHS or path.startswith(PUBLIC_PATH_PREFIXES):
-        owner = _public_account(path) if path.startswith(("/schedule/", "/offer/")) else 0
+        candidate_link = path.startswith(("/schedule/", "/offer/"))
+        owner = _public_account(path) if candidate_link else 0
         with account_scope(owner):
-            return await call_next(request)
+            response = await call_next(request)
+            if candidate_link:
+                response.headers["Cache-Control"] = "no-store"
+                response.headers["Referrer-Policy"] = "no-referrer"
+            return response
 
     user_id = request.session.get("user_id")
     user = None

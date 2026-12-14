@@ -1,6 +1,6 @@
 /* 招聘内页沿用工作台的中性主题，颜色来自全局主题变量。 */
 .workflow-page { min-width: 0; }
-.workflow-page > *, .workflow-page section, .workflow-page aside { min-width: 0; }
+.workflow-page > *, .workflow-page section, .workflow-page aside, .workflow-page article { min-width: 0; }
 .workflow-table { overflow: visible; }
 .workflow-toolbar { margin: 0; padding: 14px 18px; border-bottom: 1px solid var(--line); }
 .workflow-toolbar .search-field { flex: 1 1 220px; max-width: 360px; }
@@ -80,7 +80,7 @@
 .workflow-notifications { display: grid; gap: 20px; }
 .workflow-page.settings-layout { grid-template-columns: 180px minmax(0, 820px); }
 .workflow-password { display: flex; gap: 8px; }
-.workflow-password .input { min-width: 0; }
+.workflow-password .input { flex: 1; min-width: 0; }
 .workflow-page .settings-section { scroll-margin-top: 84px; }
 .workflow-import .import-workspace { grid-template-columns: minmax(0, 1fr) minmax(320px, .85fr); }
 .workflow-import .upload-zone { min-height: 160px; padding: 24px 18px; }
@@ -129,10 +129,13 @@
 }
 @media (max-width: 639px) {
   .interview-calendar-month, .interview-calendar-agenda { padding: 16px; }
+  .interview-calendar-nav { gap: 4px; white-space: nowrap; }
+  .interview-calendar-nav h3 { font-size: 14px; }
   .interview-calendar-grid td { padding: 1px; }
   .calendar-day { min-height: 50px; }
 }
 @media (max-width: 1199px) {
+  .workflow-page .data-table :is(th, td) { padding-inline: 8px; }
   .workflow-page.offer-layout { grid-template-columns: 1fr; }
   .workflow-page.review-layout, .workflow-page.calendar-layout { grid-template-columns: 230px minmax(0, 1fr); }
 }
@@ -141,13 +144,15 @@
   .workflow-page.calendar-layout > aside { position: static; }
   .workflow-queue { display: flex; overflow-x: auto; }
   .workflow-queue .review-item { flex: 0 0 220px; border-bottom: 0; border-right: 1px solid var(--line); }
-  .workflow-page .settings-nav { display: flex; overflow-x: auto; }
-  .workflow-page .settings-nav a { white-space: nowrap; }
+  .workflow-page .settings-nav a { flex: 1; text-align: center; white-space: nowrap; }
+}
+@media (max-width: 719px) {
+  .workflow-toolbar { padding: 12px; }
+  .workflow-toolbar .search-field, .workflow-toolbar .select { flex: none; max-width: none; }
 }
 @media (max-width: 639px) {
-  .workflow-toolbar { padding: 12px; }
-  .workflow-toolbar .search-field { flex-basis: 100%; max-width: none; }
-  .workflow-toolbar .select { flex: 1 1 120px; max-width: 100%; }
+  .workflow-page .settings-nav { display: grid; grid-template-columns: repeat(2, 1fr); }
+  .workflow-page .settings-nav:has(a:nth-child(6)) { grid-template-columns: repeat(3, 1fr); }
   .workflow-page .surface-header, .workflow-page .surface-body { padding: 16px; }
   .workflow-page .surface-header { flex-wrap: wrap; }
   .workflow-page .data-table { min-width: 600px; }

@@ -5,6 +5,21 @@ const path = require("node:path");
 const vm = require("node:vm");
 const source = fs.readFileSync(path.join(__dirname, "../app/static/js/admin.js"), "utf8");
 
+test("招聘类型选择后仅提交一次所属筛选表单", () => {
+  let submissions = 0;
+  const filter = new EventTarget();
+  filter.form = { requestSubmit() { submissions++; } };
+  const document = {
+    getElementById: id => id === "recruitment-type" ? filter : null,
+    querySelector: () => null, querySelectorAll: () => [], addEventListener() {}
+  };
+  vm.runInNewContext(source, { document, window: { matchMedia: () => ({ addEventListener() {} }) } });
+  filter.dispatchEvent(new Event("input"));
+  assert.equal(submissions, 0);
+  filter.dispatchEvent(new Event("change"));
+  assert.equal(submissions, 1);
+});
+
 async function submitWith(redirect) {
   let submit;
   let reloads = 0;

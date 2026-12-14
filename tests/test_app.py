@@ -363,6 +363,9 @@ def test_all_management_pages_render(
         response = authenticated_client.get(path)
         assert response.status_code == 200, path
         assert "TalentFlow" in response.text
+        if path == "/":
+            picker = re.search(r'<form [^>]*aria-label="招聘类型筛选"[^>]*>(.*?)</form>', response.text, re.S)
+            assert picker and 'id="recruitment-type"' in picker[1] and "<button" not in picker[1]
 
 
 def test_offer_and_onboarding_full_loop(

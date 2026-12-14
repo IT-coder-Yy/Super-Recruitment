@@ -78,11 +78,10 @@
       <main class="page-content" id="main-content" tabindex="-1">
         <div class="page-heading"><h1>{% block page_title %}招聘工作台{% endblock %}</h1><p>{% block page_subtitle %}{% endblock %}</p></div>
         {% if active_page in ['workbench','dashboard','candidates','evaluations','interviews','offers','onboarding','follow_ups','exams'] %}
-        <form class="toolbar" method="get" action="{{ request.url.path }}" aria-label="招聘类型筛选">
+        <form class="toolbar" method="get" action="{{ request.url.path }}" aria-label="招聘类型筛选" autocomplete="off">
           {% if active_page == 'dashboard' and calendar is defined %}<input type="hidden" name="calendar_month" value="{{ calendar.month }}"><input type="hidden" name="calendar_date" value="{{ calendar.selected_date }}">{% endif %}
           <label for="recruitment-type">招聘类型</label>
           <select class="select" id="recruitment-type" name="recruitment_type" style="width:auto">{% for value,label in recruitment_types.items() %}<option value="{{ value }}" {% if recruitment_type == value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select>
-          <button class="button" type="submit">切换</button>
         </form>
         {% endif %}
         {% block content %}{% endblock %}
@@ -91,7 +90,7 @@
   </div>
   <button class="sidebar-scrim" data-sidebar-toggle aria-label="关闭导航" tabindex="-1"></button>
   <div class="toast-stack" id="toastStack" aria-live="polite" aria-atomic="false"></div>
-  <script src="/static/js/admin.js" defer></script>
+  <script src="/static/js/admin.js?v=ui-20261214" defer></script>
   {% block scripts %}{% endblock %}
 </body>
 </html>

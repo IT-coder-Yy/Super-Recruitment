@@ -18,6 +18,9 @@
     });
   }
 
+  const recruitmentType = document.getElementById("recruitment-type");
+  recruitmentType?.addEventListener("change", () => recruitmentType.form.requestSubmit());
+
   const mobileNavigation = window.matchMedia("(max-width: 979px)");
   function setSidebar(opening) {
     body.classList.toggle("sidebar-open", opening);

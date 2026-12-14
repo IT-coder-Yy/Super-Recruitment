@@ -217,6 +217,7 @@ def test_paged_candidates_and_workbench_use_bounded_queries(secure_env):
     assert [r["candidate_name"] for r in matches.json()] == ["分页样本03"]
     assert client.get("/api/candidates?limit=101").status_code == 422
     assert other.get("/api/candidates").headers["X-Total-Count"] == "0"
+    assert f"{main.beijing_time(same_time):%Y-%m-%d %H:%M}</td>" in client.get("/candidates").text
     home, sql = measured("/")
     assert home.text.count("data-candidate-card ") == 20 and sql < 40
     assert measured("/settings")[1] <= 4

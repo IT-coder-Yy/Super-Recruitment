@@ -152,6 +152,12 @@ async def lifespan(application):
         scheduler.shutdown(wait=True)
 
 
+def beijing_time(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(ZoneInfo("Asia/Shanghai"))
+
+
 app = FastAPI(
     lifespan=lifespan,
     title="AI 招聘自动化",
@@ -162,6 +168,7 @@ mimetypes.add_type("font/woff2", ".woff2")
 app.mount("/static", StaticFiles(directory=ROOT_DIR / "app" / "static"), name="static")
 templates = Jinja2Templates(directory=ROOT_DIR / "app" / "templates")
 templates.env.filters["appointment_time"] = appointment_time
+templates.env.filters["beijing_time"] = beijing_time
 
 PUBLIC_EXACT_PATHS = {"/health", "/login", "/register", "/favicon.ico"}
 PUBLIC_PATH_PREFIXES = ("/static/", "/schedule/", "/offer/")

@@ -113,7 +113,7 @@ def build_workbench_context(
             )
             if stage_key == "review":
                 card["note"] = row.get("evaluation_reason") or {
-                    "captured": "简历已采集，等待解析与评估。",
+                    "captured": "简历已入库，请核对岗位要求并完成初筛。",
                     "parsing": "简历正在解析，请稍后查看结果。",
                     "needs_review": "资料需要人工确认，请检查原始证据。",
                     "parsed": "简历已解析，可继续检查资料并评估。",
@@ -122,7 +122,9 @@ def build_workbench_context(
                     "evaluation_review": "辅助评估已完成，等待人工复核。",
                     "on_hold": "当前投递已暂缓，可查看已有决策记录。",
                 }[row["status"]]
-                if row["status"] in {"needs_review", "evaluation_review"}:
+                if row.get("can_screen_manually"):
+                    card["action"] = "处理初筛"
+                elif row["status"] in {"needs_review", "evaluation_review"}:
                     card["tone"] = "warning"
                     card["action"] = "复核证据"
                 if row.get("missing_information"):

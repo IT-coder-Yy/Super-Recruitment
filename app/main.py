@@ -186,7 +186,7 @@ LOGIN_MAX_FAILURES = 5
 
 STATUS_LABELS = {
     "assessment_pending": "待测评", "written_pending": "待笔试", "onboarding_withdrawn": "放弃入职",
-    "captured": "已采集",
+    "captured": "待初筛",
     "parsing": "解析中",
     "needs_review": "待人工确认",
     "parsed": "已解析",
@@ -444,6 +444,7 @@ def _summary_row(application, evaluation, attempt, interview) -> dict[str, Any]:
         "channel": application.channel or "未知",
         "score": evaluation.total_score if evaluation else None,
         "evaluation_id": evaluation.id if evaluation else None,
+        "can_screen_manually": application.status == ApplicationStatus.CAPTURED and bool((application.extra_data or {}).get("import_task_id")),
         "evaluation_stale": (evaluation.is_stale or evaluation.evaluation_version != EVALUATION_VERSION) if evaluation else False,
         "evaluation_version": evaluation.evaluation_version if evaluation else None,
         "evaluation_attempt": {"id": attempt.id, "status": attempt.status, "error": attempt.error} if attempt else None,
@@ -626,7 +627,7 @@ def _profile_experiences(value: Any) -> list[dict[str, str]]:
 def _navigation_counts(session: Session, recruitment_type: str) -> dict[str, int]:
     ids = _application_ids(recruitment_type)
     pending = select(func.count(Application.id)).where(Application.id.in_(ids),
-        Application.status.in_([ApplicationStatus.NEEDS_REVIEW, ApplicationStatus.EVALUATION_REVIEW]))
+        Application.status.in_([ApplicationStatus.CAPTURED, ApplicationStatus.NEEDS_REVIEW, ApplicationStatus.EVALUATION_REVIEW]))
     overdue = select(func.count(FollowUpTask.id)).where(FollowUpTask.status == FollowUpStatus.OPEN,
         FollowUpTask.due_at <= datetime.now(timezone.utc))
     if recruitment_type != "all":
@@ -1163,7 +1164,7 @@ def evaluations_page(request: Request, session: Session = Depends(get_db)):
     rows = [
         row
         for row in _application_rows(session, _recruitment_type(request))
-        if row["evaluation_id"] or row["status"] in {"captured", "parsed", "deduplicated", "evaluation_review"}
+        if row["evaluation_id"] or row["status"] in {"captured", "parsed", "deduplicated", "evaluation_review", "on_hold"}
     ]
     return _render(request, session, "evaluations.html", "evaluations", rows=rows)
 
@@ -1672,12 +1673,23 @@ def decide_application(
     application_id: int,
     status: str = Form(...),
     reason: str = Form(""),
+    manual: bool = Form(False),
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
         if status not in {"assessment_pending", "interview_pending", "on_hold", "rejected"}:
             raise ValueError("请通过当前阶段的专用操作推进，不能跳过测评、笔试或入职确认")
         current = lock_record(session, Application, application_id)
+        if manual:
+            if current.status != ApplicationStatus.CAPTURED or not session.scalar(
+                select(ImportTask.id).where(ImportTask.confirmed_application_id == current.id)
+            ):
+                raise ValueError("仅已确认入库且尚未初筛的投递可直接人工初筛，请刷新查看当前阶段")
+            if not reason.strip():
+                raise ValueError("请填写人工初筛依据")
+            reason = f"人工初筛：{reason.strip()}"
+            transition_application(session, current.id, ApplicationStatus.EVALUATION_REVIEW,
+                                   actor="HR", is_human_action=True, reason=reason)
         if current.status not in {ApplicationStatus.EVALUATION_REVIEW, ApplicationStatus.ON_HOLD}:
             raise ValueError("通用初筛决定仅用于评估审核或暂缓阶段，请使用当前阶段的专用操作")
         if status in {"assessment_pending", "interview_pending"}:
@@ -1695,7 +1707,8 @@ def decide_application(
     except (ValueError, HumanActionRequired) as exc:
         raise HTTPException(409, str(exc)) from exc
     session.commit()
-    return {"ok": True, "status": application.status.value}
+    return {"ok": True, "status": application.status.value,
+            "redirect": f"/candidates/{application.candidate_id}?application_id={application.id}#application-{application.id}"}
 
 
 @app.post("/api/applications/{application_id}/schedule")

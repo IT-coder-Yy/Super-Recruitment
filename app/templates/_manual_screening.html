@@ -1,0 +1,15 @@
+<form method="post" action="/api/applications/{{ row.id }}/decision" class="stack-sm" style="flex-basis:100%">
+  <input type="hidden" name="manual" value="true">
+  <div class="form-grid">
+    <label class="field">人工初筛
+      <select class="select" name="status" required>
+        <option value="">核对简历后选择结论</option>
+        {% if row.recruitment_type == 'internship' %}<option value="interview_pending">通过，进入面试</option>
+        {% else %}<option value="assessment_pending">通过，进入测评</option>{% endif %}
+        <option value="on_hold">暂缓</option><option value="rejected">淘汰</option>
+      </select>
+    </label>
+    <label class="field">初筛依据<input class="input" name="reason" required maxlength="500" placeholder="请记录与岗位要求相关的依据"></label>
+  </div>
+  <div class="form-actions"><button class="button button-primary" type="submit" data-confirm="确认提交本次人工初筛结论？">提交人工初筛</button></div>
+</form>

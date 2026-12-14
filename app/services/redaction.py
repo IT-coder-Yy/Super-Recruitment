@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from string import ascii_letters, digits
 from typing import Any
 
 
+# 只折叠联系方式可能用到的全角字符，保留中文标点等原文证据。
+_CONTACT_CHARS = {ord(c) + 0xFEE0: c for c in ascii_letters + digits + "@._%+-"}
 EMAIL_PATTERN = re.compile(
-    r"(?<![\w.+-])([A-Z0-9._%+-])([A-Z0-9._%+-]*)(@[A-Z0-9.-]+\.[A-Z]{2,})(?![\w.-])",
-    re.IGNORECASE,
+    r"(?<![\w.%+-])([\w.%+-])[\w.%+-]*[ \t]*@[ \t]*((?:[A-Z0-9-]+\.)+[A-Z]{2,})(?![\w-])",
+    re.IGNORECASE | re.ASCII,
 )
 PHONE_PATTERN = re.compile(
-    r"(?<!\d)(?:\+?86[-\s]?)?(1[3-9]\d)[-\s]?(\d{4})[-\s]?(\d{4})(?!\d)"
+    r"(?<!\d)(?:(?:\+?86|0086)[-\s]*)?(1[3-9]\d)[-\s\u2010-\u2014]*(\d{4})[-\s\u2010-\u2014]*(\d{4})(?!\d)"
 )
 ID_CARD_PATTERN = re.compile(
     r"(?<![0-9A-Z])(\d{6})(\d{8})(\d{3}[0-9X])(?![0-9A-Z])",
@@ -21,21 +24,24 @@ ID_CARD_PATTERN = re.compile(
 LEGACY_ID_CARD_PATTERN = re.compile(r"(?<!\d)(\d{6})(\d{5})(\d{4})(?!\d)")
 
 
+def iter_contacts(text: str) -> Iterator[tuple[str, str]]:
+    source = text.translate(_CONTACT_CHARS)
+    if "@" in source:
+        for match in EMAIL_PATTERN.finditer(source):
+            yield "email", "".join(match.group().split())
+        # QQ 邮箱等可能用纯数字账号，不能当作额外的手机号。
+        source = EMAIL_PATTERN.sub("@", source)
+    for match in PHONE_PATTERN.finditer(source):
+        yield "phone", "".join(match.groups())
+
+
 def extract_contact_info(text: str | None) -> dict[str, str | None]:
     """在本地提取联系方式，供入库使用；提取结果不会发送给在线模型。"""
-
-    source = text or ""
-    phone_match = PHONE_PATTERN.search(source)
-    email_match = EMAIL_PATTERN.search(source)
-    id_match = ID_CARD_PATTERN.search(source) or LEGACY_ID_CARD_PATTERN.search(source)
-
-    phone = None
-    if phone_match:
-        phone = "".join(phone_match.groups())
-
-    email = email_match.group(0) if email_match else None
-    id_card = id_match.group(0) if id_match else None
-    return {"phone": phone, "email": email, "id_card": id_card}
+    contacts = {}
+    for key, value in iter_contacts(text or ""):
+        contacts.setdefault(key, value)
+    id_match = ID_CARD_PATTERN.search(text or "") or LEGACY_ID_CARD_PATTERN.search(text or "")
+    return {"phone": contacts.get("phone"), "email": contacts.get("email"), "id_card": id_match.group() if id_match else None}
 
 
 def redact_text(text: str | None) -> str:
@@ -44,9 +50,10 @@ def redact_text(text: str | None) -> str:
     if not text:
         return ""
 
+    source = text.translate(_CONTACT_CHARS)
     redacted = EMAIL_PATTERN.sub(
-        lambda match: f"{match.group(1)}***{match.group(3)}",
-        text,
+        lambda match: f"{match.group(1)}***@{match.group(2)}",
+        source,
     )
     redacted = ID_CARD_PATTERN.sub(
         lambda match: f"{match.group(1)}********{match.group(3)[-4:]}",
@@ -60,7 +67,7 @@ def redact_text(text: str | None) -> str:
         lambda match: f"{match.group(1)}****{match.group(3)}",
         redacted,
     )
-    return redacted
+    return redacted if redacted != source else text
 
 
 def redact_data(value: Any) -> Any:

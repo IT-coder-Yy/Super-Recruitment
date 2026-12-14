@@ -26,12 +26,13 @@ from app.models import (
 )
 from app.schemas import ApplicationCreate, CandidateCreate, CandidateSourceCreate, JobCreate
 from app.services.candidates import find_duplicate_candidate, ingest_candidate, validate_identity
+from app.services.redaction import iter_contacts
 from copy import deepcopy
 from app.services.workflow import create_application, get_or_create_job_version, write_audit_log, lock_record
 
 
 SUPPORTED_EXTENSIONS = {"txt", "md", "pdf", "docx"}
-PARSER_VERSION = "local-rule-2.1"
+PARSER_VERSION = "local-rule-2.2"
 
 
 @dataclass(frozen=True)
@@ -496,11 +497,16 @@ def extract_text_from_file(path: Path, file_type: str) -> str:
         document = Document(str(path))
         from docx.table import Table
         parts = []
-        for block in document.iter_inner_content():
-            if isinstance(block, Table):
-                parts.extend("\t".join(cell.text for cell in row.cells) for row in block.rows)
-            else:
-                parts.append(block.text)
+        containers = [document]
+        if document.sections:
+            section = document.sections[0]
+            containers.insert(0, section.first_page_header if section.different_first_page_header_footer else section.header)
+        for container in containers:
+            for block in container.iter_inner_content():
+                if isinstance(block, Table):
+                    parts.extend("\t".join(cell.text for cell in row.cells) for row in block.rows)
+                else:
+                    parts.append(block.text)
         return "\n".join(parts).strip()
     raise ValueError("不支持的文件类型")
 
@@ -511,13 +517,12 @@ def build_rule_parse(
     job_title: str | None = None,
     jd_text: str | None = None,
 ) -> dict[str, Any]:
-    phone = _first_match(raw_text, r"(?<!\d)(?:\+?86[-\s]?)?1[3-9]\d{9}(?!\d)")
-    email = _first_match(raw_text, r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
-    name = _labeled_value(raw_text, ("姓名", "候选人", "Name"))
-    if not name:
-        name = _guess_name(raw_text)
+    identity, warnings = _resume_identity(raw_text)
+    name, phone, email = (identity.get(key) for key in ("name", "phone", "email"))
     skills = _extract_known_skills(raw_text)
-    education = _section_lines(raw_text, ("教育", "学历", "大学", "学院", "本科", "硕士", "博士"), limit=4)
+    education = _experience_lines(raw_text, ("教育", "教育背景", "教育经历", "学历", "Education"), limit=4)
+    if not education:
+        education = _section_lines(raw_text, ("大学", "学院", "本科", "硕士", "博士"), limit=4)
     projects = _experience_lines(raw_text, ("项目", "项目经历", "项目经验", "Project", "Projects"), limit=6)
     internships = _experience_lines(raw_text, ("实习", "实习经历", "Internship", "Internships"), limit=4)
     works = _experience_lines(raw_text, ("工作", "工作经历", "任职", "Work Experience"), limit=4)
@@ -569,7 +574,7 @@ def build_rule_parse(
         "quality": {
             "confidence": round(confidence, 2),
             "missing_fields": missing,
-            "warnings": ["本地规则仅提取明确标签与肯定技能；未识别或有歧义的经历保留在原文，入库前请人工确认"],
+            "warnings": warnings + ["本地规则仅提取明确标签与肯定技能；未识别或有歧义的经历保留在原文，入库前请人工确认"],
         },
     }
 
@@ -657,12 +662,14 @@ def _duplicate_preview(candidate: Candidate | None) -> dict[str, Any]:
 
 
 def _read_text(path: Path) -> str:
-    for encoding in ("utf-8-sig", "utf-8", "gb18030"):
+    data = path.read_bytes()
+    encodings = ("utf-16",) if data.startswith((b"\xff\xfe", b"\xfe\xff")) else ("utf-8-sig", "gb18030")
+    for encoding in encodings:
         try:
-            return path.read_text(encoding=encoding).strip()
+            return data.decode(encoding).replace("\r\n", "\n").replace("\r", "\n").strip()
         except UnicodeDecodeError:
             continue
-    return path.read_text(encoding="utf-8", errors="ignore").strip()
+    raise ValueError("无法识别文本编码，请另存为 UTF-8 后重新上传")
 
 
 def _extension(filename: str) -> str:
@@ -676,9 +683,35 @@ def _clean(value: Any, *, limit: int) -> str | None:
     return text[:limit] if text else None
 
 
-def _first_match(text: str, pattern: str) -> str | None:
-    match = re.search(pattern, text, re.IGNORECASE)
-    return match.group(0).strip() if match else None
+def _resume_identity(text: str) -> tuple[dict[str, str], list[str]]:
+    labels = {"name": "姓名", "phone": "手机号", "email": "邮箱"}
+    identity, conflicts = {}, set()
+    for raw in text.splitlines():
+        # 每行独立取值，空姓名不能吞掉下一行；不要使用证明人、紧急联系人的资料。
+        line = raw.replace("**", "").strip(" #•-")
+        reference = re.search(r"紧急联系人|推荐人|证明人|紧急电话|Emergency Contact", line, re.I)
+        if reference:
+            if reference.start() == 0 and (identity or not line[reference.end():].strip(":： \t")):
+                break
+            line = line[:reference.start()]
+        fields = list(iter_contacts(line))
+        match = re.search(r"(?:^|[\s|｜,，;；])(?:(?:候选人)?姓\s*名|候选人|Name) *(?:[:：|｜\t]| )\s*", line, re.I)
+        if match:
+            value = re.split(
+                r"[\t|｜,，;；（(]|\s{2,}|\s(?=[+＋\d]|[男女](?:\s|$)|\S+[@＠]|\w{1,12}[:：])"
+                r"|性别|年\s*龄|学历|电话|手机|联系|邮箱|电子邮件|\b(?:email|phone|tel)\b",
+                line[match.end():], 1, re.I,
+            )[0].strip()
+            if (value not in {"未填写", "未知", "待补充", "无", "简历", "姓名"} and re.fullmatch(r"[\w·.' -]{1,60}", value)
+                    and any(c.isalpha() for c in value)):
+                fields.append(("name", value))
+        for key, value in fields:
+            if identity.setdefault(key, value) != value:
+                conflicts.add(labels[key])
+    if "name" not in identity and (name := _guess_name(text)):
+        identity["name"] = name
+    warnings = [f"识别到多个{label}，已保留第一项，请核对" for label in sorted(conflicts)]
+    return identity, warnings
 
 
 def _labeled_value(text: str, labels: tuple[str, ...]) -> str | None:
@@ -691,9 +724,13 @@ def _labeled_value(text: str, labels: tuple[str, ...]) -> str | None:
 
 
 def _guess_name(text: str) -> str | None:
-    # 仅把首个非空行的简单姓名作为待人工核对的猜测，不从项目标题造姓名。
-    first = next((line.strip() for line in text.splitlines() if line.strip()), "")
-    if re.fullmatch(r"[\u4e00-\u9fff]{2,5}", first) and not re.search(r"姓名|电话|手机|邮箱|简历|项目|技能|教育|个人|信息", first):
+    # 简历标题也可能是 Markdown 的「# 姓名 - 岗位」。
+    headings = (line.strip(" \t#*") for line in text.splitlines())
+    first = next((line for line in headings if line not in {"", "简历", "个人简历", "求职简历"}), "")
+    first = re.split(r"[-—|｜/,，]|\s(?=[+＋\d]|\S+[@＠])", first, 1)[0].strip()
+    if re.fullmatch(r"[\u4e00-\u9fff]{2,5}", first) and not re.search(
+        r"姓名|电话|手机|邮箱|简历|项目|技能|教育|个人|信息|求职|意向|经历|经验|评价|资料|工程师|实习|开发|联系人|推荐人|证明人", first
+    ):
         return first
     return None
 
@@ -711,10 +748,13 @@ def _extract_known_skills(text: str) -> list[str]:
         "Django",
         "Flask",
         "Spring Boot",
+        "REST API",
         "pytest",
         "JUnit",
         "Playwright",
+        "接口测试",
         "SQL",
+        "SQLAlchemy",
         "MySQL",
         "PostgreSQL",
         "SQLite",
@@ -731,13 +771,16 @@ def _extract_known_skills(text: str) -> list[str]:
         "RAG",
         "LLM",
         "LangChain",
+        "Prompt Engineering",
         "自然语言处理",
         "向量检索",
         "Agent",
         "数据分析",
+        "数据清洗",
+        "Pandas",
         "Excel",
     ]
-    positive = "\n".join(_positive_fragments(text))
+    positive = "\n".join(_positive_fragments(text, for_skills=True))
     return [skill for skill in skills if _contains_term(positive, skill)]
 
 
@@ -745,10 +788,22 @@ def _contains_term(text: str, term: str) -> bool:
     return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?:\d+(?:\.\d+)*)?(?![A-Za-z0-9_])", text, re.IGNORECASE))
 
 
-def _positive_fragments(text: str) -> list[str]:
+def _positive_fragments(text: str, *, for_skills: bool = False) -> list[str]:
     # shortcut: 仅处理明确否定、意向和他人归属；复杂语义保留原文交HR核对。
     result = []
+    intent_section = False
     for line in text.splitlines():
+        if for_skills:
+            # 求职意向中的技术名不是技能自述，但此处的到岗天数仍可供意向校验使用。
+            heading = line.strip(" #*\t")
+            if heading in {"意向", "求职意向", "应聘岗位"}:
+                intent_section = True
+            elif re.match(r"^(?:#{1,3}\s|[\w /]{1,24}[:：\t])", line) or heading.endswith(("经历", "技能", "教育背景")):
+                intent_section = False
+            if intent_section or re.match(r"^#\s+\S.*\s[-—|｜]", line) or re.match(
+                r"(?:求职意向|应聘岗位|邮箱|电子邮件)\s*[:：\t]", heading
+            ):
+                continue
         if re.match(r"\s*(?:声明|意向|求职|应聘|岗位|职位|目标|计划)\s*[:：\t]", line):
             continue
         for fragment in re.split(r"[，,；;。!?！？\n]|但是|但|然而|\bbut\b", line, flags=re.IGNORECASE):
@@ -764,12 +819,15 @@ def _experience_lines(text: str, labels: tuple[str, ...], *, limit: int) -> list
     result: list[str] = []
     in_section = False
     for raw in text.splitlines():
-        line = raw.strip(" \t-•#")
+        line = raw.lstrip(" \t-•#*").rstrip(" \t*")
         match = re.match(rf"^(?:{label})(?:\s*[:：\t]\s*(.*)|\s*)$", line, re.IGNORECASE)
         if match:
             content = (match.group(1) or "").strip()
             in_section = not content
-        elif re.match(r"^[\w /]{1,24}[:：\t]", line) or re.fullmatch(r".*(?:经历|经验|技能|教育|意向)", line):
+        elif in_section and re.match(r"^(?:项目名称|项目描述|项目职责|工作内容|岗位职责|主要职责|学校|专业|主修课程)[:：\t]", line):
+            content = line
+        elif (re.match(r"^#{1,2}\s", raw) or re.match(r"^[\w /]{1,24}[:：\t]", line)
+              or re.fullmatch(r".*(?:经历|经验|技能|教育|教育背景|意向|自我评价|个人优势|沟通摘要)", line)):
             in_section = False
             continue
         elif in_section:

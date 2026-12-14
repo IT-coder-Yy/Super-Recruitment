@@ -1288,7 +1288,7 @@ def save_wecom_settings_page(
         after_data={"wecom_webhook_configured": bool(webhook_url.strip())},
     )
     session.commit()
-    return RedirectResponse("/settings?wecom_saved=1#wecom", status_code=303)
+    return RedirectResponse("/settings?section=wecom&wecom_saved=1", status_code=303)
 
 
 @app.post("/api/settings/smtp")
@@ -1314,7 +1314,7 @@ def save_smtp_settings_api(
         after_data={"smtp_configured": bool(smtp_host.strip()), "smtp_password_configured": bool(smtp_settings(request.state.current_user["id"])["SMTP_PASSWORD"])},
     )
     session.commit()
-    return {"ok": True, "message": "我的邮箱配置已保存，尚未验证连接或收件。", "redirect": "/settings?smtp_saved=1#mail"}
+    return {"ok": True, "message": "我的邮箱配置已保存，尚未验证连接或收件。", "redirect": "/settings?section=mail&smtp_saved=1#mail"}
 
 
 @app.post("/api/settings/smtp/reset")
@@ -1324,7 +1324,7 @@ def reset_smtp_settings_api(request: Request, session: Session = Depends(get_db)
     write_audit_log(session, actor="HR", action="settings.smtp_reset", entity_type="user", entity_id=user_id,
                     after_data={"smtp_source": "default"})
     session.commit()
-    return {"ok": True, "message": "已清除我的邮箱配置，后续使用部署默认配置。", "redirect": "/settings#mail"}
+    return {"ok": True, "message": "已清除我的邮箱配置，后续使用部署默认配置。", "redirect": "/settings?section=mail"}
 
 
 @app.get("/api/settings/llm")

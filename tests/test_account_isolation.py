@@ -158,6 +158,31 @@ def test_purge_legacy_import_preserves_later_reuse_of_candidate_id(secure_env):
         assert not db.get(ImportTask, tid) and not file.exists()
 
 
+def test_settings_render_one_permitted_section_at_a_time(secure_env):
+    admin, hr, headers, *_ = secure_env
+    sections = ["model", "wecom", "mail", "meeting", "collectors", "security"]
+
+    def check(page, expected):
+        assert page.status_code == 200
+        assert re.findall(r'<section [^>]*class="[^"]*settings-section[^"]*" id="(\w+)"', page.text) == [expected]
+        assert f'href="/settings?section={expected}" aria-current="page"' in page.text
+
+    check(admin.get("/settings"), "model")
+    for section in sections:
+        check(admin.get(f"/settings?section={section}"), section)
+    for section in sections[2:]:
+        check(hr.get(f"/settings?section={section}"), section)
+    for path in ("/settings", "/settings?section=model", "/settings?section=wecom", "/settings?section=unknown"):
+        page = hr.get(path)
+        check(page, "mail")
+        assert 'name="api_key"' not in page.text and 'name="webhook_url"' not in page.text
+        assert 'href="/settings?section=model"' not in page.text
+        assert 'href="/settings?section=wecom"' not in page.text
+    saved = admin.post("/settings/wecom", data={"csrf_token": headers["X-CSRF-Token"], "webhook_url": ""})
+    check(saved, "wecom")
+    assert "企业微信配置已保存" in saved.text
+
+
 def test_paged_candidates_and_workbench_use_bounded_queries(secure_env):
     from sqlalchemy import event
     from app.models import JobVersion

@@ -7,7 +7,7 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.adapters.tencent_meeting import MeetingError, TencentMeetingAdapter, verified_meeting
+from app.adapters.tencent_meeting import MeetingError, MeetingQuotaError, TencentMeetingAdapter, verified_meeting
 from app.models import ApplicationStatus, Interview, InterviewSlot, InterviewSlotStatus, InterviewStatus
 from app.services.scheduling import DEFAULT_BUFFER_MINUTES, intervals_conflict
 from app.services.workflow import lock_record, transition_application, write_audit_log
@@ -102,6 +102,8 @@ def create_real_booking(session: Session, interview: Interview, slot: InterviewS
         if (interview.meeting_request or {}).get("attempt_id") == attempt and interview.meeting_status in CREATION_PENDING:
             certain_failure = isinstance(exc, MeetingError) and not exc.uncertain
             interview.meeting_status = "real_failed" if certain_failure else "real_unknown"
+            if isinstance(exc, MeetingQuotaError):
+                interview.meeting_request = {**snapshot, "quota_exhausted": True}
             _audit(session, interview, "failed" if certain_failure else "unknown", error_type=type(exc).__name__)
             session.commit()
         raise MeetingError("建会未确认，请联系 HR 查看建会记录并核实结果") from None

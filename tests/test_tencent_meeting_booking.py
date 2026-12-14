@@ -52,6 +52,18 @@ def wire(monkeypatch):
     return calls, responses
 
 
+def test_quota_refusal_is_visible_to_hr_without_exposing_response(env, wire):
+    calls, responses = wire
+    body = json.dumps({"error_info": {"error_code": 500246, "description": "private-details"}})
+    content = json.dumps({"_meta": {}, "data": {"status_code": 400, "body": body}})
+    responses.append(httpx.Response(200, json={"result": {"content": [{"text": content}]}}))
+    _, booking = invite(env)
+    assert confirm(env, booking).status_code == 503
+    page = env[0].get("/interviews").text
+    assert "调用次数已达上限" in page and "private-details" not in page
+    assert len(calls) == 1
+
+
 def invite(env):
     client, headers, factory = env
     with factory() as session:
@@ -65,9 +77,17 @@ def confirm(env, booking):
     return env[0].post(booking["booking_url"] + "/confirm", data={"slot_id": booking["slots"][0]["id"]})
 
 
-def test_real_booking_success_single_create_and_no_notifications(env, wire):
+@pytest.mark.parametrize("nested", [False, True])
+def test_real_booking_success_single_create_and_no_notifications(env, wire, nested):
     client, headers, factory = env
-    calls, _ = wire
+    calls, responses = wire
+    if nested:
+        def wrapped_reply(params):
+            envelope = reply(params["arguments"])
+            content = envelope["result"]["content"][0]
+            content["text"] = json.dumps({"_meta": {"hints": []}, "data": json.loads(content["text"])})
+            return httpx.Response(200, json=envelope)
+        responses.append(wrapped_reply)
     record, booking = invite(env)
     response = confirm(env, booking)
     assert response.status_code == 200, response.text

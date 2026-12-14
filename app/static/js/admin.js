@@ -178,11 +178,13 @@
     });
   });
 
+  const pendingEdits = new WeakMap();
   document.querySelectorAll("form[action^='/api/']").forEach((form) => {
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       const submitButton = form.querySelector('[type="submit"]');
       if (form.dataset.submitting === "true") return;
+      const submittedRevision = pendingEdits.get(form);
       form.dataset.submitting = "true";
       form.setAttribute("aria-busy", "true");
       const originalText = submitButton?.textContent;
@@ -224,6 +226,7 @@
           return;
         }
 
+        if (data.ok && pendingEdits.get(form) === submittedRevision) pendingEdits.delete(form);
         window.AdminUI.showToast(
           "操作成功",
           data.message || data.detail || "操作已完成。",
@@ -262,11 +265,13 @@
   });
 
   document.querySelectorAll("form[data-unsaved-warning]").forEach((form) => {
-    let dirty = false;
-    form.addEventListener("input", () => { dirty = true; });
-    form.addEventListener("submit", () => { dirty = false; });
+    let revision = 0;
+    form.addEventListener("input", () => pendingEdits.set(form, ++revision));
+    form.addEventListener("submit", (event) => {
+      if (!event.defaultPrevented) pendingEdits.delete(form);
+    });
     window.addEventListener("beforeunload", (event) => {
-      if (!dirty) return;
+      if (!pendingEdits.has(form)) return;
       event.preventDefault();
       event.returnValue = "";
     });

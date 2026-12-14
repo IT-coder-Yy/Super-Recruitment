@@ -54,7 +54,7 @@
 
       <section class="tab-panel is-active" data-tab-panel="terms">
         {% if selected_offer.status.value in ['draft','pending_approval','approved'] %}
-        <form method="post" action="/api/offers/{{ selected_offer.id }}/terms" class="form-grid">
+        <form method="post" action="/api/offers/{{ selected_offer.id }}/terms" class="form-grid" data-unsaved-warning>
           <input type="hidden" name="version" value="{{ (selected_offer.terms or {}).get('revision',0) }}">
           {% for key,label in [('company_name','公司'),('job_title','岗位'),('office_location','办公地址'),('report_location','报到地址')] %}
           <label class="field">{{ label }}<input class="input" name="{{ key }}" value="{{ selected_offer[key] or '' }}" required></label>{% endfor %}
@@ -63,7 +63,7 @@
           <label class="field">有效期（UTC）<input class="input" name="expires_at" type="datetime-local" value="{{ selected_offer.expires_at.strftime('%Y-%m-%dT%H:%M') if selected_offer.expires_at else '' }}" required></label>
           <button class="button button-primary" type="submit">保存并提交审批</button>
         </form>
-        {% if current_user.can_approve_offers and selected_offer.status.value in ['pending_approval','approved'] %}<form method="post" action="/api/offers/{{ selected_offer.id }}/return" class="inline-form"><input type="hidden" name="version" value="{{ (selected_offer.terms or {}).get('revision',0) }}"><label class="field">退回原因<input class="input" name="reason" required></label><button class="button" type="submit">退回修改</button></form>{% endif %}
+        {% if current_user.can_approve_offers and selected_offer.status.value in ['pending_approval','approved'] %}<form method="post" action="/api/offers/{{ selected_offer.id }}/return" class="inline-form" data-unsaved-warning><input type="hidden" name="version" value="{{ (selected_offer.terms or {}).get('revision',0) }}"><label class="field">退回原因<input class="input" name="reason" required></label><button class="button" type="submit">退回修改</button></form>{% endif %}
         {% endif %}
         <div class="info-grid offer-info-grid">
           <div class="info-item"><span>候选人</span><strong>{{ selected_offer.candidate_name }}</strong></div>

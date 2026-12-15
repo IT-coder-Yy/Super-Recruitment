@@ -64,6 +64,27 @@ def test_quota_refusal_is_visible_to_hr_without_exposing_response(env, wire):
     assert len(calls) == 1
 
 
+def test_cancel_quota_refusal_keeps_the_confirmed_meeting(env, wire):
+    client, headers, factory = env
+    calls, responses = wire
+    _, booking = invite(env)
+    assert confirm(env, booking).status_code == 200
+    with factory() as session:
+        interview = session.get(Interview, booking["interview_id"])
+        revision = interview.meeting_request["attempt_id"]
+    body = {"error_info": {"error_code": 500246, "description": "private-details"}}
+    content = json.dumps({"data": {"status_code": 400, "body": body}})
+    responses.append(httpx.Response(200, json={"result": {"content": [{"text": content}]}}))
+    path = f"/api/interviews/{interview.id}/meeting/change"
+    data = {"action": "cancel", "revision": revision, "reason": "双方同意取消"}
+    response = client.post(path, headers=headers, data=data)
+    assert response.status_code == 503 and "额度" in response.text and "private-details" not in response.text
+    assert client.post(path, headers=headers, data=data).status_code == 409
+    with factory() as session:
+        assert session.get(Interview, interview.id).meeting_status == "real_created"
+    assert len(calls) == 2
+
+
 def invite(env):
     client, headers, factory = env
     with factory() as session:

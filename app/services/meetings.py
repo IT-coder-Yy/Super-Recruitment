@@ -275,6 +275,8 @@ def change_booking(session: Session, interview_id: int, *, action: str, revision
                 interview.meeting_request = current
             _audit(session, interview, f"{action}_failed" if definite else f"{action}_unknown", error_type=type(exc).__name__)
             session.commit()
+        if not accepted and isinstance(exc, MeetingQuotaError):
+            raise
         raise MeetingError("会议变更未完成，请刷新查看；待核实状态不会自动重发") from None
     return _complete_change(session, interview_id, change, result)
 

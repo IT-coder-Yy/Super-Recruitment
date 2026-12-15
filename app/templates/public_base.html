@@ -27,7 +27,16 @@
       </div>
     </details>
   </header>
-  {% block content %}{% endblock %}
+  {% block content %}
+  <main id="main-content" class="public-content">
+    <article class="public-document">
+      <header class="public-document-header"><h1>暂时无法办理</h1></header>
+      <div class="public-document-body" role="alert" tabindex="-1" data-error-summary>
+        <p>{{ error }}</p><p>请重新打开最新的链接，如仍有问题请联系招聘负责人。</p>
+      </div>
+    </article>
+  </main>
+  {% endblock %}
   <script>
     (() => {
       document.querySelectorAll('[data-toggle-password]').forEach(button => {

@@ -39,6 +39,7 @@
         {{ nav_item('notifications', '/notifications', 'inbox', '通知与同步', notification_count|default(0)) }}
         {{ nav_item('follow_ups', '/follow-ups', 'clock', '跟进中心', overdue_count|default(0)) }}
         <p class="nav-label">招聘</p>
+        {{ nav_item('jobs', '/jobs', 'board', '岗位管理') }}
         {{ nav_item('candidates', '/candidates', 'users', '候选人') }}
         {{ nav_item('evaluations', '/evaluations', 'file', '评估复核', pending_evaluations|default(0)) }}
         {% if recruitment_type != 'internship' %}{{ nav_item('exams', '/exams', 'checklist', '测评与笔试') }}{% endif %}
@@ -80,7 +81,7 @@
       </header>
       <main class="page-content" id="main-content" tabindex="-1">
         <div class="page-heading"><h1>{% block page_title %}招聘工作台{% endblock %}</h1><p>{% block page_subtitle %}{% endblock %}</p></div>
-        {% if active_page in ['workbench','dashboard','candidates','evaluations','interviews','offers','onboarding','follow_ups','exams'] %}
+        {% if active_page in ['workbench','dashboard','jobs','candidates','evaluations','interviews','offers','onboarding','follow_ups','exams'] %}
         <form class="toolbar" method="get" action="{{ request.url.path }}" aria-label="招聘类型筛选" autocomplete="off">
           {% if active_page == 'dashboard' and calendar is defined %}<input type="hidden" name="calendar_month" value="{{ calendar.month }}"><input type="hidden" name="calendar_date" value="{{ calendar.selected_date }}">{% endif %}
           <label for="recruitment-type">招聘类型</label>

@@ -9,8 +9,10 @@ import secrets
 import re
 import time
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -42,6 +44,7 @@ reload_env(override=False)
 SESSION_SECRET = session_secret()
 
 from app.adapters.tencent_meeting import MeetingError, TencentMeetingAdapter
+from app.api.jobs import jobs_router
 from app.services import meetings
 from app.services.privacy import expire_purged_audits, finish_file_removals, purge_candidate, purge_orphan_import, queue_upload_removals
 from app.ai.service import AIService
@@ -65,6 +68,7 @@ from app.models import (
     InterviewSlotStatus,
     InterviewStatus,
     ImportTask,
+    ImportTaskStatus,
     Job,
     LoginSession,
     Notification,
@@ -96,6 +100,9 @@ from app.services.imports import (
 from app.services.offers import (
     authorize_handover_resend,
     approve_offer,
+    beijing_time,
+    issue_offer_link,
+    offer_expired,
     offer_reply_status,
     save_offer_terms,
     return_offer,
@@ -152,12 +159,6 @@ async def lifespan(application):
         scheduler.shutdown(wait=True)
 
 
-def beijing_time(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(ZoneInfo("Asia/Shanghai"))
-
-
 app = FastAPI(
     lifespan=lifespan,
     title="AI 招聘自动化",
@@ -169,6 +170,7 @@ app.mount("/static", StaticFiles(directory=ROOT_DIR / "app" / "static"), name="s
 templates = Jinja2Templates(directory=ROOT_DIR / "app" / "templates")
 templates.env.filters["appointment_time"] = appointment_time
 templates.env.filters["beijing_time"] = beijing_time
+templates.env.tests["local_link"] = lambda url: urlsplit(url).hostname in {"localhost", "127.0.0.1", "::1"}
 
 PUBLIC_EXACT_PATHS = {"/health", "/login", "/register", "/favicon.ico"}
 PUBLIC_PATH_PREFIXES = ("/static/", "/schedule/", "/offer/")
@@ -182,7 +184,7 @@ LOGIN_MAX_FAILURES = 5
 
 STATUS_LABELS = {
     "assessment_pending": "待测评", "written_pending": "待笔试", "onboarding_withdrawn": "放弃入职",
-    "captured": "已采集",
+    "captured": "待初筛",
     "parsing": "解析中",
     "needs_review": "待人工确认",
     "parsed": "已解析",
@@ -260,6 +262,15 @@ async def account_access_denied(request, exc):
     return JSONResponse({"detail": str(exc)}, status_code=403)
 
 
+@app.exception_handler(HTTPException)
+async def candidate_link_error(request: Request, exc: HTTPException):
+    if request.url.path.startswith(("/schedule/", "/offer/")) and "text/html" in request.headers.get("accept", ""):
+        message = "在线会议未能确认，请联系招聘负责人核实预约结果。" if exc.status_code == 503 else exc.detail
+        return templates.TemplateResponse(request=request, name="public_base.html",
+            context={"error": message}, status_code=exc.status_code)
+    return await http_exception_handler(request, exc)
+
+
 def _public_account(path: str) -> int:
     parts = path.split("/")
     model, field = (Interview, Interview.booking_token) if parts[1] == "schedule" else (Offer, Offer.candidate_token)
@@ -271,7 +282,7 @@ def _public_account(path: str) -> int:
 
 def _foreign_resource(request: Request, user_id: int) -> bool:
     """直接访问其他账号的 ID 返回 403；列表和关联查询由账号范围统一过滤。"""
-    models = {"candidates": Candidate, "applications": Application, "interviews": Interview,
+    models = {"jobs": Job, "candidates": Candidate, "applications": Application, "interviews": Interview,
               "offers": Offer, "onboarding": OnboardingTask, "follow-ups": FollowUpTask,
               "notifications": Notification, "import/tasks": ImportTask, "exams/resources": ExamResource}
     match = re.match(r"^/(?:api/)?(" + "|".join(models) + r")/(\d+)(?:/|$)", request.url.path)
@@ -312,9 +323,14 @@ async def require_authentication(request: Request, call_next):
             return Response("CSRF 校验失败，请刷新页面后重试", status_code=403)
 
     if path in PUBLIC_EXACT_PATHS or path.startswith(PUBLIC_PATH_PREFIXES):
-        owner = _public_account(path) if path.startswith(("/schedule/", "/offer/")) else 0
+        candidate_link = path.startswith(("/schedule/", "/offer/"))
+        owner = _public_account(path) if candidate_link else 0
         with account_scope(owner):
-            return await call_next(request)
+            response = await call_next(request)
+            if candidate_link:
+                response.headers["Cache-Control"] = "no-store"
+                response.headers["Referrer-Policy"] = "no-referrer"
+            return response
 
     user_id = request.session.get("user_id")
     user = None
@@ -403,14 +419,26 @@ def _latest(items: list[Any]) -> Any | None:
     return max(items, key=lambda item: (item.created_at, item.id), default=None)
 
 
-def _application_row(application: Application) -> dict[str, Any]:
+def _manual_screening_ids():
+    return (select(Application.id).join(ImportTask, ImportTask.confirmed_application_id == Application.id)
+            .where(Application.status == ApplicationStatus.CAPTURED, ImportTask.status == ImportTaskStatus.CONFIRMED))
+
+
+def _candidate_rows(session, candidate):
+    eligible = set(session.scalars(_manual_screening_ids().where(Application.candidate_id == candidate.id)))
+    return [_application_row(item, item.id in eligible) for item in candidate.applications]
+
+
+def _application_row(application: Application, can_screen_manually: bool) -> dict[str, Any]:
     evaluation = _latest(application.evaluations)
     attempt = max(application.evaluation_attempts, key=lambda a: a.id) if application.evaluation_attempts else None
     interview = max(application.interviews, key=lambda item: item.round) if application.interviews else None
-    return _summary_row(application, evaluation, attempt, interview)
+    row = _summary_row(application, evaluation, attempt, interview, can_screen_manually)
+    row["offer_id"] = max((item.id for item in application.offers), default=None)
+    return row
 
 
-def _summary_row(application, evaluation, attempt, interview) -> dict[str, Any]:
+def _summary_row(application, evaluation, attempt, interview, can_screen_manually=False) -> dict[str, Any]:
     return {
         "id": application.id,
         "candidate_id": application.candidate_id,
@@ -426,6 +454,7 @@ def _summary_row(application, evaluation, attempt, interview) -> dict[str, Any]:
         "channel": application.channel or "未知",
         "score": evaluation.total_score if evaluation else None,
         "evaluation_id": evaluation.id if evaluation else None,
+        "can_screen_manually": can_screen_manually,
         "evaluation_stale": (evaluation.is_stale or evaluation.evaluation_version != EVALUATION_VERSION) if evaluation else False,
         "evaluation_version": evaluation.evaluation_version if evaluation else None,
         "evaluation_attempt": {"id": attempt.id, "status": attempt.status, "error": attempt.error} if attempt else None,
@@ -458,6 +487,7 @@ def _applications_query(ids):
 
 def _application_rows(session: Session, recruitment_type: str = "all", *, ids=None) -> list[dict[str, Any]]:
     query = _applications_query(_application_ids(recruitment_type) if ids is None else ids)
+    query = query.add_columns(Application.id.in_(_manual_screening_ids()))
     return [_summary_row(*row) for row in session.execute(query)]
 
 
@@ -545,7 +575,8 @@ def _candidate_profile(candidate: Candidate) -> dict[str, Any]:
         "work_experience": work_experience,
         "chat_summary": chat_summary,
         "availability": availability or "待人工确认",
-        "missing_fields": missing_fields or [],
+        "missing_fields": [{"candidate.name": "姓名", "candidate.phone": "手机", "candidate.email": "邮箱",
+                            "candidate.skills": "技能", "job.title": "岗位名称"}.get(key, key) for key in missing_fields or []],
         "warnings": warnings or [],
         "note": note or "",
     }
@@ -607,7 +638,7 @@ def _profile_experiences(value: Any) -> list[dict[str, str]]:
 def _navigation_counts(session: Session, recruitment_type: str) -> dict[str, int]:
     ids = _application_ids(recruitment_type)
     pending = select(func.count(Application.id)).where(Application.id.in_(ids),
-        Application.status.in_([ApplicationStatus.NEEDS_REVIEW, ApplicationStatus.EVALUATION_REVIEW]))
+        Application.status.in_([ApplicationStatus.CAPTURED, ApplicationStatus.NEEDS_REVIEW, ApplicationStatus.EVALUATION_REVIEW]))
     overdue = select(func.count(FollowUpTask.id)).where(FollowUpTask.status == FollowUpStatus.OPEN,
         FollowUpTask.due_at <= datetime.now(timezone.utc))
     if recruitment_type != "all":
@@ -708,6 +739,9 @@ def _offer_detail(session: Session, offer: Offer | None) -> dict[str, Any] | Non
     )
     return {
         "pending_terms": pending_terms,
+        "can_record_signature": offer.status == OfferStatus.ACCEPTED and offer.application.status in {
+            ApplicationStatus.ONBOARDING, ApplicationStatus.JOINED},
+        "reply_url": public_url(f"/offer/{offer.candidate_token}") if offer.candidate_token and offer_reply_status(session, offer) == OfferStatus.SENT else None,
         "approval_summary": approval_summary,
         "email_draft": offer.content,
         "notifications": notifications,
@@ -750,6 +784,8 @@ def _base_context(
         "recruitment_type": recruitment_type,
         "recruitment_types": RECRUITMENT_TYPES,
         "active_page": active_page,
+        "ai_enabled": llm_provider() != "disabled",
+        "meeting_configured": get_setting("MEETING_PROVIDER") == "tencent_mcp" and bool(get_setting("TENCENT_MEETING_TOKEN")),
         "pending_evaluations": summary["pending_review"],
         "overdue_count": summary["overdue"],
         "notification_count": summary["overdue"] + summary["notification_failed"],
@@ -773,6 +809,9 @@ def _render(
     merged = _base_context(request, session, active_page, context.get("summary"))
     merged.update(context)
     return templates.TemplateResponse(request=request, name=template, context=merged)
+
+
+app.include_router(jobs_router(_render, _recruitment_type))
 
 
 @app.get("/login")
@@ -966,7 +1005,7 @@ def candidate_detail(
     candidate = session.get(Candidate, candidate_id)
     if candidate is None:
         raise HTTPException(404, "候选人不存在")
-    rows = [_application_row(item) for item in candidate.applications]
+    rows = _candidate_rows(session, candidate)
     profile = _candidate_profile(candidate)
     selected = next((a for a in candidate.applications if str(a.id) == request.query_params.get("application_id")), None)
     kind = request.query_params.get("exam_receipt")
@@ -1119,7 +1158,10 @@ def _purge_response(session: Session, filenames: set[str], redirect: str):
 
 
 @app.get("/import")
-def import_page(request: Request, page: int = Query(1, ge=1, le=2_147_483_647), session: Session = Depends(get_db)):
+def import_page(request: Request, job_id: int | None = None, page: int = Query(1, ge=1, le=2_147_483_647),
+                session: Session = Depends(get_db)):
+    if job_id is not None and session.get(Job, job_id) is None:
+        raise HTTPException(404, "所选岗位不存在")
     tasks = import_task_rows(session, limit=51, offset=(page - 1) * 50)
     return _render(
         request,
@@ -1127,6 +1169,7 @@ def import_page(request: Request, page: int = Query(1, ge=1, le=2_147_483_647), 
         "import.html",
         "import",
         import_tasks=tasks[:50], page=page, has_next=len(tasks) > 50,
+        selected_job_id=job_id,
         jobs=session.scalars(select(Job).order_by(Job.id)).all(),
     )
 
@@ -1136,7 +1179,7 @@ def evaluations_page(request: Request, session: Session = Depends(get_db)):
     rows = [
         row
         for row in _application_rows(session, _recruitment_type(request))
-        if row["evaluation_id"] or row["status"] in {"captured", "parsed", "deduplicated", "evaluation_review"}
+        if row["evaluation_id"] or row["status"] in {"captured", "parsed", "deduplicated", "evaluation_review", "on_hold"}
     ]
     return _render(request, session, "evaluations.html", "evaluations", rows=rows)
 
@@ -1146,9 +1189,8 @@ def interviews_page(request: Request, session: Session = Depends(get_db)):
     interviews = session.scalars(
         select(Interview).where(Interview.application_id.in_(_application_ids(_recruitment_type(request)))).order_by(desc(Interview.created_at))
     ).unique().all()
-    base_url = str(request.base_url).rstrip("/")
     booking_urls = {
-        item.id: f"{base_url}/schedule/{item.booking_token}"
+        item.id: public_url(f"/schedule/{item.booking_token}")
         for item in interviews
         if item.booking_token
     }
@@ -1177,6 +1219,7 @@ def offers_page(
         "offers.html",
         "offers",
         offers=offers,
+        expired_offer_ids={item.id for item in [*offers, selected_offer] if item and offer_expired(item)},
         selected_offer=selected_offer,
         offer_detail=_offer_detail(session, selected_offer) if selected_offer else None,
     )
@@ -1464,7 +1507,10 @@ def get_import_task(task_id: int, session: Session = Depends(get_db)) -> dict[st
     task = session.get(ImportTask, task_id)
     if task is None:
         raise HTTPException(404, "导入任务不存在")
-    return serialize_import_task(task)
+    payload = serialize_import_task(task)
+    if task.confirmed_application_id:
+        payload["candidate_id"] = session.scalar(select(Application.candidate_id).where(Application.id == task.confirmed_application_id))
+    return payload
 
 
 @app.post("/api/import/tasks/{task_id}/parse")
@@ -1539,7 +1585,7 @@ def confirm_import_task_api(
             "application_id": application.id,
             "evaluation": evaluation_result,
             "evaluation_error": evaluation_error,
-            "candidate_url": f"/candidates/{application.candidate_id}",
+            "candidate_url": f"/candidates/{application.candidate_id}?application_id={application.id}",
         }
     except ValueError as exc:
         session.rollback()
@@ -1583,7 +1629,7 @@ def candidate_api(candidate_id: int, session: Session = Depends(get_db)) -> dict
         "email": candidate.email,
         "dedup_status": candidate.dedup_status.value,
         "structured_data": candidate.structured_data,
-        "applications": [_application_row(item) for item in candidate.applications],
+        "applications": _candidate_rows(session, candidate),
     }
 
 
@@ -1642,12 +1688,21 @@ def decide_application(
     application_id: int,
     status: str = Form(...),
     reason: str = Form(""),
+    manual: bool = Form(False),
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
         if status not in {"assessment_pending", "interview_pending", "on_hold", "rejected"}:
             raise ValueError("请通过当前阶段的专用操作推进，不能跳过测评、笔试或入职确认")
         current = lock_record(session, Application, application_id)
+        if manual:
+            if not session.scalar(_manual_screening_ids().where(Application.id == current.id)):
+                raise ValueError("仅已确认入库且尚未初筛的投递可直接人工初筛，请刷新查看当前阶段")
+            if not reason.strip():
+                raise ValueError("请填写人工初筛依据")
+            reason = f"人工初筛：{reason.strip()}"
+            transition_application(session, current.id, ApplicationStatus.EVALUATION_REVIEW,
+                                   actor="HR", is_human_action=True, reason=reason)
         if current.status not in {ApplicationStatus.EVALUATION_REVIEW, ApplicationStatus.ON_HOLD}:
             raise ValueError("通用初筛决定仅用于评估审核或暂缓阶段，请使用当前阶段的专用操作")
         if status in {"assessment_pending", "interview_pending"}:
@@ -1665,13 +1720,18 @@ def decide_application(
     except (ValueError, HumanActionRequired) as exc:
         raise HTTPException(409, str(exc)) from exc
     session.commit()
-    return {"ok": True, "status": application.status.value}
+    return {"ok": True, "status": application.status.value,
+            "redirect": f"/candidates/{application.candidate_id}?application_id={application.id}#application-{application.id}"}
 
 
 @app.post("/api/applications/{application_id}/schedule")
 def schedule_application(
     application_id: int,
     request: Request,
+    meeting_mode: str = Form(""),
+    interviewer: str = Form(""),
+    location: str = Form(""),
+    booking_token: str = Form(""),
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
@@ -1700,7 +1760,12 @@ def schedule_application(
         key=lambda item: item.created_at,
         default=None,
     )
-    if interview is None:
+    # 无参数的检查或过期重签沿用原安排，修改已有安排必须带当前凭证。
+    if booking_token or (interview and (meeting_mode or interviewer or location)):
+        if not interview or interview.booking_token != booking_token:
+            raise HTTPException(409, "预约安排已变化，请刷新后再修改")
+    is_new = interview is None
+    if is_new:
         token = create_booking_token(
             {"application_id": application.id},
             SESSION_SECRET,
@@ -1710,18 +1775,19 @@ def schedule_application(
             application.id,
             InterviewCreate(
                 round=max((i.round for i in application.interviews), default=0) + 1,
-                interviewers=[
-                    {"name": "虚构面试官-陈老师", "email": "interviewer@example.test"}
-                ],
                 booking_token=token,
                 booking_token_expires_at=datetime.now(timezone.utc) + timedelta(hours=48),
             ),
             actor="排期Agent",
         )
-    else:
-        if interview.meeting_status == "real_failed":
-            write_audit_log(session, actor="HR", action="interview.meeting_replanned", entity_type="interview", entity_id=interview.id)
-            interview.meeting_status, interview.meeting_request = None, None
+    elif interview.meeting_status == "real_failed":
+        write_audit_log(session, actor="HR", action="interview.meeting_replanned", entity_type="interview", entity_id=interview.id)
+        interview.meeting_status, interview.meeting_request = None, None
+    try:
+        changed = meetings.configure_interview(session, interview, meeting_mode, location, interviewer)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not is_new:
         token = interview.booking_token
         expired = not interview.booking_token_expires_at or interview.booking_token_expires_at.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc)
         if token:
@@ -1729,7 +1795,7 @@ def schedule_application(
                 verify_booking_token(token, SESSION_SECRET)
             except BookingTokenError:
                 expired = True
-        if token is None or expired:
+        if token is None or expired or changed:
             token = create_booking_token(
                 {"application_id": application.id},
                 SESSION_SECRET,
@@ -1770,6 +1836,7 @@ def schedule_application(
         "ok": True,
         "interview_id": interview.id,
         "booking_url": public_url(f"/schedule/{token}"),
+        "redirect": f"/interviews?recruitment_type={application.job.recruitment_type}#interview-{interview.id}",
         "slots": [
             {
                 "id": item.id,
@@ -1797,6 +1864,8 @@ def submit_interview_feedback_api(
             comment=comment,
             next_action=next_action,
         )
+        if payload.get("offer_id"):
+            payload["redirect"] = f"/offers?offer_id={payload['offer_id']}"
         session.commit()
         return {"ok": True, **payload}
     except ValueError as exc:
@@ -1868,14 +1937,19 @@ def send_interview_invite_api(
     token = interview.booking_token
     booking_url = public_url(f"/schedule/{token}")
     try:
-        TencentMeetingAdapter()  # 在发出预约链接前校验建会配置。
+        booking = interview.meeting_request or {}
+        if booking.get("mode") == "onsite":
+            instructions = f"面试地点：{booking['location']}。"
+        else:
+            TencentMeetingAdapter()  # 在发出预约链接前校验建会配置。
+            instructions = "确认后请按预约结果页显示的会议信息参加面试。"
         result = send_email_notification(
             session,
             recipient=candidate.email,
             subject=f"{interview.application.job.title} 面试时间确认",
             content=(
                 f"{candidate.name or '同学'}，你好。\n\n"
-                "请打开以下链接选择一个面试时间。确认后请按预约结果页显示的会议信息参加面试。\n\n"
+                f"请打开以下链接选择一个面试时间。{instructions}\n\n"
                 f"{booking_url}\n\n"
                 "如时间不合适，请联系招聘负责人。"
             ),
@@ -1992,6 +2066,18 @@ def generate_offer_draft_api(
     }
 
 
+@app.post("/api/offers/{offer_id}/share")
+def share_offer(offer_id: int, version: int = Form(...), session: Session = Depends(get_db)):
+    try:
+        offer = issue_offer_link(session, offer_id, version=version)
+        url = public_url(f"/offer/{offer.candidate_token}")
+        session.commit()
+        return {"ok": True, "offer_url": url, "message": "已生成答复链接，请单独转交给候选人"}
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(409, str(exc)) from exc
+
+
 @app.post("/api/offers/{offer_id}/send")
 def send_offer_api(
     offer_id: int, session: Session = Depends(get_db)
@@ -2034,17 +2120,20 @@ def public_offer_page(token: str, request: Request, session: Session = Depends(g
     offer = session.scalar(select(Offer).where(Offer.candidate_token == token))
     if offer is None:
         raise HTTPException(404, "Offer 链接不存在")
+    reply_status = offer_reply_status(session, offer)
+    if not reply_status and offer.status in {OfferStatus.DRAFT, OfferStatus.PENDING_APPROVAL, OfferStatus.APPROVED}:
+        raise HTTPException(404, "Offer 链接已失效，请联系招聘负责人")
     return templates.TemplateResponse(
         request=request,
         name="offer_public.html",
-        context={"offer": offer, "token": token, "public_status": (offer_reply_status(session, offer) or offer.status).value},
+        context={"offer": offer, "token": token, "public_status": (reply_status or offer.status).value},
     )
 
 
 @app.post("/offer/{token}/respond")
 def respond_offer_page(
     token: str,
-    accepted: str = Form(...),
+    accepted: Literal["true", "false"] = Form(...),
     note: str = Form(""),
     session: Session = Depends(get_db),
 ):
@@ -2114,9 +2203,11 @@ def booking_page(token: str, request: Request, session: Session = Depends(get_db
         )
     interview = session.scalar(select(Interview).where(Interview.booking_token == token))
     if interview is None or payload.get("application_id") != interview.application_id:
-        raise HTTPException(404, "预约不存在或已完成")
+        return templates.TemplateResponse(request=request, name="booking.html",
+            context={"error": "此链接已失效或预约已完成。"}, status_code=404)
     if not interview.booking_token_expires_at or interview.booking_token_expires_at.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc):
-        raise HTTPException(410, "预约已过期，请联系 HR 在原轮次重签")
+        return templates.TemplateResponse(request=request, name="booking.html",
+            context={"error": "预约链接已过期。"}, status_code=410)
     if interview.meeting_status in meetings.PENDING or interview.meeting_status == "real_failed":
         return templates.TemplateResponse(request=request, name="booking_success.html",
             context={"pending": True}, status_code=202)
@@ -2127,9 +2218,7 @@ def booking_page(token: str, request: Request, session: Session = Depends(get_db
             "token": token,
             "interview": interview,
             "application": interview.application,
-            "slots": [
-                item for item in interview.slots if item.status == InterviewSlotStatus.AVAILABLE
-            ],
+            "slots": meetings.available_slots(session, interview),
         },
     )
 
@@ -2182,7 +2271,7 @@ def confirm_booking(
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
     return templates.TemplateResponse(request=request, name="booking_success.html",
-        context={"meeting_url": interview.meeting_url})
+        context={"meeting_url": interview.meeting_url, "interview": interview})
 
 
 @app.get("/api/follow-ups")

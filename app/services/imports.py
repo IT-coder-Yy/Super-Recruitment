@@ -8,13 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer, selectinload
 
 from app.backup_paths import usable_path
 from app.config import ROOT_DIR, UPLOAD_DIR, get_setting
 from app.models import (
     Application,
-    Candidate,
     ImportFile,
     ImportFileStatus,
     ImportTask,
@@ -26,12 +25,13 @@ from app.models import (
 )
 from app.schemas import ApplicationCreate, CandidateCreate, CandidateSourceCreate, JobCreate
 from app.services.candidates import find_duplicate_candidate, ingest_candidate, validate_identity
+from app.services.redaction import iter_contacts
 from copy import deepcopy
-from app.services.workflow import create_application, get_or_create_job_version, write_audit_log, lock_record
+from app.services.workflow import create_application, get_or_create_job_version, hash_jd_content, lock_record, write_audit_log
 
 
 SUPPORTED_EXTENSIONS = {"txt", "md", "pdf", "docx"}
-PARSER_VERSION = "local-rule-2.1"
+PARSER_VERSION = "local-rule-2.2"
 
 
 @dataclass(frozen=True)
@@ -72,6 +72,25 @@ def store_upload_bytes(
     )
 
 
+def _import_job_id(session: Session, metadata: dict) -> int | None:
+    # 同批首份入库后，其余任务也必须沿用并核对这个岗位的最新版本。
+    if metadata.get("job_id") or not metadata.get("new_job_source_id"):
+        return metadata.get("job_id")
+    return session.scalar(select(Job.id).where(
+        Job.platform == "file", Job.source_job_id == metadata["new_job_source_id"],
+    ))
+
+
+def _selected_job(session: Session, job_id: int):
+    job = session.get(Job, job_id)
+    if job is None:
+        raise ValueError("所选岗位不存在")
+    current = next((v for v in reversed(job.versions) if v.is_current), None)
+    if current is None:
+        raise ValueError("所选岗位没有有效 JD 版本")
+    return job, current
+
+
 def create_file_import_task(
     session: Session,
     *,
@@ -87,10 +106,9 @@ def create_file_import_task(
 ) -> ImportTask:
     if len(uploads) != 1:
         raise ValueError("每个导入任务只能包含一份简历")
-    job = session.get(Job, job_id) if job_id is not None else None
-    if job_id is not None and job is None:
-        raise ValueError("所选岗位不存在")
-    recruitment_type = job.recruitment_type if job else recruitment_type
+    if job_id is not None:
+        job, current = _selected_job(session, job_id)
+        job_title, jd_text, owner, recruitment_type = job.title, current.jd_raw, job.owner, job.recruitment_type
     if recruitment_type not in {"autumn", "internship"}:
         raise ValueError("请选择秋招或实习招聘类型")
 
@@ -151,6 +169,10 @@ def parse_import_task(session: Session, task_id: int) -> ImportTask:
         raise ValueError("历史多文件任务只读，请按一人一份重新导入")
     previous = deepcopy(task.preview_json or {})
     metadata = dict(task.summary_json or {})
+    if job_id := _import_job_id(session, metadata):
+        job, current = _selected_job(session, job_id)
+        task.job_title, task.jd_text, task.owner = job.title, current.jd_raw, job.owner or "HR"
+        metadata.update(job_id=job_id, job_version_id=current.id, recruitment_type=job.recruitment_type)
 
     task.status = ImportTaskStatus.EXTRACTING_TEXT
     task.error_message = None
@@ -216,19 +238,12 @@ def parse_import_task(session: Session, task_id: int) -> ImportTask:
     )
 
     structured = previous if previous.get("manual_fields") else partial
+    structured["job"] = partial["job"]
     structured["revision"] = int(previous.get("revision", 0)) + 1
     structured["human_summary"] = build_human_summary(structured, raw_text=raw_text)
 
-    candidate = structured.get("candidate", {})
-    duplicate = _duplicate_preview(
-        find_duplicate_candidate(
-            session,
-            name=candidate.get("name"),
-            phone=candidate.get("phone"),
-        )
-    )
     task.preview_json = structured
-    task.duplicate_json = duplicate
+    task.duplicate_json = _duplicate_preview(session, structured["candidate"])
     task.summary_json = {
         **metadata,
         "human_summary": structured.get("human_summary", {}),
@@ -263,6 +278,11 @@ def confirm_import_task(
     structured["confirmed"] = True
     candidate_data = structured.get("candidate") or {}
     validate_identity(candidate_data)
+    previous = task.duplicate_json or {}
+    current = _duplicate_preview(session, candidate_data)
+    if (current.get("candidate_id") != previous.get("candidate_id")
+            or current.get("email_conflict", False) != previous.get("email_conflict", False)):
+        raise ValueError("查重结果已变化，请重新解析并核对候选人和邮箱。已保存的人工补充会保留")
     name = candidate_data["name"]
     job_data = structured.get("job") or {}
     job_title = (
@@ -306,29 +326,29 @@ def confirm_import_task(
     if not candidate.structured_data:
         candidate.structured_data = structured
 
-    selected_job_id = (task.summary_json or {}).get("job_id")
-    new_job_source_id = (task.summary_json or {}).get("new_job_source_id")
-    job = session.get(Job, selected_job_id) if selected_job_id else None
-    if not selected_job_id and new_job_source_id:
-        job = session.scalar(select(Job).where(Job.platform == "file", Job.source_job_id == new_job_source_id))
-    if job:
-        job_version = next((version for version in reversed(job.versions) if version.is_current), None)
-        if job_version is None:
-            raise ValueError("所选岗位没有有效 JD 版本")
+    metadata = task.summary_json or {}
+    if selected_job_id := _import_job_id(session, metadata):
+        job, job_version = _selected_job(session, selected_job_id)
+        preview_version = metadata.get("job_version_id")
+        jd_changed = (preview_version != job_version.id if preview_version
+                      else hash_jd_content(jd_raw) != job_version.version_hash)
+        if jd_changed or job_title != job.title or metadata.get("recruitment_type") != job.recruitment_type:
+            raise ValueError("岗位或 JD 已更新，请重新解析并核对，已保存的人工补充将保留")
+        task.owner = job.owner or "HR"
     else:
         job, job_version, _ = get_or_create_job_version(
-        session,
-        JobCreate(
-            platform="file",
-            source_job_id=new_job_source_id or f"local-import-{task.id}",
-            title=job_title,
-            recruitment_type=(task.summary_json or {}).get("recruitment_type", "autumn"),
-            department=None,
-            owner=task.owner,
-            jd_raw=jd_raw,
-            structured_jd=job_data,
-        ),
-        actor="本地导入",
+            session,
+            JobCreate(
+                platform="file",
+                source_job_id=metadata.get("new_job_source_id") or f"local-import-{task.id}",
+                title=job_title,
+                recruitment_type=metadata.get("recruitment_type", "autumn"),
+                department=None,
+                owner=task.owner,
+                jd_raw=jd_raw,
+                structured_jd=job_data,
+            ),
+            actor="本地导入",
         )
     application, _ = create_application(
         session,
@@ -388,7 +408,7 @@ def supplement_import_task(session: Session, task_id: int, changes: dict[str, An
     updated.setdefault("quality", {})["missing_fields"] = missing
     updated["human_summary"] = build_human_summary(updated)
     task.preview_json = updated
-    task.duplicate_json = _duplicate_preview(find_duplicate_candidate(session, name=updated["candidate"].get("name"), phone=updated["candidate"].get("phone")))
+    task.duplicate_json = _duplicate_preview(session, updated["candidate"])
     task.summary_json = {**(task.summary_json or {}), "missing_fields": missing, "human_summary": updated["human_summary"]}
     write_audit_log(session, actor="HR", action="import_task.supplemented", entity_type="import_task", entity_id=task.id,
                     before_data=before, after_data=updated)
@@ -415,7 +435,9 @@ def reject_import_task(session: Session, task_id: int) -> ImportTask:
 
 def import_task_rows(session: Session, *, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
     tasks = session.scalars(
-        select(ImportTask).order_by(ImportTask.created_at.desc(), ImportTask.id.desc()).offset(offset).limit(limit)
+        select(ImportTask).options(
+            selectinload(ImportTask.files).defer(ImportFile.raw_text), defer(ImportTask.jd_text)
+        ).order_by(ImportTask.created_at.desc(), ImportTask.id.desc()).offset(offset).limit(limit)
     ).unique().all()
     return [serialize_import_task(task, include_detail=False) for task in tasks]
 
@@ -431,6 +453,7 @@ def serialize_import_task(
         "id": task.id,
         "status": task.status.value,
         "status_label": IMPORT_STATUS_LABELS.get(task.status.value, task.status.value),
+        "error_message": task.error_message,
         "job_title": task.job_title or (task.preview_json or {}).get("job", {}).get("title") or "待补充岗位",
         "recruitment_type": (task.summary_json or {}).get("recruitment_type", "autumn"),
         "channel": task.channel or "本地上传",
@@ -460,6 +483,7 @@ def serialize_import_task(
         row.update(
             {
                 "preview": task.preview_json,
+                "resume_text": "\n".join(item.raw_text or "" for item in task.files),
                 "summary": task.summary_json,
                 "parse_runs": [
                     {
@@ -496,11 +520,16 @@ def extract_text_from_file(path: Path, file_type: str) -> str:
         document = Document(str(path))
         from docx.table import Table
         parts = []
-        for block in document.iter_inner_content():
-            if isinstance(block, Table):
-                parts.extend("\t".join(cell.text for cell in row.cells) for row in block.rows)
-            else:
-                parts.append(block.text)
+        containers = [document]
+        if document.sections:
+            section = document.sections[0]
+            containers.insert(0, section.first_page_header if section.different_first_page_header_footer else section.header)
+        for container in containers:
+            for block in container.iter_inner_content():
+                if isinstance(block, Table):
+                    parts.extend("\t".join(cell.text for cell in row.cells) for row in block.rows)
+                else:
+                    parts.append(block.text)
         return "\n".join(parts).strip()
     raise ValueError("不支持的文件类型")
 
@@ -511,13 +540,12 @@ def build_rule_parse(
     job_title: str | None = None,
     jd_text: str | None = None,
 ) -> dict[str, Any]:
-    phone = _first_match(raw_text, r"(?<!\d)(?:\+?86[-\s]?)?1[3-9]\d{9}(?!\d)")
-    email = _first_match(raw_text, r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
-    name = _labeled_value(raw_text, ("姓名", "候选人", "Name"))
-    if not name:
-        name = _guess_name(raw_text)
+    identity, warnings = _resume_identity(raw_text)
+    name, phone, email = (identity.get(key) for key in ("name", "phone", "email"))
     skills = _extract_known_skills(raw_text)
-    education = _section_lines(raw_text, ("教育", "学历", "大学", "学院", "本科", "硕士", "博士"), limit=4)
+    education = _experience_lines(raw_text, ("教育", "教育背景", "教育经历", "学历", "Education"), limit=4)
+    if not education:
+        education = _section_lines(raw_text, ("大学", "学院", "本科", "硕士", "博士"), limit=4)
     projects = _experience_lines(raw_text, ("项目", "项目经历", "项目经验", "Project", "Projects"), limit=6)
     internships = _experience_lines(raw_text, ("实习", "实习经历", "Internship", "Internships"), limit=4)
     works = _experience_lines(raw_text, ("工作", "工作经历", "任职", "Work Experience"), limit=4)
@@ -528,6 +556,8 @@ def build_rule_parse(
         missing.append("candidate.phone")
     if not email:
         missing.append("candidate.email")
+        if "@" in raw_text or "＠" in raw_text:
+            warnings.append("未识别完整邮箱，请核对原文并手动补充")
     if not skills:
         missing.append("candidate.skills")
     if not job_title and not jd_text:
@@ -569,7 +599,7 @@ def build_rule_parse(
         "quality": {
             "confidence": round(confidence, 2),
             "missing_fields": missing,
-            "warnings": ["本地规则仅提取明确标签与肯定技能；未识别或有歧义的经历保留在原文，入库前请人工确认"],
+            "warnings": warnings + ["本地规则仅提取明确标签与肯定技能；未识别或有歧义的经历保留在原文，入库前请人工确认"],
         },
     }
 
@@ -644,12 +674,15 @@ def _record_parse_run(
     session.flush()
 
 
-def _duplicate_preview(candidate: Candidate | None) -> dict[str, Any]:
+def _duplicate_preview(session: Session, fields: dict) -> dict[str, Any]:
+    candidate = find_duplicate_candidate(session, name=fields.get("name"), phone=fields.get("phone"))
     if candidate is None:
         return {"status": "none", "label": "未发现重复候选人"}
+    conflict = candidate.email != fields.get("email")
     return {
         "status": "matched",
-        "label": "疑似重复，确认后将复用候选人主记录",
+        "label": "邮箱与已有档案不同，请核对。确认后将沿用原档案邮箱" if conflict else "疑似重复，确认后将复用候选人主记录",
+        "email_conflict": conflict,
         "candidate_id": candidate.id,
         "name": candidate.name,
         "phone": candidate.phone,
@@ -657,12 +690,14 @@ def _duplicate_preview(candidate: Candidate | None) -> dict[str, Any]:
 
 
 def _read_text(path: Path) -> str:
-    for encoding in ("utf-8-sig", "utf-8", "gb18030"):
+    data = path.read_bytes()
+    encodings = ("utf-16",) if data.startswith((b"\xff\xfe", b"\xfe\xff")) else ("utf-8-sig", "gb18030")
+    for encoding in encodings:
         try:
-            return path.read_text(encoding=encoding).strip()
+            return data.decode(encoding).replace("\r\n", "\n").replace("\r", "\n").strip()
         except UnicodeDecodeError:
             continue
-    return path.read_text(encoding="utf-8", errors="ignore").strip()
+    raise ValueError("无法识别文本编码，请另存为 UTF-8 后重新上传")
 
 
 def _extension(filename: str) -> str:
@@ -676,9 +711,37 @@ def _clean(value: Any, *, limit: int) -> str | None:
     return text[:limit] if text else None
 
 
-def _first_match(text: str, pattern: str) -> str | None:
-    match = re.search(pattern, text, re.IGNORECASE)
-    return match.group(0).strip() if match else None
+def _resume_identity(text: str) -> tuple[dict[str, str], list[str]]:
+    labels = {"name": "姓名", "phone": "手机号", "email": "邮箱"}
+    identity, conflicts = {}, set()
+    for raw in text.splitlines():
+        # 每行独立取值，空姓名不能吞掉下一行；不要使用证明人、紧急联系人的资料。
+        # 只去掉成对的 Markdown 加粗标记，不能把邮箱开头或内部的字符删掉。
+        line = re.sub(r"(?<!\w)\*\*([^*]+)\*\*(?!\w)", r"\1", raw).strip(" •")
+        reference = re.search(r"紧急联系人|推荐人|证明人|紧急电话|Emergency Contact", line, re.I)
+        if reference:
+            if not line[:reference.start()].strip(" #•-") and (identity or not line[reference.end():].strip(":： \t")):
+                break
+            line = line[:reference.start()]
+        fields = list(iter_contacts(line))
+        line = line.strip(" #-")
+        match = re.search(r"(?:^|[\s|｜,，;；])(?:(?:候选人)?姓\s*名|候选人|Name) *(?:[:：|｜\t]| )\s*", line, re.I)
+        if match:
+            value = re.split(
+                r"[\t|｜,，;；（(]|\s{2,}|\s(?=[+＋\d]|[男女](?:\s|$)|\S+[@＠]|\w{1,12}[:：])"
+                r"|性别|年\s*龄|学历|电话|手机|联系|邮箱|电子邮件|\b(?:email|phone|tel)\b",
+                line[match.end():], 1, re.I,
+            )[0].strip()
+            if (value not in {"未填写", "未知", "待补充", "无", "简历", "姓名"} and re.fullmatch(r"[\w·.' -]{1,60}", value)
+                    and any(c.isalpha() for c in value)):
+                fields.append(("name", value))
+        for key, value in fields:
+            if identity.setdefault(key, value) != value:
+                conflicts.add(labels[key])
+    if "name" not in identity and (name := _guess_name(text)):
+        identity["name"] = name
+    warnings = [f"识别到多个{label}，已保留第一项，请核对" for label in sorted(conflicts)]
+    return identity, warnings
 
 
 def _labeled_value(text: str, labels: tuple[str, ...]) -> str | None:
@@ -691,9 +754,13 @@ def _labeled_value(text: str, labels: tuple[str, ...]) -> str | None:
 
 
 def _guess_name(text: str) -> str | None:
-    # 仅把首个非空行的简单姓名作为待人工核对的猜测，不从项目标题造姓名。
-    first = next((line.strip() for line in text.splitlines() if line.strip()), "")
-    if re.fullmatch(r"[\u4e00-\u9fff]{2,5}", first) and not re.search(r"姓名|电话|手机|邮箱|简历|项目|技能|教育|个人|信息", first):
+    # 简历标题也可能是 Markdown 的「# 姓名 - 岗位」。
+    headings = (line.strip(" \t#*") for line in text.splitlines())
+    first = next((line for line in headings if line not in {"", "简历", "个人简历", "求职简历"}), "")
+    first = re.split(r"[-—|｜/,，]|\s(?=[+＋\d]|\S+[@＠])", first, 1)[0].strip()
+    if re.fullmatch(r"[\u4e00-\u9fff]{2,5}", first) and not re.search(
+        r"姓名|电话|手机|邮箱|简历|项目|技能|教育|个人|信息|求职|意向|经历|经验|评价|资料|工程师|实习|开发|联系人|推荐人|证明人", first
+    ):
         return first
     return None
 
@@ -711,10 +778,13 @@ def _extract_known_skills(text: str) -> list[str]:
         "Django",
         "Flask",
         "Spring Boot",
+        "REST API",
         "pytest",
         "JUnit",
         "Playwright",
+        "接口测试",
         "SQL",
+        "SQLAlchemy",
         "MySQL",
         "PostgreSQL",
         "SQLite",
@@ -731,13 +801,16 @@ def _extract_known_skills(text: str) -> list[str]:
         "RAG",
         "LLM",
         "LangChain",
+        "Prompt Engineering",
         "自然语言处理",
         "向量检索",
         "Agent",
         "数据分析",
+        "数据清洗",
+        "Pandas",
         "Excel",
     ]
-    positive = "\n".join(_positive_fragments(text))
+    positive = "\n".join(_positive_fragments(text, for_skills=True))
     return [skill for skill in skills if _contains_term(positive, skill)]
 
 
@@ -745,10 +818,22 @@ def _contains_term(text: str, term: str) -> bool:
     return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?:\d+(?:\.\d+)*)?(?![A-Za-z0-9_])", text, re.IGNORECASE))
 
 
-def _positive_fragments(text: str) -> list[str]:
+def _positive_fragments(text: str, *, for_skills: bool = False) -> list[str]:
     # shortcut: 仅处理明确否定、意向和他人归属；复杂语义保留原文交HR核对。
     result = []
+    intent_section = False
     for line in text.splitlines():
+        if for_skills:
+            # 求职意向中的技术名不是技能自述，但此处的到岗天数仍可供意向校验使用。
+            heading = line.strip(" #*\t")
+            if heading in {"意向", "求职意向", "应聘岗位"}:
+                intent_section = True
+            elif re.match(r"^(?:#{1,3}\s|[\w /]{1,24}[:：\t])", line) or heading.endswith(("经历", "技能", "教育背景")):
+                intent_section = False
+            if intent_section or re.match(r"^#\s+\S.*\s[-—|｜]", line) or re.match(
+                r"(?:求职意向|应聘岗位|邮箱|电子邮件)\s*[:：\t]", heading
+            ):
+                continue
         if re.match(r"\s*(?:声明|意向|求职|应聘|岗位|职位|目标|计划)\s*[:：\t]", line):
             continue
         for fragment in re.split(r"[，,；;。!?！？\n]|但是|但|然而|\bbut\b", line, flags=re.IGNORECASE):
@@ -764,12 +849,17 @@ def _experience_lines(text: str, labels: tuple[str, ...], *, limit: int) -> list
     result: list[str] = []
     in_section = False
     for raw in text.splitlines():
-        line = raw.strip(" \t-•#")
+        line = raw.lstrip(" \t-•#*").rstrip(" \t*")
         match = re.match(rf"^(?:{label})(?:\s*[:：\t]\s*(.*)|\s*)$", line, re.IGNORECASE)
         if match:
             content = (match.group(1) or "").strip()
             in_section = not content
-        elif re.match(r"^[\w /]{1,24}[:：\t]", line) or re.fullmatch(r".*(?:经历|经验|技能|教育|意向)", line):
+        elif in_section and re.match(r"^(?:项目名称|项目描述|项目职责|工作内容|岗位职责|主要职责|学校|专业|主修课程)[:：\t]", line):
+            content = line
+        elif (re.match(r"^#{1,2}\s", raw) or re.match(r"^[\w /]{1,24}[:：\t]", line)
+              or re.fullmatch(r"(?:Education|(?:Technical )?Skills|Projects?|Internships?|(?:Work |Professional )?Experience"
+                              r"|Certifications?|Languages?|Awards?|Summary|References)", line, re.I)
+              or re.fullmatch(r".*(?:经历|经验|技能|教育|教育背景|意向|自我评价|个人优势|沟通摘要)", line)):
             in_section = False
             continue
         elif in_section:

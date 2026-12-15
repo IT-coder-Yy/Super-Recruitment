@@ -23,6 +23,10 @@ class MeetingError(ValueError):
         self.uncertain = uncertain
 
 
+class MeetingQuotaError(MeetingError):
+    """服务明确拒绝本次请求，重试前需恢复调用额度。"""
+
+
 class TencentMeetingAdapter:
     def __init__(self):
         self.token = get_setting("TENCENT_MEETING_TOKEN")
@@ -64,6 +68,19 @@ class TencentMeetingAdapter:
             if envelope.get("error") or envelope["result"].get("isError"):
                 raise ValueError
             wrapped = json.loads(envelope["result"]["content"][0]["text"])
+            # 新版 MCP 将业务回执包在 data 中，并在同层附带 _meta。
+            if "status_code" not in wrapped:
+                wrapped = wrapped["data"]
+            if wrapped["status_code"] == 400:
+                body = wrapped.get("body")
+                if isinstance(body, str):
+                    try:
+                        body = json.loads(body)
+                    except ValueError:
+                        body = None
+                info = body.get("error_info") if isinstance(body, dict) else None
+                if isinstance(info, dict) and str(info.get("error_code")) == "500246":
+                    raise MeetingQuotaError("腾讯会议调用次数已达上限，请检查账号额度", uncertain=False)
             if wrapped["status_code"] != 200:
                 raise MeetingError("腾讯会议业务请求未成功，请检查配置或核实结果",
                                    uncertain=wrapped["status_code"] not in rejected)

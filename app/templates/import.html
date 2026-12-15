@@ -17,17 +17,17 @@
       <header class="surface-header">
         <div>
           <h2 class="surface-title">本地上传简历</h2>
-          <p class="card-subtitle">支持 txt、md、pdf、docx。扫描版 PDF 的 OCR 暂标注为待接入。</p>
+          <p class="card-subtitle">支持 TXT、Markdown、文字版 PDF 和 DOCX。图片或扫描件请先提取文字，再粘贴到下方。</p>
         </div>
       </header>
       <div class="surface-body">
         <form id="resumeUploadForm" class="stack-sm" enctype="multipart/form-data">
-          <label class="field">选择已有岗位（重复投递请选同一岗位）<select class="select" name="job_id"><option value="">新建岗位</option>{% for job in jobs %}<option value="{{ job.id }}" data-recruitment-type="{{ job.recruitment_type }}">#{{ job.id }} {{ job.title }} · {{ recruitment_types[job.recruitment_type] }}</option>{% endfor %}</select></label>
+          <label class="field">选择已有岗位（重复投递请选同一岗位）<select class="select" name="job_id"><option value="">新建岗位</option>{% for job in jobs %}<option value="{{ job.id }}" data-recruitment-type="{{ job.recruitment_type }}" data-title="{{ job.title }}" data-owner="{{ job.owner or 'HR' }}" {% if job.id == selected_job_id %}selected{% endif %}>#{{ job.id }} {{ job.title }} · {{ recruitment_types[job.recruitment_type] }}</option>{% endfor %}</select></label>
           <label class="field">岗位招聘类型<select class="select" name="recruitment_type" required><option value="">请选择招聘类型</option><option value="autumn">秋招</option><option value="internship">实习</option></select><small class="muted">已有岗位自动继承类型；产生投递后不能切换。</small></label>
           <div class="form-grid">
             <div class="field">
               <label for="jobTitle">来源岗位</label>
-              <input class="input" id="jobTitle" name="job_title" placeholder="例如：AI 应用开发实习生">
+              <input class="input" id="jobTitle" name="job_title" maxlength="200" required placeholder="例如：AI 应用开发实习生">
             </div>
             <div class="field">
               <label for="owner">负责人</label>
@@ -47,6 +47,10 @@
             </div>
           </div>
           <div class="file-list" id="fileList" aria-live="polite"></div>
+          <details class="workflow-inline-details">
+            <summary>或粘贴一份简历</summary>
+            <label class="field">简历正文<textarea class="textarea" id="resumeText" rows="6" placeholder="仅粘贴一位候选人的资料，保留原始换行"></textarea></label>
+          </details>
           <div class="form-actions">
             <button class="button button-primary" type="submit">
               <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#upload"/></svg>上传并创建导入任务
@@ -62,7 +66,12 @@
           <h2 class="surface-title">导入任务队列</h2>
           <p class="card-subtitle">每个任务都需要解析预览和人工确认，才会入库。</p>
         </div>
-        <button class="button button-sm" id="refreshImportTasks" type="button">刷新</button>
+        <div class="button-row">
+          {% if import_tasks|selectattr('status','equalto','uploaded')|list|length > 1 %}
+          <button class="button button-sm" id="parsePending" type="button">解析本页待解析简历</button>
+          {% endif %}
+          <button class="button button-sm" id="refreshImportTasks" type="button">刷新</button>
+        </div>
       </header>
       <div class="surface-body">
         {% if import_tasks %}
@@ -79,12 +88,12 @@
             </thead>
             <tbody>
               {% for task in import_tasks %}
-              <tr data-import-row="{{ task.id }}">
+              <tr data-import-row="{{ task.id }}" data-state="{{ task.status }}">
                 <td>
                   <strong>#{{ task.id }}</strong>
-                  <small class="muted">{{ task.files|length }} 个文件 · {{ task.job_title }}</small>
+                  <small class="muted">{{ task.files[0].name if task.files else "无文件" }} · {{ task.job_title }}</small>
                 </td>
-                <td>{{ task.candidate_name }}</td>
+                <td data-import-name>{{ task.candidate_name }}</td>
                 <td><span data-import-status class="status {% if task.status == 'failed' %}status-danger{% elif task.status == 'needs_review' %}status-warning{% elif task.status == 'confirmed' %}status-success{% else %}status-primary{% endif %}">{{ task.status_label }}</span></td>
                 <td data-import-duplicate>{{ task.duplicate.label }}</td>
                 <td class="action-cell">
@@ -113,9 +122,10 @@
         </div>
         {% endif %}
         {% if page > 1 or has_next %}<nav class="button-row" aria-label="导入记录分页">
-          {% if page > 1 %}<a rel="prev" class="button" href="?page={{ page - 1 }}">上一页</a>{% endif %}
+          {% set job_query = '&job_id=' ~ selected_job_id if selected_job_id else '' %}
+          {% if page > 1 %}<a rel="prev" class="button" href="?page={{ page - 1 }}{{ job_query }}">上一页</a>{% endif %}
           <span>第 {{ page }} 页</span>
-          {% if has_next %}<a rel="next" class="button" href="?page={{ page + 1 }}">下一页</a>{% endif %}
+          {% if has_next %}<a rel="next" class="button" href="?page={{ page + 1 }}{{ job_query }}">下一页</a>{% endif %}
         </nav>{% endif %}
       </div>
     </article>
@@ -152,11 +162,37 @@ document.addEventListener("DOMContentLoaded", () => {
   const syncJobType = () => {
     typeSelect.disabled = Boolean(jobSelect.value);
     typeSelect.required = !jobSelect.value;
-    typeSelect.value = jobSelect.selectedOptions[0].dataset.recruitmentType || "";
+    const job = jobSelect.selectedOptions[0].dataset;
+    typeSelect.value = job.recruitmentType || "";
+    for (const [key, value] of [["job_title", job.title], ["owner", job.owner]]) {
+      const input = uploadForm.elements[key];
+      input.readOnly = Boolean(jobSelect.value);
+      input.value = value || input.defaultValue;
+    }
+    const jd = uploadForm.elements.jd_text;
+    jd.disabled = Boolean(jobSelect.value);
+    jd.closest("details").hidden = jd.disabled;
+    for (const link of document.querySelectorAll(".import-workspace nav a[rel]")) {
+      const params = new URLSearchParams(link.search);
+      if (jobSelect.value) params.set("job_id", jobSelect.value);
+      else params.delete("job_id");
+      link.search = params;
+    }
   };
   jobSelect.addEventListener("change", syncJobType);
   syncJobType();
   const preview = document.getElementById("importPreview");
+  const workspace = document.querySelector(".import-workspace");
+  const edits = () => [...(document.getElementById("previewEdit")?.elements || [])]
+    .filter(field => field.name && field.value !== field.defaultValue);
+  const canSwitch = () => {
+    if (!edits().length) return true;
+    window.AdminUI.showToast("有未保存的修改", "请先保存补充资料，或确认入库。", "info");
+    return false;
+  };
+  window.addEventListener("beforeunload", (event) => {
+    if (edits().length) event.preventDefault();
+  });
   let activeTask;
   const escapeHtml = (value) => String(value ?? "")
     .replaceAll("&", "&amp;")
@@ -189,6 +225,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const selected = row.dataset.importRow === String(task.id);
       row.classList.toggle('is-selected', selected);
       if (!selected) return;
+      row.dataset.state = task.status;
+      row.querySelector('[data-import-name]').textContent = task.candidate_name;
       const status = row.querySelector('[data-import-status]');
       if (status) { status.className = `status ${statusClass(task.status)}`; status.textContent = task.status_label; }
       const duplicate = row.querySelector('[data-import-duplicate]');
@@ -198,7 +236,8 @@ document.addEventListener("DOMContentLoaded", () => {
     });
     const summary = task.summary?.human_summary || task.preview?.human_summary || {};
     const duplicate = task.duplicate || {};
-    const missing = task.missing_fields || task.summary?.missing_fields || [];
+    const labels = {"candidate.name":"姓名","candidate.phone":"手机","candidate.email":"邮箱","candidate.skills":"技能","job.title":"岗位名称"};
+    const missing = (task.missing_fields || []).map(key => labels[key] || key);
     const warnings = task.warnings || task.summary?.warnings || [];
     const confidence = task.confidence ?? task.summary?.confidence;
     const technicalJson = task.preview ? JSON.stringify(task.preview, null, 2) : "尚未生成结构化 JSON";
@@ -206,10 +245,12 @@ document.addEventListener("DOMContentLoaded", () => {
       <div class="key-status">
         <div>
           <strong>任务 #${task.id} · ${escapeHtml(task.status_label)}</strong>
-          <small>${escapeHtml(task.job_title)} · ${escapeHtml(task.files.length)} 个文件</small>
+          <small>${escapeHtml(task.job_title)} · ${escapeHtml(task.files[0]?.name)}</small>
         </div>
         <span class="status ${statusClass(task.status)}">${escapeHtml(task.status_label)}</span>
       </div>
+      ${task.error_message ? `<p class="notice notice-danger" role="alert">${escapeHtml(task.error_message)}</p>` : ""}
+      ${task.resume_text ? `<details class="technical-details"><summary>核对简历原文</summary><pre>${escapeHtml(task.resume_text)}</pre></details>` : ""}
       <section class="stack-sm">
         <h3 class="section-title">简历摘要</h3>
         <p>${escapeHtml(summary.headline || "待解析")}</p>
@@ -227,6 +268,7 @@ document.addEventListener("DOMContentLoaded", () => {
           <div class="info-item"><span>查重结果</span><strong>${escapeHtml(duplicate.label || "待查重")}</strong></div>
           <div class="info-item"><span>联系方式</span><strong>${escapeHtml(summary.contact?.phone || "待补充")}</strong></div>
         </div>
+        ${duplicate.email_conflict ? `<a href="/candidates/${encodeURIComponent(duplicate.candidate_id)}" target="_blank" rel="noopener">核对原档案邮箱</a>` : ""}
         ${missing.length ? `<div class="notice notice-warning"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#alert"/></svg>缺失字段：${missing.map(escapeHtml).join("；")}</div>` : ""}
         ${warnings.length ? `<div class="notice"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#info"/></svg>${warnings.map(escapeHtml).join("；")}</div>` : ""}
       </section>
@@ -237,12 +279,14 @@ document.addEventListener("DOMContentLoaded", () => {
         <button class="button" type="button" data-import-action="supplement" data-task-id="${task.id}">保存补充资料</button>
       </form>` : ''}
       <section class="button-row">
+        ${task.status === "uploaded" || task.status === "failed" ? `<button type="button" class="button button-primary" data-import-action="parse-preview" data-task-id="${task.id}">${task.status === "uploaded" ? "解析这份简历" : "重新解析"}</button>` : ""}
         ${task.status === "needs_review" ? `
           <button class="button button-primary" type="button" data-import-action="confirm" data-task-id="${task.id}">确认入库</button>
-          <button class="button" type="button" data-import-action="confirm-evaluate" data-task-id="${task.id}">入库并启动 AI 评估</button>
+          {% if ai_enabled %}<button class="button" type="button" data-import-action="confirm-evaluate" data-task-id="${task.id}">入库并启动 AI 评估</button>
+          {% else %}<small class="muted">AI 未启用，确认入库后可直接人工初筛。</small>{% endif %}
         ` : ""}
         ${task.status !== "confirmed" && task.status !== "rejected" ? `<button class="button button-danger" type="button" data-import-action="reject" data-task-id="${task.id}">废弃导入</button>` : ""}
-        ${task.confirmed_application_id ? `<a class="button" href="/candidates/${task.candidate_id || ""}">查看候选人</a>` : ""}
+        ${task.candidate_id ? `<a class="button" href="/candidates/${task.candidate_id}?application_id=${task.confirmed_application_id}">查看候选人</a>` : ""}
       </section>
       <details class="technical-details">
         <summary>技术详情：标准 JSON、解析器输出和工具日志</summary>
@@ -261,14 +305,23 @@ document.addEventListener("DOMContentLoaded", () => {
 
   uploadForm?.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (!canSwitch()) return;
     const formData = new FormData(uploadForm);
     if (!formData.get('job_id')) formData.delete('job_id');
+    const text = document.getElementById("resumeText").value.trim();
+    if (text) {
+      if (document.getElementById("resumeFiles").files.length) {
+        window.AdminUI.showToast("请选择一种导入方式", "清空所选文件或粘贴的文字再上传。", "error");
+        return;
+      }
+      formData.set("files", new File([text], "粘贴简历.txt", {type: "text/plain"}));
+      formData.set("channel", "粘贴简历");
+    }
     if (!formData.getAll("files").some((file) => file && file.size > 0)) {
       window.AdminUI?.showToast("请选择文件", "支持 txt、md、pdf、docx。", "error");
       return;
     }
-    const submit = uploadForm.querySelector('button[type="submit"]');
-    submit.disabled = true;
+    workspace.inert = true;
     try {
       const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || "";
       const response = await fetch("/api/import/files", { method: "POST", body: formData, headers: { Accept: "application/json", "X-CSRF-Token": csrfToken } });
@@ -277,12 +330,41 @@ document.addEventListener("DOMContentLoaded", () => {
       if (data.errors?.length) sessionStorage.setItem('importErrors', data.errors.map(x=>`${x.filename}: ${x.error}`).join('；'));
       window.AdminUI?.showToast("导入任务已创建", data.message, "success");
       renderPreview(data.task);
-      window.location.href = `/import?task_id=${encodeURIComponent(data.task.id)}`;
+      const url = new URL("/import", window.location.origin);
+      url.searchParams.set("task_id", data.task.id);
+      if (jobSelect.value) url.searchParams.set("job_id", jobSelect.value);
+      window.location.href = url.href;
     } catch (error) {
       window.AdminUI?.showToast("上传失败", error.message, "error");
     } finally {
-      submit.disabled = false;
+      workspace.inert = false;
     }
+  });
+
+  const parseTask = async (taskId) => {
+    const response = await fetch(`/api/import/tasks/${taskId}/parse`, {
+      method: "POST", headers: {"X-CSRF-Token": document.querySelector('meta[name="csrf-token"]').content}
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || "解析失败");
+    return data;
+  };
+
+  document.getElementById("parsePending")?.addEventListener("click", async (event) => {
+    if (!canSwitch()) return;
+    const pending = document.querySelectorAll('[data-import-row][data-state="uploaded"]');
+    const button = event.currentTarget;
+    workspace.inert = true;
+    let failed = 0;
+    for (const [index, row] of pending.entries()) {
+      button.textContent = `正在解析 ${index + 1} / ${pending.length}`;
+      try {
+        const result = await parseTask(row.dataset.importRow);
+        if (!result.ok) failed++;
+      } catch { failed++; }
+    }
+    if (failed) sessionStorage.setItem("importErrors", `${failed} 份未解析成功，请在任务队列核对或重试。`);
+    window.location.reload();
   });
 
   document.addEventListener("click", async (event) => {
@@ -290,27 +372,39 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!button) return;
     const taskId = button.dataset.taskId;
     const action = button.dataset.importAction;
-    button.disabled = true;
+    if (["view", "parse", "parse-preview"].includes(action) && !canSwitch()) return;
+    if (action.startsWith("confirm") && !document.getElementById("previewEdit").reportValidity()) return;
+    workspace.inert = true;
     try {
       if (action === "view") {
         await fetchTask(taskId);
-        preview.focus({ preventScroll: true });
-        if (window.matchMedia('(max-width: 979px)').matches) preview.scrollIntoView({ block: 'start' });
-      } else if (action === "parse") {
-        const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || "";
-        const response = await fetch(`/api/import/tasks/${taskId}/parse`, { method: "POST", headers: { Accept: "application/json", "X-CSRF-Token": csrfToken } });
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.detail || "解析失败");
+      } else if (action === "parse" || action === "parse-preview") {
+        const data = await parseTask(taskId);
         window.AdminUI?.showToast(data.ok ? "解析完成" : "解析失败", data.message, data.ok ? "success" : "error");
         renderPreview(data.task);
-      } else if (action === "supplement") {
-        const body = new FormData(document.getElementById('previewEdit'));
-        body.set('version', activeTask.preview.revision);
-        const response = await fetch(`/api/import/tasks/${taskId}/supplement`, {method:'POST',body,headers:{'X-CSRF-Token':document.querySelector('meta[name="csrf-token"]').content}});
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.detail || '补充失败');
-        renderPreview(data.task);
-      } else if (action === "confirm" || action === "confirm-evaluate") {
+      } else if (["supplement", "confirm", "confirm-evaluate"].includes(action)) {
+        const changes = edits();
+        if (changes.length) {
+          const previousMatch = activeTask.duplicate;
+          const fields = new FormData();
+          for (const field of changes) fields.set(field.name, field.value);
+          fields.set("version", activeTask.preview.revision);
+          const saved = await fetch(`/api/import/tasks/${taskId}/supplement`, {
+            method: "POST", body: fields, headers: {"X-CSRF-Token": document.querySelector('meta[name="csrf-token"]').content}
+          });
+          const result = await saved.json();
+          if (!saved.ok) throw new Error(result.detail || "补充失败");
+          renderPreview(result.task);
+          const match = result.task.duplicate;
+          if (previousMatch?.candidate_id !== match?.candidate_id || (!previousMatch?.email_conflict && match?.email_conflict)) {
+            window.AdminUI.showToast("查重结果已变化", "请核对候选人和邮箱后再次确认入库。", "info");
+            return;
+          }
+        }
+        if (action === "supplement") {
+          window.AdminUI.showToast("已保存", "请核对预览后确认入库。", "success");
+          return;
+        }
         const body = new FormData();
         body.set('version', activeTask.preview.revision);
         body.set("start_evaluation", action === "confirm-evaluate" ? "true" : "false");
@@ -332,16 +426,22 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch (error) {
       window.AdminUI?.showToast("操作失败", error.message, "error");
     } finally {
-      button.disabled = false;
+      workspace.inert = false;
+      if (["view", "parse", "parse-preview"].includes(action) && String(activeTask?.id) === taskId) {
+        preview.focus({ preventScroll: true });
+        if (window.matchMedia('(max-width: 979px)').matches) preview.scrollIntoView({ block: 'start' });
+      }
     }
   });
 
   document.getElementById("refreshImportTasks")?.addEventListener("click", () => window.location.reload());
   const initialTaskId = new URLSearchParams(window.location.search).get('task_id');
   const batchErrors = sessionStorage.getItem('importErrors');
-  if (batchErrors) { window.AdminUI?.showToast('部分文件未上传', batchErrors, 'error'); sessionStorage.removeItem('importErrors'); }
+  if (batchErrors) { window.AdminUI?.showToast('部分简历需要处理', batchErrors, 'error'); sessionStorage.removeItem('importErrors'); }
   if (initialTaskId && /^\d+$/.test(initialTaskId)) {
-    fetchTask(initialTaskId).catch((error) => window.AdminUI?.showToast('读取任务失败', error.message, 'error'));
+    workspace.inert = true;
+    fetchTask(initialTaskId).catch((error) => window.AdminUI?.showToast('读取任务失败', error.message, 'error'))
+      .finally(() => { workspace.inert = false; });
   }
 
 });

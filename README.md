@@ -62,11 +62,12 @@
 
 ## 功能特性
 
-- **简历采集与整理** — 上传 TXT、Markdown、PDF、DOCX 简历；提取内容、识别缺失字段，支持人工补充与姓名、手机号查重。
+- **岗位管理** — 维护招聘类型、负责人和岗位要求（JD），按岗位查看投递。修改岗位名称或 JD 后会提示重新评估，保留已有招聘进度。
+- **简历采集与整理** — 批量上传 TXT、Markdown、文字版 PDF、DOCX，或直接粘贴文字。逐份核对原文、补齐资料，按姓名和手机号查重。
 - **有依据的 AI 评估** — 对照岗位 JD 生成结构化评分、匹配证据与待核实项；支持 OpenAI-compatible 模型接口，评估结果交由 HR 复核。
 - **按投递推进招聘** — 同一候选人可投递多个岗位，分别记录进度；支持秋招与实习，实习初筛通过后自动跳过测评、笔试环节，进入面试。
-- **面试预约与反馈** — 生成候选时段和公开预约链接，收集多轮面试反馈；候选人确认预约时通过腾讯会议建会，支持改期、取消及结果未知时的查询核实。
-- **Offer 与入职衔接** — 生成草稿和审批摘要，人工审批后发放；候选人在线接受或拒绝，接受后自动生成入职任务，由 HR 确认到岗。
+- **面试预约与反馈** — 指定面试官，选择线下地点或腾讯会议。候选人通过链接选时，HR 可改期、取消和登记多轮反馈。
+- **Offer 与入职衔接** — 审批后可发邮件或单独转交答复链接。候选人接受后自动生成入职任务，由 HR 确认到岗。
 - **工作台与招聘看板** — 按招聘阶段查看候选人，支持关键词、岗位筛选与看板/列表切换；提供今日面试、内部面试月历、漏斗统计、浅色与深色主题。
 - **跟进、通知与导出** — 跟踪超时任务，支持 SMTP 邮件、企业微信群机器人通知和 XLSX/CSV 导出；导出文件可人工上传至腾讯文档。
 - **记录可追溯** — SQLite 保存业务状态与审计日志；管理端需要登录，个人发件邮箱按 HR 账号配置，模型密钥可在设置页保存或清除。
@@ -83,9 +84,10 @@ AI 提供辅助意见，筛选、面试结论、Offer 和到岗确认保留人�
 git clone https://github.com/IT-coder-Yy/Super-Recruitment.git
 cd Super-Recruitment
 .\scripts\setup.ps1
+conda run --no-capture-output -n testin python -m app.accounts create first-admin --admin
 ```
 
-安装脚本会创建或复用 `testin` Conda 环境、安装 [requirements.txt](requirements.txt)，并在 `.env` 不存在时根据 [.env.example](.env.example) 创建配置并生成随机会话密钥。模型、邮箱和会议服务按下方说明配置。
+安装脚本会创建或复用 `testin` Conda 环境、安装 [requirements.txt](requirements.txt)，并在 `.env` 不存在时根据 [.env.example](.env.example) 创建配置并生成随机会话密钥。最后一行只在首次建号时执行，按提示设置至少 12 个字符的密码。已有账号可直接登录。
 
 <details>
 <summary>不使用 Conda：手动安装</summary>
@@ -96,6 +98,7 @@ cd Super-Recruitment
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 . .\scripts\initialize_env.ps1
+.\.venv\Scripts\python.exe -m app.accounts create first-admin --admin
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
@@ -106,7 +109,7 @@ python -m venv .venv
 | 服务 | 配置项 | 配置说明 |
 | --- | --- | --- |
 | **AI 模型** | `LLM_PROVIDER`、`LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY` | 填写兼容接口地址、模型与密钥，并选择 `openai_compatible` 后启用在线评估。 |
-| **腾讯会议** | `MEETING_PROVIDER`、`TENCENT_MEETING_TOKEN` | 设置 `tencent_mcp` 并提供个人 Token 后，候选人才能确认预约。 |
+| **腾讯会议** | `MEETING_PROVIDER`、`TENCENT_MEETING_TOKEN` | 线上预约需要设置 `tencent_mcp` 并提供个人 Token。线下面试只需填写地点和面试官。 |
 | **邮件** | `SMTP_HOST`、`SMTP_PORT`、`SMTP_SSL`、`SMTP_USERNAME`、`SMTP_PASSWORD`、`SMTP_FROM` | 配置发件服务器和发件地址后，可发送测评、笔试、面试邀请和 Offer 邮件。 |
 | **企业微信 · 可选** | `WECOM_WEBHOOK_URL` | 配置企业微信群机器人 Webhook，用于发送内部通知。 |
 | **公开访问地址** | `APP_PUBLIC_BASE_URL` | 生成候选人预约与 Offer 链接，默认 `http://127.0.0.1:8000`；跨设备使用时应改为候选人能够访问的地址。 |
@@ -165,11 +168,13 @@ SMTP_FROM=同一个QQ邮箱
 
 首次使用可按以下顺序操作。
 
-1. 在 **数据采集** 上传简历文件，核对解析结果后确认入库。试用时可使用[样本简历](samples/resumes)。
-2. 解析并补充缺失字段，确认入库后启动 **AI 评估**，查看评分依据并人工复核。
-3. 秋招初筛通过后，在 **测评与笔试** 发卷并登记结论。实习初筛通过后直接进入面试。在 **面试排期** 生成时段，让候选人通过预约链接选时，再提交面试反馈。
-4. 创建并审批 **Offer**，发送录用邮件。候选人接受后进入 **入职跟进**。
+1. 在 **岗位管理** 创建岗位，选择“为此岗位导入简历”。可上传[虚构样本](samples/resumes)或粘贴文字，扫描件需先自行提取文字。
+2. 在 **数据采集** 解析简历，核对姓名、手机号、邮箱和查重结果，逐份确认入库。在候选人详情填写人工初筛依据和结论，或启用 AI 评估后复核。
+3. 秋招初筛通过后，在 **测评与笔试** 发卷并登记结论。实习直接进入面试。生成时段后让候选人通过预约链接选时，再提交面试反馈。
+4. 填写 **Offer** 条款并审批，选择邮件或转交链接。退回或修改条款会作废旧链接。候选人接受后，在 **入职跟进** 登记报到信息、完成准备事项，最后独立确认到岗。
 5. 查看 **跟进中心、数据看板与审计日志**，按需导出 XLSX/CSV。
+
+本机试用可选 **实习 → 人工初筛 → 线下面试 → 生成转交链接**，全程无需配置外部服务。使用默认地址时，请在同一台电脑的无痕窗口打开候选人链接。链接含个人信息，Offer 还含薪资，请只转交给本人。
 
 接口说明见 [API 文档](http://127.0.0.1:8000/docs)，服务状态见 [健康检查](http://127.0.0.1:8000/health)。停止本项目服务可运行 `.\scripts\stop.ps1`。
 

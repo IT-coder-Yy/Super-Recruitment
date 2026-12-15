@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from string import ascii_letters, digits
 from typing import Any
 
 
+# 只折叠联系方式可能用到的全角字符，保留中文标点等原文证据。
+_CONTACT_CHARS = {ord(c) + 0xFEE0: c for c in ascii_letters + digits + "@._%+-"}
+# 先按分隔符取完整地址，用于脱敏。仅将能完整识别的邮箱用作收件人。
+_SEPARATORS = r"""\s,，。;；:：、()（）<>【】\[\]|｜"“”"""
 EMAIL_PATTERN = re.compile(
-    r"(?<![\w.+-])([A-Z0-9._%+-])([A-Z0-9._%+-]*)(@[A-Z0-9.-]+\.[A-Z]{2,})(?![\w.-])",
-    re.IGNORECASE,
+    rf"(?<![^{_SEPARATORS}])(?:电子邮箱|邮箱|电子邮件)?([^{_SEPARATORS}@]+)[ \t]*@[ \t]*([\w-]+(?:\.[\w-]+)+)"
 )
+_EMAIL_END = re.compile(rf"\.?(?:$|[{_SEPARATORS}])")
+_RECIPIENT = re.compile(r"[\w%+-]+(?:\.[\w%+-]+)*@(?:[a-z0-9-]+\.)+[a-z]{2,}", re.I | re.ASCII)
 PHONE_PATTERN = re.compile(
-    r"(?<!\d)(?:\+?86[-\s]?)?(1[3-9]\d)[-\s]?(\d{4})[-\s]?(\d{4})(?!\d)"
+    r"(?<!\d)(?:(?:\+?86|0086)[-\s]*)?(1[3-9]\d)[-\s\u2010-\u2014]*(\d{4})[-\s\u2010-\u2014]*(\d{4})(?!\d)"
 )
 ID_CARD_PATTERN = re.compile(
     r"(?<![0-9A-Z])(\d{6})(\d{8})(\d{3}[0-9X])(?![0-9A-Z])",
@@ -21,21 +27,26 @@ ID_CARD_PATTERN = re.compile(
 LEGACY_ID_CARD_PATTERN = re.compile(r"(?<!\d)(\d{6})(\d{5})(\d{4})(?!\d)")
 
 
+def iter_contacts(text: str) -> Iterator[tuple[str, str]]:
+    source = text.translate(_CONTACT_CHARS)
+    if "@" in source:
+        for match in EMAIL_PATTERN.finditer(source):
+            address = "@".join(match.groups())
+            if len(address) <= 254 and _EMAIL_END.match(source, match.end()) and _RECIPIENT.fullmatch(address):
+                yield "email", address
+        # QQ 邮箱等可能用纯数字账号，不能当作额外的手机号。
+        source = EMAIL_PATTERN.sub("@", source)
+    for match in PHONE_PATTERN.finditer(source):
+        yield "phone", "".join(match.groups())
+
+
 def extract_contact_info(text: str | None) -> dict[str, str | None]:
     """在本地提取联系方式，供入库使用；提取结果不会发送给在线模型。"""
-
-    source = text or ""
-    phone_match = PHONE_PATTERN.search(source)
-    email_match = EMAIL_PATTERN.search(source)
-    id_match = ID_CARD_PATTERN.search(source) or LEGACY_ID_CARD_PATTERN.search(source)
-
-    phone = None
-    if phone_match:
-        phone = "".join(phone_match.groups())
-
-    email = email_match.group(0) if email_match else None
-    id_card = id_match.group(0) if id_match else None
-    return {"phone": phone, "email": email, "id_card": id_card}
+    contacts = {}
+    for key, value in iter_contacts(text or ""):
+        contacts.setdefault(key, value)
+    id_match = ID_CARD_PATTERN.search(text or "") or LEGACY_ID_CARD_PATTERN.search(text or "")
+    return {"phone": contacts.get("phone"), "email": contacts.get("email"), "id_card": id_match.group() if id_match else None}
 
 
 def redact_text(text: str | None) -> str:
@@ -44,23 +55,22 @@ def redact_text(text: str | None) -> str:
     if not text:
         return ""
 
-    redacted = EMAIL_PATTERN.sub(
-        lambda match: f"{match.group(1)}***{match.group(3)}",
-        text,
-    )
-    redacted = ID_CARD_PATTERN.sub(
-        lambda match: f"{match.group(1)}********{match.group(3)[-4:]}",
-        redacted,
-    )
-    redacted = LEGACY_ID_CARD_PATTERN.sub(
-        lambda match: f"{match.group(1)}*****{match.group(3)}",
-        redacted,
-    )
-    redacted = PHONE_PATTERN.sub(
-        lambda match: f"{match.group(1)}****{match.group(3)}",
-        redacted,
-    )
-    return redacted
+    # 全角转换一对一，只用转换后的副本定位。其余内容必须能逐字回溯到原文。
+    source = text.translate(_CONTACT_CHARS)
+    # 邮箱仅遮住账号，域名仍可见。区分整个匹配的终点和已遮盖部分的终点。
+    spans = [(m.start(1), m.end(), m.end(1), f"{m[1][0]}***@{m[2]}") for m in EMAIL_PATTERN.finditer(source)]
+    for pattern, mask in ((ID_CARD_PATTERN, "********"), (LEGACY_ID_CARD_PATTERN, "*****"), (PHONE_PATTERN, "****")):
+        spans.extend((m.start(), m.end(), m.end(), m[1] + mask + m[3]) for m in pattern.finditer(source))
+    parts, cursor, masked_until = [], 0, 0
+    for start, end, mask_end, replacement in sorted(spans, key=lambda span: span[0]):
+        if start >= cursor:
+            parts.extend((text[cursor:start], replacement))
+            cursor, masked_until = end, mask_end
+        elif end > masked_until:
+            # 数字邮箱的账号已被遮盖。其他重叠匹配可能露出另一项，合并后整体遮盖。
+            parts[-1] = "***"
+            cursor = masked_until = max(cursor, end)
+    return "".join(parts) + text[cursor:]
 
 
 def redact_data(value: Any) -> Any:

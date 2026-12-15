@@ -5,6 +5,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const base = process.env.TALENTFLOW_URL;
 assert.match(base || '', /^http:\/\/127\.0\.0\.1:801[2-9]$/, '必须显式选择隔离验收服务');
+const localDate = (days=0) => new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(Date.now()+days*86400000);
 const recruitment = process.env.UI_RECRUITMENT_TYPE || 'autumn';
 assert.ok(['autumn','internship'].includes(recruitment));
 assert.ok(process.env.UI_USERNAME && process.env.UI_PASSWORD, '请设置隔离验收账号');
@@ -23,7 +24,8 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || '.test-runs/ui-flow
     const action=await form.getAttribute('action');
     assert.equal(await form.evaluate(f=>f.checkValidity()),true,await form.evaluate(f=>Array.from(f.elements).filter(e=>e.validity && !e.validity.valid).map(e=>e.name+': '+e.validationMessage).join(';')));
     const response=page.waitForResponse(r=>r.url()===base+action && r.request().method()==='POST').then(r=>r.json());
-    const [result]=await Promise.all([response,page.waitForNavigation({waitUntil:'domcontentloaded'}),form.locator('button[type=submit]').first().click()]);
+    // 同页锚点会先变更地址再刷新，等新页面就绪后才能做下一步。
+    const [result]=await Promise.all([response,page.waitForEvent('domcontentloaded'),form.locator('button[type=submit]').first().click()]);
     assert.equal(result.ok,true,JSON.stringify(result)); return result;
   }
   try{
@@ -43,18 +45,22 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || '.test-runs/ui-flow
         {name:'batch-broken.pdf',mimeType:'application/pdf',buffer:Buffer.from('broken pdf')},
         {name:'batch-empty.txt',mimeType:'text/plain',buffer:Buffer.alloc(0)}
       ]);
-      const response=page.waitForResponse(r=>r.url()===base+'/api/import/files'&&r.request().method()==='POST').then(r=>r.json());
-      const [uploaded]=await Promise.all([response,page.waitForURL(/\/import\?task_id=/),form.locator('button[type=submit]').click()]);
-      assert.equal(uploaded.tasks.length,2); assert.equal(uploaded.errors.length,1);
-      const csrf=await page.locator('meta[name=csrf-token]').getAttribute('content');
+      await Promise.all([page.waitForURL(/\/import\?task_id=/),form.locator('button[type=submit]').click()]);
+      const warning=await page.locator('#toastStack [role=alert] p').innerText();
+      assert.match(warning,/batch-empty\.txt: 上传文件不能为空/);
+      assert.equal(await page.locator('[data-state=uploaded]').count(),2);
+      await Promise.all([page.waitForNavigation(),page.locator('#parsePending').click()]);
       const states=[];
-      for(const task of uploaded.tasks){
-        const parsed=await(await context.request.post(base+`/api/import/tasks/${task.id}/parse`,{headers:{'X-CSRF-Token':csrf}})).json();
-        states.push(parsed.task.status);
-        await page.goto(base+`/import?task_id=${task.id}`); await shot('batch-'+parsed.task.status);
+      for(const filename of ['batch-good.txt','batch-broken.pdf']){
+        const row=page.locator('[data-import-row]').filter({hasText:filename});
+        const state=await row.getAttribute('data-state');
+        states.push(state);
+        await row.locator('[data-import-action=view]').click();
+        await page.locator('#importPreview .key-status').filter({hasText:filename}).waitFor();
+        await shot('batch-'+state);
       }
       assert.deepEqual(states,['needs_review','failed']); assert.deepEqual(errors,[]);
-      await fs.writeFile(path.join(output,'batch-results.json'),JSON.stringify({status:'passed',states,upload_errors:uploaded.errors,errors},null,2));
+      await fs.writeFile(path.join(output,'batch-results.json'),JSON.stringify({status:'passed',states,upload_errors:[warning],errors},null,2));
       return;
     }
     if(process.env.UI_VERIFY_RESTART==='1'){
@@ -129,9 +135,20 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || '.test-runs/ui-flow
       await submit(decide); await state(next);
       steps.push(kind+' 预览、SMTP 邮件、发放不推进、HR 通过');
     }
+    await page.goto(base+'/import?page=2');
+    const jobs = form.locator('[name=job_id]');
+    const jobId = await jobs.locator('option').filter({hasText:jobTitle}).getAttribute('value');
+    await jobs.selectOption(jobId);
+    await page.locator('.import-workspace a[rel=prev]').click();
+    assert.equal(await jobs.inputValue(),jobId);
+    assert.equal(new URL(page.url()).searchParams.get('job_id'),jobId);
     const rounds=[];
     for(const action of ['next_round','offer']){
-    await submit(page.locator(`form[action="/api/applications/${appId}/schedule"]`).first());
+    await page.goto(base+candidateUrl+'?application_id='+appId);
+    const schedule=page.locator(`form[action="/api/applications/${appId}/schedule"]`);
+    await schedule.locator('[name=meeting_mode]').selectOption('tencent');
+    await schedule.locator('[name=interviewer]').fill('验收面试官');
+    await submit(schedule);
     const current=await(await context.request.get(base+'/api'+candidateUrl)).json(); const interviewId=current.applications[0].interview_id;
     rounds.push(interviewId);
     await page.goto(base+`/interviews#interview-${interviewId}`);
@@ -157,7 +174,7 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || '.test-runs/ui-flow
     await page.goto(base+'/offers');
     await page.getByRole('link',{name,exact:true}).click();
     const terms=page.locator('form[action$="/terms"]');
-    for(const [key,value] of Object.entries({company_name:'虚构验收公司',job_title:'虚构后端实习生',office_location:'虚构办公区',report_location:'虚构前台',salary:'虚构：300 元/天',subsidy:'无',report_time:new Date(Date.now()+7*86400000).toISOString().slice(0,10),expires_at:new Date(Date.now()+3*86400000).toISOString().slice(0,16)})) await terms.locator(`[name=${key}]`).fill(value);
+    for(const [key,value] of Object.entries({company_name:'虚构验收公司',job_title:'虚构后端实习生',office_location:'虚构办公区',report_location:'虚构前台',salary:'虚构：300 元/天',subsidy:'无',report_time:localDate(7),expires_local:localDate(3)+'T18:00'})) await terms.locator(`[name=${key}]`).fill(value);
     await shot('03-offer-terms'); await submit(terms);
     const offerId=(await terms.getAttribute('action')).split('/')[3];
     const returned=page.locator(`form[action="/api/offers/${offerId}/return"]`);
@@ -175,12 +192,12 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || '.test-runs/ui-flow
     await state('onboarding'); steps.push('条款编辑、退回修改、重审、邮件发放、候选人接受');
     await page.goto(base+'/onboarding');
     const registration=page.locator(`form[action="/api/applications/${appId}/onboarding"]`);
-    await registration.locator('[name=expected_date]').fill(new Date().toISOString().slice(0,10));
+    await registration.locator('[name=expected_date]').fill(localDate());
     await registration.locator('[name=location]').fill('虚构前台'); await registration.locator('[name=note]').fill('虚构入职登记');
     await submit(registration);
     for(const action of ['needs_supplement','update','defer','update']){
       await registration.locator('[name=action]').selectOption(action);
-      await registration.locator('[name=expected_date]').fill(new Date(Date.now()+(action==='defer'?10:0)*86400000).toISOString().slice(0,10));
+      await registration.locator('[name=expected_date]').fill(localDate(action==='defer'?10:0));
       await registration.locator('[name=note]').fill('虚构办理：'+action);
       await submit(registration); await state('onboarding');
     }
@@ -200,7 +217,7 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || '.test-runs/ui-flow
     while(await tasks.locator('button[type=submit]').count()) await submit(tasks.locator('form').first());
     await state('onboarding');
     await registration.locator('[name=action]').selectOption('join');
-    await registration.locator('[name=actual_date]').fill(new Date().toISOString().slice(0,10));
+    await registration.locator('[name=actual_date]').fill(localDate());
     await registration.locator('[name=note]').fill('虚构验收：HR 已现场核实到岗');
     await shot('05-independent-arrival'); await submit(registration); await state('joined');
     await shot('06-joined'); steps.push('入职登记、四项准备完成仍未到岗、HR 独立确认到岗');

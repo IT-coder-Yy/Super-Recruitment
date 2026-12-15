@@ -8,6 +8,7 @@ import ssl
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import desc, select, update
 from sqlalchemy.orm import Session
@@ -125,7 +126,8 @@ def submit_interview_feedback(
         after_data=interview.feedback,
     )
     session.flush()
-    return {"application_id": application.id, "status": application.status.value}
+    return {"application_id": application.id, "status": application.status.value,
+            "offer_id": offer.id if next_action == "offer" else None}
 
 
 def create_offer(
@@ -217,8 +219,11 @@ def save_offer_terms(session: Session, offer_id: int, values: dict, *, version: 
         raise ValueError("邮件已发送或送达待核实，不能改写条款")
     before = offer_snapshot(offer)
     report = datetime.fromisoformat(values["report_time"])
-    expiry = _as_utc_aware(datetime.fromisoformat(values["expires_at"]))
-    if report.date() < utc_now().date() or expiry <= utc_now():
+    if "expires_local" in values:
+        expiry = datetime.fromisoformat(values["expires_local"]).replace(tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(timezone.utc)
+    else:
+        expiry = _as_utc_aware(datetime.fromisoformat(values["expires_at"]))
+    if report.date() < beijing_time(utc_now()).date() or expiry <= utc_now():
         raise ValueError("报到日期不能早于今天，Offer 有效期须在未来")
     for key in ("job_title", "company_name", "office_location", "report_location"):
         setattr(offer, key, values[key].strip())
@@ -230,13 +235,19 @@ def save_offer_terms(session: Session, offer_id: int, values: dict, *, version: 
         raise ValueError("请补齐条款：" + "、".join(missing))
     offer.content = build_offer_content(candidate_name=offer.candidate_name, company_name=offer.company_name,
         job_title=offer.job_title, report_time=offer.report_time, report_location=offer.report_location, office_location=offer.office_location)
-    offer.content += f"\n【薪资】{offer.terms['salary']}\n【补贴】{offer.terms['subsidy']}\n【有效期】{expiry.isoformat()}"
+    offer.content += f"\n【薪资】{offer.terms['salary']}\n【补贴】{offer.terms['subsidy']}\n【有效期】{beijing_time(expiry):%Y-%m-%d %H:%M}（北京时间）"
     offer.status, offer.candidate_token = OfferStatus.PENDING_APPROVAL, None
     session.add(OfferApproval(offer_id=offer.id, status=OfferApprovalStatus.PENDING, snapshot=offer_snapshot(offer)))
     write_audit_log(session, actor="HR", action="offer.terms_revised", entity_type="offer", entity_id=offer.id,
                     before_data=before, after_data=offer_snapshot(offer))
     session.flush()
     return offer
+
+
+def offer_expired(offer: Offer) -> bool:
+    """过期不覆盖候选人已作出的最终答复。"""
+    return (offer.status not in {OfferStatus.ACCEPTED, OfferStatus.DECLINED}
+            and offer.expires_at is not None and _as_utc_aware(offer.expires_at) <= utc_now())
 
 
 def approve_offer(session: Session, offer_id: int, *, approver: str = "管理员", reason: str = "单级审批通过", version: int | None = None) -> Offer:
@@ -251,7 +262,7 @@ def approve_offer(session: Session, offer_id: int, *, approver: str = "管理员
     missing = missing_offer_terms(offer)
     if missing:
         raise ValueError("审批前请补齐：" + "、".join(missing))
-    if _as_utc_aware(offer.expires_at) <= utc_now():
+    if offer_expired(offer):
         raise ValueError("Offer 已过期，请更新条款后重新审批")
     approval = OfferApproval(offer_id=offer.id, status=OfferApprovalStatus.APPROVED, approver=current_actor.get() or approver,
                             decision_reason=reason, decided_at=utc_now(), snapshot=snapshot)
@@ -268,17 +279,14 @@ def return_offer(session: Session, offer_id: int, *, version: int, reason: str) 
         raise ValueError("请在当前条款版本下填写退回原因")
     if session.scalar(select(Notification.id).where(Notification.target_type == "offer", Notification.target_id == offer.id, Notification.channel == "email", Notification.status.not_in([NotificationStatus.FAILED, NotificationStatus.MOCKED])).limit(1)):
         raise ValueError("发送结果待核实或已送达，不能退回")
-    offer.status = OfferStatus.DRAFT
+    offer.status, offer.candidate_token = OfferStatus.DRAFT, None
     session.add(OfferApproval(offer_id=offer.id, status=OfferApprovalStatus.REJECTED, approver=current_actor.get() or "HR",
                              decision_reason=reason, decided_at=utc_now(), snapshot=offer_snapshot(offer)))
     write_audit_log(session, actor="HR", action="offer.returned", entity_type="offer", entity_id=offer.id, after_data={"reason": reason, "version": version})
     return offer
 
 
-def send_offer(session: Session, offer_id: int, *, actor: str = "本地管理员") -> Offer:
-    offer = lock_record(session, Offer, offer_id)
-    if offer.status in {OfferStatus.SENT, OfferStatus.ACCEPTED, OfferStatus.DECLINED}:
-        return offer
+def _check_release(session: Session, offer: Offer) -> None:
     if offer.status != OfferStatus.APPROVED:
         raise ValueError("请先审批 Offer，再发放")
     if offer.application.status != ApplicationStatus.OFFER_PENDING:
@@ -288,8 +296,35 @@ def send_offer(session: Session, offer_id: int, *, actor: str = "本地管理员
     approval = session.scalar(select(OfferApproval).where(OfferApproval.offer_id == offer.id, OfferApproval.status == OfferApprovalStatus.APPROVED).order_by(OfferApproval.id.desc()))
     if not approval or approval.snapshot != offer_snapshot(offer):
         raise ValueError("当前条款没有对应审批快照，请重新审批")
-    if missing_offer_terms(offer) or _as_utc_aware(offer.expires_at) <= utc_now():
+    if missing_offer_terms(offer) or offer_expired(offer):
         raise ValueError("Offer 条款缺失或已过期")
+
+
+def issue_offer_link(session: Session, offer_id: int, *, version: int) -> Offer:
+    """HR 手动转交的链接。只开放答复，不登记邮件送达。"""
+    offer = lock_record(session, Offer, offer_id)
+    if version != (offer.terms or {}).get("revision", 0):
+        raise ValueError("条款已更新，请刷新后核对")
+    _check_release(session, offer)
+    if _has_issued_link(session, offer):
+        return offer
+    if session.scalar(select(Notification.id).where(
+        Notification.target_type == "offer", Notification.target_id == offer.id,
+        Notification.channel == "email", Notification.status.in_(
+            [NotificationStatus.SENDING, NotificationStatus.UNKNOWN, NotificationStatus.SENT]),
+    ).limit(1)):
+        raise ValueError("请先核实邮件发送结果，避免重复发放")
+    offer.candidate_token = secrets.token_urlsafe(24)
+    write_audit_log(session, actor="HR", action="offer.link_issued", entity_type="offer", entity_id=offer.id,
+                    after_data={"version": version, "candidate_link_sha256": hashlib.sha256(offer.candidate_token.encode()).hexdigest()})
+    return offer
+
+
+def send_offer(session: Session, offer_id: int, *, actor: str = "本地管理员") -> Offer:
+    offer = lock_record(session, Offer, offer_id)
+    if offer.status in {OfferStatus.SENT, OfferStatus.ACCEPTED, OfferStatus.DECLINED}:
+        return offer
+    _check_release(session, offer)
     if not offer.candidate_token:
         offer.candidate_token = secrets.token_urlsafe(24)
     from app.config import public_url
@@ -313,7 +348,7 @@ def record_offer_delivery(session: Session, offer_id: int, notification: Notific
         if offer.application.status == ApplicationStatus.OFFER_PENDING:
             transition_application(session, offer.application_id, ApplicationStatus.OFFER_SENT, actor=actor,
                                    is_human_action=True, reason="Offer 送达已确认")
-        if offer.expires_at and _as_utc_aware(offer.expires_at) <= utc_now():
+        if offer_expired(offer):
             offer.status = OfferStatus.EXPIRED
     elif offer.sent_at is not None or offer.status not in (OfferStatus.ACCEPTED, OfferStatus.DECLINED, OfferStatus.EXPIRED):
         return offer
@@ -323,16 +358,16 @@ def record_offer_delivery(session: Session, offer_id: int, notification: Notific
     return offer
 
 
-def _has_issued_legacy_link(session: Session, offer: Offer) -> bool:
+def _has_issued_link(session: Session, offer: Offer) -> bool:
     if (offer.status != OfferStatus.APPROVED or not offer.candidate_token
             or offer.application.status != ApplicationStatus.OFFER_PENDING):
         return False
     # 退回或修改条款会终止旧链接，即使 HR 随后重新审批。
     last_change = session.scalar(select(AuditLog).where(
         AuditLog.entity_type == "offer", AuditLog.entity_id == offer.id,
-        AuditLog.action.in_(["offer.delivery_corrected", "offer.returned", "offer.terms_revised"]),
+        AuditLog.action.in_(["offer.link_issued", "offer.delivery_corrected", "offer.returned", "offer.terms_revised"]),
     ).order_by(AuditLog.id.desc()).limit(1))
-    if last_change is None or last_change.action != "offer.delivery_corrected":
+    if last_change is None or last_change.action not in {"offer.delivery_corrected", "offer.link_issued"}:
         return False
     correction = last_change.after_data or {}
     if "candidate_link_sha256" in correction:
@@ -347,11 +382,9 @@ def _has_issued_legacy_link(session: Session, offer: Offer) -> bool:
 
 def offer_reply_status(session: Session, offer: Offer) -> OfferStatus | None:
     """返回已发放且尚未答复的链接在当前时刻的状态。"""
-    if offer.status != OfferStatus.SENT and not _has_issued_legacy_link(session, offer):
+    if offer.status != OfferStatus.SENT and not _has_issued_link(session, offer):
         return None
-    if offer.expires_at and _as_utc_aware(offer.expires_at) <= utc_now():
-        return OfferStatus.EXPIRED
-    return OfferStatus.SENT
+    return OfferStatus.EXPIRED if offer_expired(offer) else OfferStatus.SENT
 
 
 def respond_offer(
@@ -387,7 +420,7 @@ def respond_offer(
 
     if offer.status == OfferStatus.APPROVED:
         transition_application(session, offer.application_id, ApplicationStatus.OFFER_SENT, actor="候选人",
-                               is_human_action=True, reason="候选人通过升级前已发放的 Offer 链接答复")
+                               is_human_action=True, reason="候选人通过已签发的 Offer 链接答复")
     offer.responded_at = utc_now()
     offer.response_note = note
     if accepted:
@@ -486,7 +519,7 @@ def build_offer_content(
         f"【报到时间】{report_time}\n"
         f"【报到地址】{report_location}\n"
         f"【办公地址】{office_location}\n\n"
-        "点击“接受”后即视为已签署链接中的录用通知函；逾期未确认，Offer 将自动失效。"
+        "点击“接受”后，系统将记录你的答复。逾期未确认，Offer 将自动失效。"
     )
 
 
@@ -561,7 +594,8 @@ def send_email_notification(
         if handover_id:
             raise ValueError("请先在通知中心为本次交接确认当前发件邮箱")
         raise ValueError("原发送邮箱与当前配置不同，请恢复原发件身份后重试")
-    if previous:
+    # Offer 退回重审或手动签发会换链接，即使条款版本相同，也要使用本次核准的正文。
+    if previous and target_type != "offer":
         recipient, subject, content = previous.recipient, previous.subject, previous.content
     delivery = {**sender, "retry_of": previous.id} if previous else sender
     if handover_id:
@@ -765,6 +799,10 @@ def _move_to_feedback_pending(
             )
         except InvalidStatusTransition:
             continue
+
+
+def beijing_time(value: datetime) -> datetime:
+    return _as_utc_aware(value).astimezone(ZoneInfo("Asia/Shanghai"))
 
 
 def _as_utc_aware(value: datetime) -> datetime:

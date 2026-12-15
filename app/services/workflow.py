@@ -43,7 +43,7 @@ class HumanActionRequired(PermissionError):
 
 
 APPLICATION_TRANSITIONS: dict[ApplicationStatus, frozenset[ApplicationStatus]] = {
-    ApplicationStatus.CAPTURED: frozenset({ApplicationStatus.PARSING}),
+    ApplicationStatus.CAPTURED: frozenset({ApplicationStatus.PARSING, ApplicationStatus.EVALUATION_REVIEW}),
     ApplicationStatus.PARSING: frozenset(
         {ApplicationStatus.NEEDS_REVIEW, ApplicationStatus.PARSED}
     ),
@@ -149,6 +149,7 @@ def get_or_create_job_version(
     data: JobCreate | Mapping[str, Any],
     *,
     actor: str = "system",
+    restore_previous: bool = False,
 ) -> tuple[Job, JobVersion, bool]:
     values = _to_dict(data)
     platform = str(values["platform"]).strip().casefold()
@@ -164,6 +165,7 @@ def get_or_create_job_version(
             Job.source_job_id == source_job_id,
         )
     )
+    title_changed = False
     if job is None:
         job = Job(
             platform=platform,
@@ -196,6 +198,7 @@ def get_or_create_job_version(
             write_audit_log(session, actor=actor, action="job.recruitment_type_changed", entity_type="job", entity_id=job.id,
                             before_data={"recruitment_type": job.recruitment_type}, after_data={"recruitment_type": recruitment_type})
             job.recruitment_type = recruitment_type
+        title_changed = job.title != values["title"]
         job.title = values["title"]
         job.department = values.get("department")
         job.owner = values.get("owner")
@@ -206,7 +209,13 @@ def get_or_create_job_version(
             JobVersion.version_hash == version_hash,
         )
     )
-    if existing_version:
+    # 只有主动编辑岗位才恢复历史 JD，重复导入不能切换当前版本。
+    restore = existing_version is not None and not existing_version.is_current and restore_previous
+    if title_changed or restore or existing_version is None:
+        session.execute(update(Evaluation).where(Evaluation.application_id.in_(
+            select(Application.id).where(Application.job_id == job.id)
+        )).values(is_stale=True))
+    if existing_version and not restore:
         return job, existing_version, False
 
     session.execute(
@@ -214,6 +223,9 @@ def get_or_create_job_version(
         .where(JobVersion.job_id == job.id, JobVersion.is_current.is_(True))
         .values(is_current=False)
     )
+    if existing_version:
+        existing_version.is_current = True
+        return job, existing_version, False
     latest_version = session.scalar(
         select(func.max(JobVersion.version_number)).where(
             JobVersion.job_id == job.id
@@ -229,9 +241,6 @@ def get_or_create_job_version(
     )
     session.add(job_version)
     session.flush()
-    session.execute(update(Evaluation).where(Evaluation.application_id.in_(
-        select(Application.id).where(Application.job_id == job.id)
-    )).values(is_stale=True))
     write_audit_log(
         session,
         actor=actor,
@@ -342,7 +351,8 @@ def transition_application(
         raise InvalidStatusTransition(
             f"不允许从 {current.value} 转换到 {target.value}"
         )
-    if target in HUMAN_ACTION_TARGETS and not is_human_action:
+    manual_screening = current == ApplicationStatus.CAPTURED and target == ApplicationStatus.EVALUATION_REVIEW
+    if (target in HUMAN_ACTION_TARGETS or manual_screening) and not is_human_action:
         raise HumanActionRequired(f"转换到 {target.value} 需要人工操作")
 
     before = {"status": current.value, "decision_reason": application.decision_reason}

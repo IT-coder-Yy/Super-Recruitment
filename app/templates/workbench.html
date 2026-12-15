@@ -67,7 +67,9 @@
     <div class="wb-no-results" data-workbench-empty {% if pager is defined and pager.rows or pager is undefined and workbench.active_count %}hidden{% endif %}>
       <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#users"/></svg>
       {% if pager is defined and (pager.params.q or pager.params.job_id or pager.params.page > 1) %}<h3>本页没有匹配的候选人</h3>
-      {% else %}<h3>暂无进行中的候选人</h3><a class="button" href="/import">导入简历</a>{% endif %}
+      {% else %}<h3>暂无进行中的候选人</h3>
+        <p>先创建岗位并填写要求，再导入简历。确认入库后即可人工初筛。</p>
+        <a class="button button-primary" href="/jobs">创建岗位</a> <a class="button" href="/import">导入简历</a>{% endif %}
     </div>
     {% include "_candidate_pager.html" %}
     <p class="wb-board-footnote">AI 评估仅供参考，招聘决定由人工确认。</p>

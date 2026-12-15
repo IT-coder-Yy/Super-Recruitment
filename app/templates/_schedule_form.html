@@ -1,0 +1,22 @@
+{% set onsite = arrangement and (arrangement.meeting_request or {}).get('mode') == 'onsite' %}
+<form method="post" action="/api/applications/{{ application_id }}/schedule" class="stack-sm" style="flex-basis:100%" data-schedule-form>
+  {% if arrangement %}<input type="hidden" name="booking_token" value="{{ arrangement.booking_token or '' }}">{% endif %}
+  <div class="form-grid">
+    <label class="field">面试方式
+      <select name="meeting_mode" class="select" required>
+        <option value="">请选择面试方式</option>
+        <option value="onsite" {% if onsite %}selected{% endif %}>线下面试</option>
+        <option value="tencent" {% if not meeting_configured %}disabled{% elif arrangement and not onsite %}selected{% endif %}>腾讯会议{% if not meeting_configured %}（未配置）{% endif %}</option>
+      </select>
+    </label>
+    <label class="field">面试官
+      <input name="interviewer" class="input" required maxlength="100" value="{{ arrangement.interviewers[0].name if arrangement and arrangement.interviewers else '' }}">
+    </label>
+  </div>
+  <label class="field" {% if not onsite %}hidden{% endif %}>面试地点
+    <input name="location" class="input" maxlength="300" placeholder="填写候选人可用的到访地址"
+      {% if onsite %}required value="{{ arrangement.meeting_request.location }}"{% else %}disabled{% endif %}>
+  </label>
+  {% if arrangement %}<p class="card-subtitle">修改后旧预约链接将失效，请将新链接发给候选人。</p>{% endif %}
+  <button class="button button-primary" type="submit">{{ '保存并更新时段' if arrangement else '生成面试时段' }}</button>
+</form>

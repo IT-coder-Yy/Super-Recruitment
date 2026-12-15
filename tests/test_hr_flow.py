@@ -1,7 +1,9 @@
 """验证不连接模型、会议和邮箱时，HR 可按真实状态完成人工招聘。"""
+import smtplib
 from datetime import timedelta
 from zoneinfo import ZoneInfo
 
+import pytest
 from sqlalchemy import select
 
 from app.models import (Application, ApplicationStatus, AuditLog, Evaluation, Notification,
@@ -150,3 +152,34 @@ def test_manual_review_can_pause_then_continue_internship(env):
     decision = f"/api/applications/{aid}/decision"
     assert post(client, headers, decision, manual=True, status="on_hold", reason="待补充项目")["status"] == "on_hold"
     assert post(client, headers, decision, status="interview_pending", reason="已核对项目")["status"] == "interview_pending"
+
+
+@pytest.mark.parametrize("reapprove", [False, True])
+def test_offer_retry_uses_current_link_and_preserves_failed_attempt(env, monkeypatch, reapprove):
+    client, headers, factory = env
+    with factory() as session:
+        offer, _ = ready_offer(session)
+    path = f"/api/offers/{offer.id}"
+    links = []
+
+    def send(_smtp, message):
+        links.append(message.get_content().split("请打开确认链接：")[-1].strip())
+        if len(links) == 1:
+            raise smtplib.SMTPDataError(550, b"refused")
+        return {}
+
+    monkeypatch.setattr(smtplib.SMTP_SSL, "send_message", send)
+    assert not client.post(path + "/send", headers=headers).json()["ok"]
+    if reapprove:
+        post(client, headers, path + "/return", version=1, reason="重新核对")
+        post(client, headers, path + "/approve", version=1)
+    else:
+        post(client, headers, path + "/share", version=1)
+    sent = post(client, headers, path + "/send")
+    assert len(links) == 2 and client.get(links[0]).status_code == 404
+    assert links[1] == sent["offer_url"] and "接受 Offer" in client.get(links[1]).text
+    with factory() as session:
+        latest = session.get(Notification, sent["notification_id"])
+        previous = session.get(Notification, latest.provider_response["retry_of"])
+        assert previous.status == NotificationStatus.FAILED and links[0] in previous.content
+        assert latest.status == NotificationStatus.SENT and links[1] in latest.content

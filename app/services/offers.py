@@ -590,7 +590,8 @@ def send_email_notification(
         if handover_id:
             raise ValueError("请先在通知中心为本次交接确认当前发件邮箱")
         raise ValueError("原发送邮箱与当前配置不同，请恢复原发件身份后重试")
-    if previous:
+    # Offer 退回重审或手动签发会换链接，即使条款版本相同，也要使用本次核准的正文。
+    if previous and target_type != "offer":
         recipient, subject, content = previous.recipient, previous.subject, previous.content
     delivery = {**sender, "retry_of": previous.id} if previous else sender
     if handover_id:

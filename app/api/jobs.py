@@ -8,7 +8,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.models import Application, Candidate, Evaluation, Job
+from app.models import Application, Candidate, Job
 from app.services.workflow import get_or_create_job_version, hash_jd_content, lock_record, write_audit_log
 
 
@@ -93,18 +93,11 @@ def jobs_router(render, recruitment_type):
         if revision != _revision(before):
             raise HTTPException(409, "岗位资料已更新，请刷新页面后重新核对")
         try:
-            job, version, created = get_or_create_job_version(
-                session, {**fields, "platform": job.platform, "source_job_id": job.source_job_id}, actor="HR")
+            job, version, _ = get_or_create_job_version(
+                session, {**fields, "platform": job.platform, "source_job_id": job.source_job_id},
+                actor="HR", restore_previous=True)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
-        # 相同正文复用历史版本。恢复旧版或仅改岗位名也会改变评估输入。
-        if not version.is_current:
-            if current:
-                current.is_current = False
-            version.is_current = True
-        if not created and (current != version or before["title"] != job.title):
-            session.execute(update(Evaluation).where(Evaluation.application_id.in_(
-                select(Application.id).where(Application.job_id == job.id))).values(is_stale=True))
         after = _snapshot(job, version)
         if before != after:
             write_audit_log(session, actor="HR", action="job.updated", entity_type="job",

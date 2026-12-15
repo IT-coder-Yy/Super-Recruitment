@@ -5,6 +5,7 @@ import re
 from sqlalchemy import func, select
 
 from app.models import Application, ApplicationStatus, AuditLog, Evaluation, Job, JobVersion
+from app.services.workflow import get_or_create_job_version
 from tests.test_account_isolation import secure_env
 from tests.test_demo_contracts import application, env, post
 
@@ -125,3 +126,18 @@ def test_update_and_restore_jd_keep_evidence_stage_and_current_version(env):
         session.commit()
     page = client.get(new["redirect"]).text
     assert "查看已归档投递（1）" in page and "招聘类型已锁定" in page
+
+
+def test_job_service_invalidates_scores_on_rename_but_does_not_restore_jd_on_import(env):
+    client, headers, factory = env
+    with factory() as session:
+        record = application(session)
+        fields = {"platform": record.job.platform, "source_job_id": record.job.source_job_id,
+                  "title": "新岗位名", "jd_raw": record.job_version.jd_raw}
+    eid = post(client, headers, f"/api/applications/{record.id}/evaluate")["evaluation_id"]
+    with factory() as session:
+        _, old, _ = get_or_create_job_version(session, fields)
+        assert session.get(Evaluation, eid).is_stale
+        _, current, _ = get_or_create_job_version(session, {**fields, "jd_raw": "新职责"})
+        get_or_create_job_version(session, fields)
+        assert current.is_current and not old.is_current

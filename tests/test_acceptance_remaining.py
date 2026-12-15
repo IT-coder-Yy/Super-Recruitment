@@ -515,7 +515,7 @@ def test_weak_identity_never_merges_and_hr_can_correct(env, change):
         assert session.scalar(select(func.count(Candidate.id))) == 3
         assert session.get(Candidate, legacy.id).email is None
     post(client, headers, f'/api/candidates/{cid}/profile', version=1, name='虚构核实新身份', phone='13900000013', note='HR 确认为不同候选人')
-    assert client.post(f'/api/candidates/{legacy.id}/profile', headers=headers, data={'note': '未补身份'}).status_code in {409, 422}
+    assert client.post(f'/api/candidates/{legacy.id}/profile', headers=headers, data={'version': 0, 'note': '未补身份'}).status_code == 409
     with factory() as session:
         assert session.scalar(select(AuditLog).where(AuditLog.action == 'candidate.supplemented', AuditLog.entity_id == cid)).actor.endswith(':demo-hr')
 

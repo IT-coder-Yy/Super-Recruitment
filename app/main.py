@@ -1037,6 +1037,7 @@ def candidate_detail(
     )
 
 
+@app.post("/api/candidates/{candidate_id}/profile", name="update_candidate_profile_api")
 @app.post("/api/candidates/{candidate_id}/supplement")
 def supplement_candidate_api(
     candidate_id: int,
@@ -1047,7 +1048,7 @@ def supplement_candidate_api(
     experience: str | None = Form(None),
     chat_summary: str | None = Form(None),
     note: str | None = Form(None),
-    version: int | None = Form(None),
+    version: int = Form(...),
     application_id: int | None = Form(None),
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -1065,35 +1066,6 @@ def supplement_candidate_api(
         session.rollback()
         raise HTTPException(409, str(exc)) from exc
     return {"ok": True, "message": "资料已保存；受影响的旧评估已标记过期", "revision": candidate.structured_data["revision"]}
-
-
-@app.post("/api/candidates/{candidate_id}/profile")
-def update_candidate_profile_api(
-    candidate_id: int,
-    name: str | None = Form(None),
-    phone: str | None = Form(None),
-    email: str | None = Form(None),
-    skills: str | None = Form(None),
-    experience: str | None = Form(None),
-    chat_summary: str | None = Form(None),
-    note: str | None = Form(None),
-    version: int | None = Form(None),
-    application_id: int | None = Form(None),
-    session: Session = Depends(get_db),
-) -> dict[str, Any]:
-    return supplement_candidate_api(
-        candidate_id=candidate_id,
-        name=name,
-        phone=phone,
-        email=email,
-        skills=skills,
-        experience=experience,
-        chat_summary=chat_summary,
-        note=note,
-        version=version,
-        application_id=application_id,
-        session=session,
-    )
 
 
 @app.post("/api/candidates/{candidate_id}/archive")

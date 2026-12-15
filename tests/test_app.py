@@ -262,10 +262,12 @@ def test_candidate_supplement_and_delete(
     assert confirmed.status_code == 200
     candidate_id = confirmed.json()["candidate_id"]
 
+    version = authenticated_client.get(f"/api/candidates/{candidate_id}").json()["structured_data"]["revision"]
     supplemented = authenticated_client.post(
         f"/api/candidates/{candidate_id}/supplement",
         headers=_csrf_headers(authenticated_client),
         data={
+            "version": version,
             "name": "补充候选人",
             "phone": "13800138991",
             "email": "supplement@example.test",
@@ -276,6 +278,7 @@ def test_candidate_supplement_and_delete(
         },
     )
     assert supplemented.status_code == 200
+    assert supplemented.json()["revision"] == version + 1
     detail = authenticated_client.get(f"/candidates/{candidate_id}")
     assert "supplement@example.test" in detail.text
     assert "FastAPI" in detail.text

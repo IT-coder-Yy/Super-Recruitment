@@ -243,3 +243,29 @@ def test_manual_screening_requires_a_confirmed_import_even_for_reused_applicatio
         assert "提交人工初筛" in client.get(url).text
     assert post(client, headers, decision, **values)["status"] == "on_hold"
     assert "提交人工初筛" not in client.get(detail).text
+
+
+def test_offline_signature_is_a_separate_reversible_hr_record(env):
+    client, headers, factory = env
+    with factory() as session:
+        offer, _ = ready_offer(session)
+    page = f"/offers?offer_id={offer.id}"
+    endpoint = f"/api/applications/{offer.application_id}/onboarding"
+    sign = {"action": "sign", "offer_id": offer.id, "version": 0}
+    assert client.post(endpoint, headers=headers, data=sign).status_code == 409
+    link = post(client, headers, f"/api/offers/{offer.id}/share", version=1)["offer_url"]
+    assert "记录你的答复" in client.get(link).text and "视为已签署" not in client.get(link).text
+    assert client.post(link + "/respond", data={"accepted": "true"}).status_code == 200
+    assert "登记已线下签署" in client.get(page).text
+    assert client.post(endpoint, headers=headers, data={**sign, "offer_id": offer.id + 1}).status_code == 409
+    assert post(client, headers, endpoint, **sign)["status"] == "onboarding"
+    assert client.post(endpoint, headers=headers, data=sign).status_code == 409
+    assert "撤销签署登记" in client.get(page).text
+    assert "线下签署 · 已签署" in client.get("/onboarding").text
+    assert "线下签署" not in client.get(link).text
+    post(client, headers, endpoint, action="unsign", version=1, offer_id=offer.id)
+    assert "线下签署 · 未登记" in client.get("/onboarding").text
+    with factory() as session:
+        assert session.get(Offer, offer.id).status == OfferStatus.ACCEPTED
+        audit = session.scalars(select(AuditLog).where(AuditLog.action == "onboarding.sign")).one()
+        assert "demo-hr" in audit.actor and audit.after_data["signed_offer_id"] == offer.id

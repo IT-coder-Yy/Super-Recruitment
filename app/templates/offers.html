@@ -105,6 +105,17 @@
         </div>
         {% if selected_status == 'approved' %}<p class="notice" role="status">链接已生效，请只转交给本人。生成链接不会发邮件。候选人答复后流程自动更新，修改条款会使原链接失效。</p>{% endif %}
         {% elif selected_status == 'accepted' %}
+        {% if offer_detail.can_record_signature %}
+        {% set registration = (selected_offer.application.extra_data or {}).get('onboarding', {}) %}
+        {% set signed = registration.get('signed_offer_id') == selected_offer.id %}
+        <form class="button-row" method="post" action="/api/applications/{{ selected_offer.application_id }}/onboarding">
+          <input type="hidden" name="version" value="{{ registration.get('revision', 0) }}">
+          <input type="hidden" name="offer_id" value="{{ selected_offer.id }}">
+          <input type="hidden" name="action" value="{{ 'unsign' if signed else 'sign' }}">
+          <span>录用通知线下签署 · {{ '已签署' if signed else '未登记' }}</span>
+          <button class="button" type="submit" data-confirm="{{ '撤销本次线下签署记录？' if signed else '已核对线下签署的录用通知，确认登记？' }}">{{ '撤销签署登记' if signed else '登记已线下签署' }}</button>
+        </form>
+        {% endif %}
         <a class="button button-primary" href="/onboarding?recruitment_type={{ selected_offer.application.job.recruitment_type }}#onboarding-{{ selected_offer.application_id }}">办理入职</a>
         {% endif %}
       </section>

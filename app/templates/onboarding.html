@@ -7,6 +7,7 @@
 {% set accepted = a.offers|selectattr('status.value','equalto','accepted')|first %}
 <section class="work-surface" id="onboarding-{{ a.id }}"><header class="surface-header"><h2>{{ a.candidate.name }} · {{ a.job.title }} · {{ recruitment_types[a.job.recruitment_type] }} · {{ status_labels[a.status.value] }}</h2></header><div class="surface-body">
 <p>{{ a.candidate.phone }} · {{ a.candidate.email }} · 办理状态：{{ {'preparing':'准备中','deferred':'延期','needs_supplement':'需补充材料','withdrawn':'放弃入职','joined':'已到岗'}.get(registration.get('state'),'待登记') }} · 实际到岗：{{ registration.get('actual_date','未确认') }}</p>
+{% if accepted %}<p>录用通知线下签署 · {{ '已签署' if registration.get('signed_offer_id') == accepted.id else '未登记' }} · <a href="/offers?offer_id={{ accepted.id }}&amp;recruitment_type={{ a.job.recruitment_type }}">查看 Offer</a></p>{% endif %}
 {% if a.status.value == 'onboarding' %}<form method="post" action="/api/applications/{{ a.id }}/onboarding" class="form-grid">
 <input type="hidden" name="version" value="{{ registration.get('revision',0) }}">
 <label class="field">办理操作<select class="select" name="action"><option value="update">登记 / 补充完成</option><option value="needs_supplement">需补充材料</option><option value="defer">延期入职</option><option value="withdraw">放弃入职</option><option value="join">独立确认实际到岗</option></select></label>

@@ -739,6 +739,8 @@ def _offer_detail(session: Session, offer: Offer | None) -> dict[str, Any] | Non
     )
     return {
         "pending_terms": pending_terms,
+        "can_record_signature": offer.status == OfferStatus.ACCEPTED and offer.application.status in {
+            ApplicationStatus.ONBOARDING, ApplicationStatus.JOINED},
         "reply_url": public_url(f"/offer/{offer.candidate_token}") if offer.candidate_token and offer_reply_status(session, offer) == OfferStatus.SENT else None,
         "approval_summary": approval_summary,
         "email_draft": offer.content,

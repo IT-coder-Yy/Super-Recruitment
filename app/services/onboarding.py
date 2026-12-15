@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 
-from app.models import Application, ApplicationStatus, FollowUpTask, FollowUpStatus, OnboardingStatus, OnboardingTask, utc_now
+from app.models import Application, ApplicationStatus, FollowUpTask, FollowUpStatus, OfferStatus, OnboardingStatus, OnboardingTask, utc_now
 from app.services.workflow import lock_record, transition_application, write_audit_log
 from app.services.scheduling import DEFAULT_TIMEZONE
 
@@ -17,16 +17,21 @@ def update_onboarding(session, application_id: int, *, action: str, version: int
     note = values.get("note", "").strip()
     if application.status == ApplicationStatus.JOINED and action == "join" and before.get("actual_date") == values.get("actual_date"):
         return application
-    if application.status != ApplicationStatus.ONBOARDING or before.get("revision", 0) != version:
+    signature = action in {"sign", "unsign"}
+    allowed = application.status == ApplicationStatus.ONBOARDING or (signature and application.status == ApplicationStatus.JOINED)
+    if not allowed or before.get("revision", 0) != version:
         raise ValueError("入职阶段或资料版本已变化，请刷新；已放弃的办理不能恢复")
-    if action not in {"update", "needs_supplement", "defer", "withdraw", "join"}:
-        raise ValueError("未知入职操作")
-    if action != "update" and not note:
+    if action in {"needs_supplement", "defer", "withdraw", "join"} and not note:
         raise ValueError("请填写核实说明")
     now = utc_now()
-    registration = {**before, "revision": version + 1, "note": note, "updated_at": now.isoformat()}
+    registration = {**before, "revision": version + 1, "updated_at": now.isoformat()}
     today = now.astimezone(ZoneInfo(DEFAULT_TIMEZONE)).date()
-    if action in {"update", "defer"}:
+    if signature:
+        offer_id = int(values["offer_id"])
+        if not any(o.id == offer_id and o.status == OfferStatus.ACCEPTED for o in application.offers):
+            raise ValueError("请核对该投递已接受的 Offer")
+        registration["signed_offer_id"] = offer_id if action == "sign" else None
+    elif action in {"update", "defer"}:
         expected = values.get("expected_date") or before.get("expected_date")
         if not expected or date.fromisoformat(expected) < today:
             raise ValueError("请填写今天或未来的预计到岗日期")
@@ -43,7 +48,7 @@ def update_onboarding(session, application_id: int, *, action: str, version: int
         for task in session.scalars(select(FollowUpTask).where(FollowUpTask.target_type == "application", FollowUpTask.target_id == application.id, FollowUpTask.status == FollowUpStatus.OPEN)):
             task.status = FollowUpStatus.CANCELLED
         transition_application(session, application.id, ApplicationStatus.ONBOARDING_WITHDRAWN, actor="HR", is_human_action=True, reason=note)
-    else:
+    elif action == "join":
         actual = values.get("actual_date")
         if not actual or date.fromisoformat(actual) > today:
             raise ValueError("请核实已实际到岗的日期，不能填写未来日期")
@@ -53,6 +58,10 @@ def update_onboarding(session, application_id: int, *, action: str, version: int
             raise ValueError("请先完成材料核对、账号和工位等准备事项")
         registration.update(actual_date=actual, state="joined")
         transition_application(session, application.id, ApplicationStatus.JOINED, actor="HR", is_human_action=True, reason=note)
+    else:
+        raise ValueError("未知入职操作")
+    if not signature:
+        registration["note"] = note
     data["onboarding"] = registration
     application.extra_data = data
     from app.services.periodic import close_legacy_followups

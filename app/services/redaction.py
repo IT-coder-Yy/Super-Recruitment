@@ -57,14 +57,19 @@ def redact_text(text: str | None) -> str:
 
     # 全角转换一对一，只用转换后的副本定位。其余内容必须能逐字回溯到原文。
     source = text.translate(_CONTACT_CHARS)
-    spans = [(m.start(1), m.end(), f"{m[1][0]}***@{m[2]}") for m in EMAIL_PATTERN.finditer(source)]
+    # 邮箱仅遮住账号，域名仍可见。区分整个匹配的终点和已遮盖部分的终点。
+    spans = [(m.start(1), m.end(), m.end(1), f"{m[1][0]}***@{m[2]}") for m in EMAIL_PATTERN.finditer(source)]
     for pattern, mask in ((ID_CARD_PATTERN, "********"), (LEGACY_ID_CARD_PATTERN, "*****"), (PHONE_PATTERN, "****")):
-        spans.extend((m.start(), m.end(), m[1] + mask + m[3]) for m in pattern.finditer(source))
-    parts, cursor = [], 0
-    for start, end, replacement in sorted(spans, key=lambda span: span[0]):
+        spans.extend((m.start(), m.end(), m.end(), m[1] + mask + m[3]) for m in pattern.finditer(source))
+    parts, cursor, masked_until = [], 0, 0
+    for start, end, mask_end, replacement in sorted(spans, key=lambda span: span[0]):
         if start >= cursor:
             parts.extend((text[cursor:start], replacement))
-            cursor = end
+            cursor, masked_until = end, mask_end
+        elif end > masked_until:
+            # 数字邮箱的账号已被遮盖。其他重叠匹配可能露出另一项，合并后整体遮盖。
+            parts[-1] = "***"
+            cursor = masked_until = max(cursor, end)
     return "".join(parts) + text[cursor:]
 
 

@@ -170,6 +170,16 @@ def test_email_sentence_punctuation_and_invalid_suffixes():
         assert not extract_contact_info(bad)["email"]
 
 
+@pytest.mark.parametrize("contact", [
+    "+86 13900000123/anna@example.test",
+    "lin@example.test手机13900000124",
+])
+def test_overlapping_contacts_are_both_masked(contact):
+    safe = redact_data(f"联系：{contact}，技能：Ｐｙｔｈｏｎ")
+    assert all(value not in safe for value in ("13900000123", "13900000124", "anna@example.test", "lin@example.test"))
+    assert safe.startswith("联系：") and safe.endswith("，技能：Ｐｙｔｈｏｎ")
+
+
 def test_english_resume_stops_at_next_section():
     raw = "Education\nBS, Mathematics\nSKILLS\nPython, SQL\nWork Experience\nJunior Developer\nProjects\nDemo"
     person = build_rule_parse(raw)["candidate"]

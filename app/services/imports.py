@@ -560,6 +560,8 @@ def build_rule_parse(
         missing.append("candidate.phone")
     if not email:
         missing.append("candidate.email")
+        if "@" in raw_text or "＠" in raw_text:
+            warnings.append("未识别完整邮箱，请核对原文并手动补充")
     if not skills:
         missing.append("candidate.skills")
     if not job_title and not jd_text:
@@ -715,13 +717,15 @@ def _resume_identity(text: str) -> tuple[dict[str, str], list[str]]:
     identity, conflicts = {}, set()
     for raw in text.splitlines():
         # 每行独立取值，空姓名不能吞掉下一行；不要使用证明人、紧急联系人的资料。
-        line = raw.replace("**", "").strip(" #•-")
+        # 只去掉成对的 Markdown 加粗标记，不能把邮箱开头或内部的字符删掉。
+        line = re.sub(r"(?<!\w)\*\*([^*]+)\*\*(?!\w)", r"\1", raw).strip(" •")
         reference = re.search(r"紧急联系人|推荐人|证明人|紧急电话|Emergency Contact", line, re.I)
         if reference:
-            if reference.start() == 0 and (identity or not line[reference.end():].strip(":： \t")):
+            if not line[:reference.start()].strip(" #•-") and (identity or not line[reference.end():].strip(":： \t")):
                 break
             line = line[:reference.start()]
         fields = list(iter_contacts(line))
+        line = line.strip(" #-")
         match = re.search(r"(?:^|[\s|｜,，;；])(?:(?:候选人)?姓\s*名|候选人|Name) *(?:[:：|｜\t]| )\s*", line, re.I)
         if match:
             value = re.split(

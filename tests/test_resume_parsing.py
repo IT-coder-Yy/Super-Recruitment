@@ -141,3 +141,30 @@ def test_markdown_headings_end_experience_and_intent_does_not_create_skills():
 def test_explicit_tools_do_not_imply_similarly_named_skills():
     person = build_rule_parse("技能：SQLAlchemy、REST API、Pandas、接口测试\n项目：队友负责数据清洗，本人未做 Prompt Engineering")["candidate"]
     assert set(person["skills"]) == {"SQLAlchemy", "REST API", "Pandas", "接口测试"}
+
+
+@pytest.mark.parametrize("address", ["joséluis@example.test", "anna@example.com.中国", "jose\u0301luis@example.test"])
+def test_unsupported_address_is_not_silently_shortened(address):
+    raw = f"Email: {address}"
+    parsed = build_rule_parse(raw)
+    assert parsed["candidate"]["email"] is None and extract_contact_info(raw)["email"] is None
+    assert "candidate.email" in parsed["quality"]["missing_fields"]
+    assert any("邮箱" in item and "核对" in item for item in parsed["quality"]["warnings"])
+    assert address not in redact_data(raw)
+
+
+def test_contact_masking_preserves_fullwidth_evidence_and_masks_numeric_email_once():
+    raw = "电话 １３９０００００１２３，本人实现 Ｐｙｔｈｏｎ 接口，耗时降低２０％。邮箱13900000124@example.test"
+    assert redact_data(raw) == "电话 139****0123，本人实现 Ｐｙｔｈｏｎ 接口，耗时降低２０％。邮箱1***@example.test"
+
+
+def test_email_sentence_punctuation_and_invalid_suffixes():
+    raw = "Email: hello@example.test. Ｐｙｔｈｏｎ"
+    assert extract_contact_info(raw)["email"] == "hello@example.test"
+    assert redact_data(raw) == "Email: h***@example.test. Ｐｙｔｈｏｎ"
+    assert redact_data("foo@example.test/13900000123") == "f***@example.test/139****0123"
+    assert build_rule_parse("-lin@example.test")["candidate"]["email"] == "-lin@example.test"
+    assert build_rule_parse("**lin@example.test**")["candidate"]["email"] == "lin@example.test"
+    assert not build_rule_parse("lin**yu@example.test")["candidate"]["email"]
+    for bad in ("hello@example.test@other.test", "hello@example.test.中国", "hello@example.test+more"):
+        assert not extract_contact_info(bad)["email"]

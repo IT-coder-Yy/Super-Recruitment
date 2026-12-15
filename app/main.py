@@ -68,6 +68,7 @@ from app.models import (
     InterviewSlotStatus,
     InterviewStatus,
     ImportTask,
+    ImportTaskStatus,
     Job,
     LoginSession,
     Notification,
@@ -418,16 +419,26 @@ def _latest(items: list[Any]) -> Any | None:
     return max(items, key=lambda item: (item.created_at, item.id), default=None)
 
 
-def _application_row(application: Application) -> dict[str, Any]:
+def _manual_screening_ids():
+    return (select(Application.id).join(ImportTask, ImportTask.confirmed_application_id == Application.id)
+            .where(Application.status == ApplicationStatus.CAPTURED, ImportTask.status == ImportTaskStatus.CONFIRMED))
+
+
+def _candidate_rows(session, candidate):
+    eligible = set(session.scalars(_manual_screening_ids().where(Application.candidate_id == candidate.id)))
+    return [_application_row(item, item.id in eligible) for item in candidate.applications]
+
+
+def _application_row(application: Application, can_screen_manually: bool) -> dict[str, Any]:
     evaluation = _latest(application.evaluations)
     attempt = max(application.evaluation_attempts, key=lambda a: a.id) if application.evaluation_attempts else None
     interview = max(application.interviews, key=lambda item: item.round) if application.interviews else None
-    row = _summary_row(application, evaluation, attempt, interview)
+    row = _summary_row(application, evaluation, attempt, interview, can_screen_manually)
     row["offer_id"] = max((item.id for item in application.offers), default=None)
     return row
 
 
-def _summary_row(application, evaluation, attempt, interview) -> dict[str, Any]:
+def _summary_row(application, evaluation, attempt, interview, can_screen_manually=False) -> dict[str, Any]:
     return {
         "id": application.id,
         "candidate_id": application.candidate_id,
@@ -443,7 +454,7 @@ def _summary_row(application, evaluation, attempt, interview) -> dict[str, Any]:
         "channel": application.channel or "未知",
         "score": evaluation.total_score if evaluation else None,
         "evaluation_id": evaluation.id if evaluation else None,
-        "can_screen_manually": application.status == ApplicationStatus.CAPTURED and bool((application.extra_data or {}).get("import_task_id")),
+        "can_screen_manually": can_screen_manually,
         "evaluation_stale": (evaluation.is_stale or evaluation.evaluation_version != EVALUATION_VERSION) if evaluation else False,
         "evaluation_version": evaluation.evaluation_version if evaluation else None,
         "evaluation_attempt": {"id": attempt.id, "status": attempt.status, "error": attempt.error} if attempt else None,
@@ -476,6 +487,7 @@ def _applications_query(ids):
 
 def _application_rows(session: Session, recruitment_type: str = "all", *, ids=None) -> list[dict[str, Any]]:
     query = _applications_query(_application_ids(recruitment_type) if ids is None else ids)
+    query = query.add_columns(Application.id.in_(_manual_screening_ids()))
     return [_summary_row(*row) for row in session.execute(query)]
 
 
@@ -991,7 +1003,7 @@ def candidate_detail(
     candidate = session.get(Candidate, candidate_id)
     if candidate is None:
         raise HTTPException(404, "候选人不存在")
-    rows = [_application_row(item) for item in candidate.applications]
+    rows = _candidate_rows(session, candidate)
     profile = _candidate_profile(candidate)
     selected = next((a for a in candidate.applications if str(a.id) == request.query_params.get("application_id")), None)
     kind = request.query_params.get("exam_receipt")
@@ -1615,7 +1627,7 @@ def candidate_api(candidate_id: int, session: Session = Depends(get_db)) -> dict
         "email": candidate.email,
         "dedup_status": candidate.dedup_status.value,
         "structured_data": candidate.structured_data,
-        "applications": [_application_row(item) for item in candidate.applications],
+        "applications": _candidate_rows(session, candidate),
     }
 
 
@@ -1682,9 +1694,7 @@ def decide_application(
             raise ValueError("请通过当前阶段的专用操作推进，不能跳过测评、笔试或入职确认")
         current = lock_record(session, Application, application_id)
         if manual:
-            if current.status != ApplicationStatus.CAPTURED or not session.scalar(
-                select(ImportTask.id).where(ImportTask.confirmed_application_id == current.id)
-            ):
+            if not session.scalar(_manual_screening_ids().where(Application.id == current.id)):
                 raise ValueError("仅已确认入库且尚未初筛的投递可直接人工初筛，请刷新查看当前阶段")
             if not reason.strip():
                 raise ValueError("请填写人工初筛依据")

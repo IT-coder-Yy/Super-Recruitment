@@ -10,7 +10,7 @@ from app.models import (Application, ApplicationStatus, AuditLog, Evaluation, Fo
                         NotificationStatus, Offer, OfferStatus, OnboardingTask, utc_now)
 from app.services import offers, periodic
 from app.services.workflow import get_or_create_job_version
-from tests.test_demo_contracts import env, post, ready_offer
+from tests.test_demo_contracts import application, env, post, ready_offer
 
 
 def upload(client, headers, **params):
@@ -218,3 +218,28 @@ def test_expired_approval_only_allows_correction(env, monkeypatch, issue):
     post(client, headers, path + "/terms", version=1, **terms)
     post(client, headers, path + "/approve", version=2)
     assert "生成转交链接" in client.get(f"/offers?offer_id={offer.id}").text
+
+
+def test_manual_screening_requires_a_confirmed_import_even_for_reused_applications(env, monkeypatch):
+    client, headers, factory = env
+    monkeypatch.setenv("LLM_PROVIDER", "disabled")
+    with factory() as session:
+        old = application(session, ApplicationStatus.CAPTURED)
+        person = old.candidate
+        text = f"姓名：{person.name}\n手机：{person.phone}\n邮箱：{person.email}"
+        old.extra_data = {"import_task_id": 999}
+        session.commit()
+    decision = f"/api/applications/{old.id}/decision"
+    values = {"manual": True, "status": "on_hold", "reason": "核对项目"}
+    detail = f"/candidates/{old.candidate_id}"
+    assert "提交人工初筛" not in client.get(detail).text
+    assert client.post(decision, headers=headers, data=values).status_code == 409
+    result = client.post("/api/import/files", headers=headers, data={"job_id": old.job_id},
+                         files={"files": ("resume.txt", text.encode(), "text/plain")})
+    path = f"/api/import/tasks/{result.json()['task']['id']}"
+    post(client, headers, path + "/parse")
+    assert post(client, headers, path + "/confirm", version=1)["application_id"] == old.id
+    for url in (detail, f"/evaluations?application_id={old.id}"):
+        assert "提交人工初筛" in client.get(url).text
+    assert post(client, headers, decision, **values)["status"] == "on_hold"
+    assert "提交人工初筛" not in client.get(detail).text

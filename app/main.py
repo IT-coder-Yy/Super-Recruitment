@@ -1047,7 +1047,7 @@ def supplement_candidate_api(
     experience: str | None = Form(None),
     chat_summary: str | None = Form(None),
     note: str | None = Form(None),
-    version: int | None = Form(None),
+    version: int = Form(...),
     application_id: int | None = Form(None),
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -1077,7 +1077,7 @@ def update_candidate_profile_api(
     experience: str | None = Form(None),
     chat_summary: str | None = Form(None),
     note: str | None = Form(None),
-    version: int | None = Form(None),
+    version: int = Form(...),
     application_id: int | None = Form(None),
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:

@@ -307,7 +307,7 @@ def candidate_facts(candidate: Candidate, *, sources: list[CandidateSource] | No
     return structured, migrated
 
 
-def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, Any], *, version: int | None = None, application_id: int | None = None) -> None:
+def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, Any], *, version: int, application_id: int | None = None) -> None:
     from app.services.workflow import write_audit_log
     from app.services.imports import build_human_summary
 
@@ -316,7 +316,7 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
     session.refresh(candidate)
     before = deepcopy(candidate.structured_data or {})
     revision = int(before.get("revision", 0))
-    if version is not None and version != revision:
+    if version != revision:
         raise ValueError("资料已更新，请刷新后再保存")
     identity = {key: changes.get(key, getattr(candidate, key)) for key in ("name", "phone", "email")}
     validate_identity(identity)

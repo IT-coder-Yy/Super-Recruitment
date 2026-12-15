@@ -167,6 +167,33 @@ def test_same_person_same_job_concurrent_sources_do_not_reset_progress(env):
         assert created and other.id != app.id
 
 
+def test_candidate_edits_require_current_version(env):
+    client, headers, factory = env
+    with factory() as session:
+        candidate_id = application(session).candidate_id
+    path = f"/api/candidates/{candidate_id}"
+    endpoints = ("supplement", "profile")
+    for endpoint in endpoints:
+        missing = client.post(f"{path}/{endpoint}", headers=headers, data={"note": "未传版本"})
+        assert missing.status_code == 422
+        assert missing.json()["detail"][0]["loc"] == ["body", "version"]
+
+    barrier = Barrier(2)
+    def edit(browser, endpoint):
+        barrier.wait(timeout=5)
+        response = browser.post(f"{path}/{endpoint}", headers=headers, data={"version": 1, "note": endpoint})
+        return response.status_code, endpoint
+
+    with TestClient(main.app, cookies=client.cookies) as other, ThreadPoolExecutor(2) as pool:
+        results = dict(pool.map(edit, (client, other), endpoints))
+    assert set(results) == {200, 409}
+    with factory() as session:
+        saved = session.get(Candidate, candidate_id).structured_data
+        assert saved["revision"] == 2 and saved["candidate"]["note"] == results[200]
+        audit = session.scalars(select(AuditLog).where(AuditLog.action == "candidate.supplemented")).one()
+        assert audit.before_data["revision"] == 1 and audit.after_data == saved
+
+
 @pytest.mark.parametrize("status", [ApplicationStatus.INTERVIEW_PENDING, ApplicationStatus.NEXT_ROUND, ApplicationStatus.OFFER_PENDING])
 def test_manual_facts_evaluation_failure_retry_and_job_chat_isolation(env, monkeypatch, status):
     client, headers, factory = env

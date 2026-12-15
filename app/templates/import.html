@@ -268,6 +268,7 @@ document.addEventListener("DOMContentLoaded", () => {
           <div class="info-item"><span>查重结果</span><strong>${escapeHtml(duplicate.label || "待查重")}</strong></div>
           <div class="info-item"><span>联系方式</span><strong>${escapeHtml(summary.contact?.phone || "待补充")}</strong></div>
         </div>
+        ${duplicate.email_conflict ? `<a href="/candidates/${encodeURIComponent(duplicate.candidate_id)}" target="_blank" rel="noopener">核对原档案邮箱</a>` : ""}
         ${missing.length ? `<div class="notice notice-warning"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#alert"/></svg>缺失字段：${missing.map(escapeHtml).join("；")}</div>` : ""}
         ${warnings.length ? `<div class="notice"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#info"/></svg>${warnings.map(escapeHtml).join("；")}</div>` : ""}
       </section>
@@ -384,7 +385,7 @@ document.addEventListener("DOMContentLoaded", () => {
       } else if (["supplement", "confirm", "confirm-evaluate"].includes(action)) {
         const changes = edits();
         if (changes.length) {
-          const previousMatch = activeTask.duplicate?.candidate_id;
+          const previousMatch = activeTask.duplicate;
           const fields = new FormData();
           for (const field of changes) fields.set(field.name, field.value);
           fields.set("version", activeTask.preview.revision);
@@ -394,8 +395,9 @@ document.addEventListener("DOMContentLoaded", () => {
           const result = await saved.json();
           if (!saved.ok) throw new Error(result.detail || "补充失败");
           renderPreview(result.task);
-          if (previousMatch !== result.task.duplicate?.candidate_id) {
-            window.AdminUI.showToast("查重结果已变化", "请核对候选人后再次确认入库。", "info");
+          const match = result.task.duplicate;
+          if (previousMatch?.candidate_id !== match?.candidate_id || (!previousMatch?.email_conflict && match?.email_conflict)) {
+            window.AdminUI.showToast("查重结果已变化", "请核对候选人和邮箱后再次确认入库。", "info");
             return;
           }
         }

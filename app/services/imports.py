@@ -14,7 +14,6 @@ from app.backup_paths import usable_path
 from app.config import ROOT_DIR, UPLOAD_DIR, get_setting
 from app.models import (
     Application,
-    Candidate,
     ImportFile,
     ImportFileStatus,
     ImportTask,
@@ -243,16 +242,8 @@ def parse_import_task(session: Session, task_id: int) -> ImportTask:
     structured["revision"] = int(previous.get("revision", 0)) + 1
     structured["human_summary"] = build_human_summary(structured, raw_text=raw_text)
 
-    candidate = structured.get("candidate", {})
-    duplicate = _duplicate_preview(
-        find_duplicate_candidate(
-            session,
-            name=candidate.get("name"),
-            phone=candidate.get("phone"),
-        )
-    )
     task.preview_json = structured
-    task.duplicate_json = duplicate
+    task.duplicate_json = _duplicate_preview(session, structured["candidate"])
     task.summary_json = {
         **metadata,
         "human_summary": structured.get("human_summary", {}),
@@ -287,6 +278,11 @@ def confirm_import_task(
     structured["confirmed"] = True
     candidate_data = structured.get("candidate") or {}
     validate_identity(candidate_data)
+    previous = task.duplicate_json or {}
+    current = _duplicate_preview(session, candidate_data)
+    if (current.get("candidate_id") != previous.get("candidate_id")
+            or current.get("email_conflict", False) != previous.get("email_conflict", False)):
+        raise ValueError("查重结果已变化，请重新解析并核对候选人和邮箱。已保存的人工补充会保留")
     name = candidate_data["name"]
     job_data = structured.get("job") or {}
     job_title = (
@@ -412,7 +408,7 @@ def supplement_import_task(session: Session, task_id: int, changes: dict[str, An
     updated.setdefault("quality", {})["missing_fields"] = missing
     updated["human_summary"] = build_human_summary(updated)
     task.preview_json = updated
-    task.duplicate_json = _duplicate_preview(find_duplicate_candidate(session, name=updated["candidate"].get("name"), phone=updated["candidate"].get("phone")))
+    task.duplicate_json = _duplicate_preview(session, updated["candidate"])
     task.summary_json = {**(task.summary_json or {}), "missing_fields": missing, "human_summary": updated["human_summary"]}
     write_audit_log(session, actor="HR", action="import_task.supplemented", entity_type="import_task", entity_id=task.id,
                     before_data=before, after_data=updated)
@@ -678,12 +674,15 @@ def _record_parse_run(
     session.flush()
 
 
-def _duplicate_preview(candidate: Candidate | None) -> dict[str, Any]:
+def _duplicate_preview(session: Session, fields: dict) -> dict[str, Any]:
+    candidate = find_duplicate_candidate(session, name=fields.get("name"), phone=fields.get("phone"))
     if candidate is None:
         return {"status": "none", "label": "未发现重复候选人"}
+    conflict = candidate.email != fields.get("email")
     return {
         "status": "matched",
-        "label": "疑似重复，确认后将复用候选人主记录",
+        "label": "邮箱与已有档案不同，请核对。确认后将沿用原档案邮箱" if conflict else "疑似重复，确认后将复用候选人主记录",
+        "email_conflict": conflict,
         "candidate_id": candidate.id,
         "name": candidate.name,
         "phone": candidate.phone,

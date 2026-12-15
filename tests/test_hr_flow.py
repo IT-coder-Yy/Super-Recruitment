@@ -269,3 +269,22 @@ def test_offline_signature_is_a_separate_reversible_hr_record(env):
         assert session.get(Offer, offer.id).status == OfferStatus.ACCEPTED
         audit = session.scalars(select(AuditLog).where(AuditLog.action == "onboarding.sign")).one()
         assert "demo-hr" in audit.actor and audit.after_data["signed_offer_id"] == offer.id
+
+
+def test_batch_confirmation_rechecks_duplicate_and_warns_about_different_email(env):
+    client, headers, factory = env
+    files = [("files", (f"{n}.txt", f"姓名：林月\n手机：13900000123\n邮箱：user{n}@example.test".encode(), "text/plain"))
+             for n in (1, 2)]
+    result = client.post("/api/import/files", headers=headers, files=files,
+                         data={"job_title": "实习生", "recruitment_type": "internship"})
+    paths = [f"/api/import/tasks/{task['id']}" for task in result.json()["tasks"]]
+    for path in paths:
+        assert post(client, headers, path + "/parse")["task"]["duplicate"]["status"] == "none"
+    first = post(client, headers, paths[0] + "/confirm", version=1)
+    conflict = client.post(paths[1] + "/confirm", headers=headers, data={"version": 1})
+    assert conflict.status_code == 422 and "查重结果已变化" in conflict.text
+    task = post(client, headers, paths[1] + "/parse")["task"]
+    assert task["duplicate"]["candidate_id"] == first["candidate_id"] and "邮箱" in task["duplicate"]["label"]
+    assert post(client, headers, paths[1] + "/confirm", version=2)["application_id"] == first["application_id"]
+    with factory() as session:
+        assert session.get(Application, first["application_id"]).candidate.email == "user1@example.test"

@@ -135,6 +135,13 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || '.test-runs/ui-flow
       await submit(decide); await state(next);
       steps.push(kind+' 预览、SMTP 邮件、发放不推进、HR 通过');
     }
+    await page.goto(base+'/import?page=2');
+    const jobs = form.locator('[name=job_id]');
+    const jobId = await jobs.locator('option').filter({hasText:jobTitle}).getAttribute('value');
+    await jobs.selectOption(jobId);
+    await page.locator('.import-workspace a[rel=prev]').click();
+    assert.equal(await jobs.inputValue(),jobId);
+    assert.equal(new URL(page.url()).searchParams.get('job_id'),jobId);
     const rounds=[];
     for(const action of ['next_round','offer']){
     await page.goto(base+candidateUrl+'?application_id='+appId);

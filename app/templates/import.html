@@ -172,6 +172,12 @@ document.addEventListener("DOMContentLoaded", () => {
     const jd = uploadForm.elements.jd_text;
     jd.disabled = Boolean(jobSelect.value);
     jd.closest("details").hidden = jd.disabled;
+    for (const link of document.querySelectorAll(".import-workspace nav a[rel]")) {
+      const params = new URLSearchParams(link.search);
+      if (jobSelect.value) params.set("job_id", jobSelect.value);
+      else params.delete("job_id");
+      link.search = params;
+    }
   };
   jobSelect.addEventListener("change", syncJobType);
   syncJobType();

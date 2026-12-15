@@ -240,8 +240,14 @@ def test_followup_each_threshold_persists_without_page(env, rule):
     now = datetime(2026, 11, 2, 2, tzinfo=timezone.utc)
     status = 'interviewed' if rule.code == 'interview_feedback_pending' else rule.statuses[0]
     with factory() as session:
-        record = application(session, ApplicationStatus(status))
         moment = now - rule.threshold
+        if rule.code == "offer_release_pending":
+            # 审批只更新 Offer，投递在确认送达前仍处于 offer_pending。
+            offer, _ = ready_offer(session)
+            offer.updated_at = moment
+            record = offer.application
+        else:
+            record = application(session, ApplicationStatus(status))
         record.created_at = record.applied_at = record.status_changed_at = moment
         if rule.mode == 'upcoming':
             # 日期字段按北京时间零点解释。

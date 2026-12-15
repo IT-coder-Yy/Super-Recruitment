@@ -6,9 +6,9 @@ from zoneinfo import ZoneInfo
 import pytest
 from sqlalchemy import select
 
-from app.models import (Application, ApplicationStatus, AuditLog, Evaluation, Notification,
+from app.models import (Application, ApplicationStatus, AuditLog, Evaluation, FollowUpStatus, FollowUpTask, Notification,
                         NotificationStatus, Offer, OfferStatus, OnboardingTask, utc_now)
-from app.services import offers
+from app.services import offers, periodic
 from app.services.workflow import get_or_create_job_version
 from tests.test_demo_contracts import env, post, ready_offer
 
@@ -183,3 +183,16 @@ def test_offer_retry_uses_current_link_and_preserves_failed_attempt(env, monkeyp
         previous = session.get(Notification, latest.provider_response["retry_of"])
         assert previous.status == NotificationStatus.FAILED and links[0] in previous.content
         assert latest.status == NotificationStatus.SENT and links[1] in latest.content
+
+
+def test_issued_link_does_not_imply_delivery_or_need_approval(env):
+    client, headers, factory = env
+    with factory() as session:
+        offer, _ = ready_offer(session)
+    post(client, headers, f"/api/offers/{offer.id}/share", version=1)
+    periodic.run_followups(factory, now=utc_now() + timedelta(hours=49))
+    with factory() as session:
+        rules = session.scalars(select(FollowUpTask.rule_code).filter_by(
+            target_type="application", target_id=offer.application_id, status=FollowUpStatus.OPEN)).all()
+        assert rules == ["offer_release_pending"]
+        assert session.get(Offer, offer.id).sent_at is None

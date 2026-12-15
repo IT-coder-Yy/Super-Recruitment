@@ -167,6 +167,20 @@ def test_same_person_same_job_concurrent_sources_do_not_reset_progress(env):
         assert created and other.id != app.id
 
 
+def test_candidate_edit_routes_share_handler_and_keep_operation_ids():
+    routes = {route.name: route for route in main.app.routes}
+    supplement = routes["supplement_candidate_api"]
+    profile = routes["update_candidate_profile_api"]
+    assert profile.endpoint is supplement.endpoint
+    paths = main.app.openapi()["paths"]
+    assert paths[supplement.path]["post"]["operationId"] == (
+        "supplement_candidate_api_api_candidates__candidate_id__supplement_post"
+    )
+    assert paths[profile.path]["post"]["operationId"] == (
+        "update_candidate_profile_api_api_candidates__candidate_id__profile_post"
+    )
+
+
 def test_candidate_edits_require_current_version(env):
     client, headers, factory = env
     with factory() as session:

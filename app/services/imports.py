@@ -858,6 +858,8 @@ def _experience_lines(text: str, labels: tuple[str, ...], *, limit: int) -> list
         elif in_section and re.match(r"^(?:项目名称|项目描述|项目职责|工作内容|岗位职责|主要职责|学校|专业|主修课程)[:：\t]", line):
             content = line
         elif (re.match(r"^#{1,2}\s", raw) or re.match(r"^[\w /]{1,24}[:：\t]", line)
+              or re.fullmatch(r"(?:Education|(?:Technical )?Skills|Projects?|Internships?|(?:Work |Professional )?Experience"
+                              r"|Certifications?|Languages?|Awards?|Summary|References)", line, re.I)
               or re.fullmatch(r".*(?:经历|经验|技能|教育|教育背景|意向|自我评价|个人优势|沟通摘要)", line)):
             in_section = False
             continue

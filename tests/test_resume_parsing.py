@@ -168,3 +168,11 @@ def test_email_sentence_punctuation_and_invalid_suffixes():
     assert not build_rule_parse("lin**yu@example.test")["candidate"]["email"]
     for bad in ("hello@example.test@other.test", "hello@example.test.中国", "hello@example.test+more"):
         assert not extract_contact_info(bad)["email"]
+
+
+def test_english_resume_stops_at_next_section():
+    raw = "Education\nBS, Mathematics\nSKILLS\nPython, SQL\nWork Experience\nJunior Developer\nProjects\nDemo"
+    person = build_rule_parse(raw)["candidate"]
+    assert [row["evidence"] for row in person["education"]] == ["BS, Mathematics"]
+    assert [row["evidence"] for row in person["work_experience"]] == ["Junior Developer"]
+    assert [row["evidence"] for row in person["project_experience"]] == ["Demo"]

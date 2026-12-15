@@ -244,6 +244,12 @@ def save_offer_terms(session: Session, offer_id: int, values: dict, *, version: 
     return offer
 
 
+def offer_expired(offer: Offer) -> bool:
+    """过期不覆盖候选人已作出的最终答复。"""
+    return (offer.status not in {OfferStatus.ACCEPTED, OfferStatus.DECLINED}
+            and offer.expires_at is not None and _as_utc_aware(offer.expires_at) <= utc_now())
+
+
 def approve_offer(session: Session, offer_id: int, *, approver: str = "管理员", reason: str = "单级审批通过", version: int | None = None) -> Offer:
     offer = lock_record(session, Offer, offer_id)
     snapshot = offer_snapshot(offer)
@@ -256,7 +262,7 @@ def approve_offer(session: Session, offer_id: int, *, approver: str = "管理员
     missing = missing_offer_terms(offer)
     if missing:
         raise ValueError("审批前请补齐：" + "、".join(missing))
-    if _as_utc_aware(offer.expires_at) <= utc_now():
+    if offer_expired(offer):
         raise ValueError("Offer 已过期，请更新条款后重新审批")
     approval = OfferApproval(offer_id=offer.id, status=OfferApprovalStatus.APPROVED, approver=current_actor.get() or approver,
                             decision_reason=reason, decided_at=utc_now(), snapshot=snapshot)
@@ -290,7 +296,7 @@ def _check_release(session: Session, offer: Offer) -> None:
     approval = session.scalar(select(OfferApproval).where(OfferApproval.offer_id == offer.id, OfferApproval.status == OfferApprovalStatus.APPROVED).order_by(OfferApproval.id.desc()))
     if not approval or approval.snapshot != offer_snapshot(offer):
         raise ValueError("当前条款没有对应审批快照，请重新审批")
-    if missing_offer_terms(offer) or _as_utc_aware(offer.expires_at) <= utc_now():
+    if missing_offer_terms(offer) or offer_expired(offer):
         raise ValueError("Offer 条款缺失或已过期")
 
 
@@ -342,7 +348,7 @@ def record_offer_delivery(session: Session, offer_id: int, notification: Notific
         if offer.application.status == ApplicationStatus.OFFER_PENDING:
             transition_application(session, offer.application_id, ApplicationStatus.OFFER_SENT, actor=actor,
                                    is_human_action=True, reason="Offer 送达已确认")
-        if offer.expires_at and _as_utc_aware(offer.expires_at) <= utc_now():
+        if offer_expired(offer):
             offer.status = OfferStatus.EXPIRED
     elif offer.sent_at is not None or offer.status not in (OfferStatus.ACCEPTED, OfferStatus.DECLINED, OfferStatus.EXPIRED):
         return offer
@@ -378,9 +384,7 @@ def offer_reply_status(session: Session, offer: Offer) -> OfferStatus | None:
     """返回已发放且尚未答复的链接在当前时刻的状态。"""
     if offer.status != OfferStatus.SENT and not _has_issued_link(session, offer):
         return None
-    if offer.expires_at and _as_utc_aware(offer.expires_at) <= utc_now():
-        return OfferStatus.EXPIRED
-    return OfferStatus.SENT
+    return OfferStatus.EXPIRED if offer_expired(offer) else OfferStatus.SENT
 
 
 def respond_offer(

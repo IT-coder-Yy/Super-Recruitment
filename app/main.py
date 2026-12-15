@@ -101,6 +101,7 @@ from app.services.offers import (
     approve_offer,
     beijing_time,
     issue_offer_link,
+    offer_expired,
     offer_reply_status,
     save_offer_terms,
     return_offer,
@@ -1204,6 +1205,7 @@ def offers_page(
         "offers.html",
         "offers",
         offers=offers,
+        expired_offer_ids={item.id for item in [*offers, selected_offer] if item and offer_expired(item)},
         selected_offer=selected_offer,
         offer_detail=_offer_detail(session, selected_offer) if selected_offer else None,
     )

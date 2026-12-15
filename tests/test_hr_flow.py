@@ -196,3 +196,25 @@ def test_issued_link_does_not_imply_delivery_or_need_approval(env):
             target_type="application", target_id=offer.application_id, status=FollowUpStatus.OPEN)).all()
         assert rules == ["offer_release_pending"]
         assert session.get(Offer, offer.id).sent_at is None
+
+
+@pytest.mark.parametrize("issue", [False, True])
+def test_expired_approval_only_allows_correction(env, monkeypatch, issue):
+    client, headers, factory = env
+    with factory() as session:
+        offer, terms = ready_offer(session)
+    path = f"/api/offers/{offer.id}"
+    if issue:
+        link = post(client, headers, path + "/share", version=1)["offer_url"]
+    later = utc_now() + timedelta(days=4)
+    monkeypatch.setattr(offers, "utc_now", lambda: later)
+    if issue:
+        assert "已过期" in client.get(link).text
+    page = client.get(f"/offers?offer_id={offer.id}").text
+    assert "已过期" in page and "更新有效期" in page and "已审批" not in page
+    assert all(f'action="{path}/{action}"' not in page for action in ("send", "share", "approve"))
+    assert client.post(path + "/share", headers=headers, data={"version": 1}).status_code == 409
+    terms["expires_at"] = (later + timedelta(days=1)).isoformat()
+    post(client, headers, path + "/terms", version=1, **terms)
+    post(client, headers, path + "/approve", version=2)
+    assert "生成转交链接" in client.get(f"/offers?offer_id={offer.id}").text

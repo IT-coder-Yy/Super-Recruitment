@@ -1746,8 +1746,10 @@ def schedule_application(
         key=lambda item: item.created_at,
         default=None,
     )
-    if booking_token and (interview is None or interview.booking_token != booking_token):
-        raise HTTPException(409, "预约安排已变化，请刷新后再修改")
+    # 无参数的检查或过期重签沿用原安排，修改已有安排必须带当前凭证。
+    if booking_token or (interview and (meeting_mode or interviewer or location)):
+        if not interview or interview.booking_token != booking_token:
+            raise HTTPException(409, "预约安排已变化，请刷新后再修改")
     is_new = interview is None
     if is_new:
         token = create_booking_token(

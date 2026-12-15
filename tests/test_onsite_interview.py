@@ -76,6 +76,7 @@ def test_onsite_requires_explicit_fields_and_replaces_link_when_location_changes
     assert previous.status_code == 404 and "暂时无法预约" in previous.text
     assert "三楼前台" not in previous.text and 'name="slot_id"' not in previous.text
     assert client.post(path, headers=headers, data={**ONSITE, "booking_token": token}).status_code == 409
+    assert client.post(path, headers=headers, data=ONSITE).status_code == 409
     assert "三楼前台" in client.get(second["booking_url"]).text
 
 

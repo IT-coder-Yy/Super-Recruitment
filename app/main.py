@@ -1066,6 +1066,9 @@ def supplement_candidate_api(
     try:
         changed = revise_candidate(session, candidate, changes, version=version, application_id=application_id)
         message = "资料已保存"
+        if changed & {"name", "email"}:
+            if renew_interview_invitations(session, candidate):
+                message += "。原待预约链接已作废，请核对新收件人后再发邀请"
         session.commit()
     except ValueError as exc:
         session.rollback()
@@ -1892,10 +1895,36 @@ def change_interview_meeting(interview_id: int, action: str = Form(...), revisio
     return {"ok": True, "redirect": f"/interviews#interview-{interview_id}"}
 
 
+def _replace_invitation(session: Session, interview: Interview) -> None:
+    interview.booking_token = create_booking_token({"application_id": interview.application_id}, SESSION_SECRET)
+    write_audit_log(session, actor="HR", action="interview.booking_reissued", entity_type="interview",
+                    entity_id=interview.id, details={"reason": "收件人或预约内容变化"})
+
+
+def renew_interview_invitations(session: Session, candidate: Candidate) -> bool:
+    # 在保存资料的事务中撤销旧链接，保留已安排的时段和原截止时间。
+    pending = select(Interview).join(Interview.application).where(
+        Application.candidate_id == candidate.id, Application.status == ApplicationStatus.SCHEDULING,
+        Interview.status.in_([InterviewStatus.DRAFT, InterviewStatus.INVITED]),
+        Interview.confirmed_start_at.is_(None), Interview.meeting_status.is_(None),
+        Interview.booking_token.is_not(None), Interview.booking_token_expires_at > datetime.now(timezone.utc),
+    )
+    renewed = False
+    for interview in session.scalars(pending):
+        try:
+            verify_booking_token(interview.booking_token, SESSION_SECRET)
+        except BookingTokenError:
+            continue
+        _replace_invitation(session, interview)
+        renewed = True
+    return renewed
+
+
 @app.post("/api/interviews/{interview_id}/send-invite")
 def send_interview_invite_api(
     interview_id: int,
-    request: Request,
+    recipient: str = Form(""),
+    booking_token: str = Form(""),
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
@@ -1912,6 +1941,12 @@ def send_interview_invite_api(
     if not candidate.email:
         raise HTTPException(422, "候选人邮箱缺失，请先在候选人详情补充邮箱")
     token = interview.booking_token
+    if recipient != candidate.email or booking_token != token:
+        raise HTTPException(409, "请刷新页面，重新确认收件人和预约安排后再发送")
+    mail = select(Notification).where(
+        Notification.target_type == "interview", Notification.target_id == interview.id,
+        Notification.channel == "email", Notification.status != NotificationStatus.MOCKED,
+    )
     booking_url = public_url(f"/schedule/{token}")
     try:
         booking = interview.meeting_request or {}
@@ -1920,23 +1955,32 @@ def send_interview_invite_api(
         else:
             TencentMeetingAdapter()  # 在发出预约链接前校验建会配置。
             instructions = "确认后请按预约结果页显示的会议信息参加面试。"
+        subject = f"{interview.application.job.title} 面试时间确认"
+        content = (
+            f"{candidate.name or '同学'}，你好。\n\n"
+            f"请打开以下链接选择一个面试时间。{instructions}\n\n"
+            f"{booking_url}\n\n"
+            "如时间不合适，请联系招聘负责人。"
+        )
+        template = "interview_invite_" + token[-24:]
+        previous = session.scalar(mail.where(Notification.template == template).order_by(Notification.id.desc()).limit(1))
+        # 兼容升级前已更正邮箱、旧链接仍在使用的邀请，不能重放旧邮件。
+        if previous and (previous.recipient, previous.subject, previous.content) != (recipient, subject, content):
+            _replace_invitation(session, interview)
+            session.commit()
+            raise HTTPException(409, "旧预约链接已作废，请刷新后重新确认收件人和预约安排")
+        unsettled = mail.where(Notification.status.in_([NotificationStatus.SENDING, NotificationStatus.UNKNOWN]))
+        if session.scalar(select(unsettled.exists())):
+            raise HTTPException(409, "本次面试仍有邮件发送中或结果未知，请先在通知中心核实")
+        if previous and previous.status == NotificationStatus.SENT:
+            return {**notification_result(previous), "booking_url": booking_url}
         result = send_email_notification(
-            session,
-            recipient=candidate.email,
-            subject=f"{interview.application.job.title} 面试时间确认",
-            content=(
-                f"{candidate.name or '同学'}，你好。\n\n"
-                f"请打开以下链接选择一个面试时间。{instructions}\n\n"
-                f"{booking_url}\n\n"
-                "如时间不合适，请联系招聘负责人。"
-            ),
-            target_type="interview",
-            target_id=interview.id,
-            template="interview_invite_" + token[-24:],
+            session, recipient=recipient, subject=subject, content=content,
+            target_type="interview", target_id=interview.id, template=template,
         )
         # 发信会提交事务。登记群通知和审计前，再次核对面试及预约链接。
         if lock_record(session, Interview, interview_id).booking_token != token:
-            raise ValueError("预约链接已变更，请刷新后重试")
+            raise ValueError("预约链接已变更，请先在通知中心核对发送结果，再刷新页面")
     except ValueError as exc:
         session.rollback()
         raise HTTPException(409, str(exc)) from exc
@@ -1947,7 +1991,8 @@ def send_interview_invite_api(
         entity_type="interview",
         entity_id=interview.id,
         after_data={
-            "email": _mask_email(candidate.email),
+            "email": _mask_email(result.recipient),
+            "notification_id": result.id,
             "notification_status": result.status.value,
             "booking_url": booking_url,
         },

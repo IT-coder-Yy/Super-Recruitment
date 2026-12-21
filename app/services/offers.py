@@ -569,11 +569,14 @@ def send_email_notification(
     # 先持久化发送声明，崩溃后按待核实处理，避免刷新或重试重复发信。
     session.flush()
     session.execute(update(Notification).where(Notification.id == -1).values(id=Notification.id))
-    previous = session.scalar(select(Notification).where(
+    history = select(Notification).where(
         Notification.channel == "email", Notification.target_type == target_type,
-        Notification.target_id == target_id, Notification.template == template,
-        Notification.status != NotificationStatus.MOCKED,
-    ).order_by(Notification.id.desc())) if target_id is not None else None
+        Notification.target_id == target_id, Notification.status != NotificationStatus.MOCKED,
+    )
+    if target_type not in {"interview", "offer"}:
+        history = history.where(Notification.template == template)
+    latest = session.scalar(history.order_by(Notification.id.desc()).limit(1)) if target_id is not None else None
+    previous = latest if latest and latest.template == template else None
     if previous and previous.status != NotificationStatus.FAILED:
         return previous
     smtp_config = smtp_settings(current_user_id.get())
@@ -581,8 +584,12 @@ def send_email_notification(
     if not smtp_host or not smtp_config["SMTP_FROM"].strip():
         raise ValueError("发件邮箱尚未配置，请先在设置中填写 SMTP 服务器和发件地址")
     sender = _smtp_sender(smtp_config)
-    metadata = (previous.provider_response or {}) if previous else {}
-    handover_id = previous.current_handover_audit_id if previous else None
+    # 换链或重审后的新邮件独立发出，交接失败邮件的发件人确认仍须保留。
+    source = previous
+    if latest and latest.status == NotificationStatus.FAILED and latest.current_handover_audit_id:
+        source = latest
+    metadata = (source.provider_response or {}) if source else {}
+    handover_id = source.current_handover_audit_id if source else None
     authorization = metadata.get("resend_authorization") or {}
     authorized = (handover_id is not None and authorization.get("handover_audit_id") == handover_id
                   and authorization.get("user_id") == current_user_id.get() and authorization.get("sender") == sender)
@@ -594,8 +601,8 @@ def send_email_notification(
         if handover_id:
             raise ValueError("请先在通知中心为本次交接确认当前发件邮箱")
         raise ValueError("原发送邮箱与当前配置不同，请恢复原发件身份后重试")
-    # Offer 退回重审或手动签发会换链接，即使条款版本相同，也要使用本次核准的正文。
-    if previous and target_type != "offer":
+    # Offer 和预约邀请均使用本次确认的收件人与链接，试卷等仍按原快照重试。
+    if previous and target_type not in {"offer", "interview"}:
         recipient, subject, content = previous.recipient, previous.subject, previous.content
     delivery = {**sender, "retry_of": previous.id} if previous else sender
     if handover_id:

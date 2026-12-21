@@ -179,7 +179,8 @@ def test_internship_two_interviews_offer_approval_and_onboarding(env):
         assert [skips[kind]["result"] for kind in ("assessment", "written")] == ["skipped", "skipped"]
     for action in ("next_round", "offer"):
         booking = post(client, headers, f"/api/applications/{app_id}/schedule")
-        assert post(client, headers, f"/api/interviews/{booking['interview_id']}/send-invite")["status"] == "sent"
+        assert post(client, headers, f"/api/interviews/{booking['interview_id']}/send-invite",
+                    recipient="flow@example.test", booking_token=booking["booking_url"].rsplit("/", 1)[-1])["status"] == "sent"
         confirmed = client.post(booking["booking_url"] + "/confirm", data={"slot_id": booking["slots"][0]["id"]})
         assert confirmed.status_code == 200 and "打开腾讯会议" in confirmed.text
         post(client, headers, f"/api/interviews/{booking['interview_id']}/feedback", next_action=action, result="通过", comment="虚构面试证据")

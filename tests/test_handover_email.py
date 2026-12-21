@@ -60,12 +60,14 @@ def handover(secure_env, monkeypatch):
                 url = f"/api/applications/{record.id}/exams/send"
             else:
                 record = application(session, ApplicationStatus.INTERVIEW_PENDING)
+                values["recipient"] = record.candidate.email
         if kind == "interview":
             monkeypatch.setenv("MEETING_PROVIDER", "tencent_mcp")
             monkeypatch.setenv("TENCENT_MEETING_TOKEN", "handover-test-token")
             booked = a.post(f"/api/applications/{record.id}/schedule", headers=ha)
             assert booked.status_code == 200, booked.text
             target_id = booked.json()["interview_id"]
+            values["booking_token"] = booked.json()["booking_url"].rsplit("/", 1)[-1]
             url = f"/api/interviews/{target_id}/send-invite"
         first = a.post(url, headers=ha, data=values)
         assert first.status_code == 200, first.text
@@ -87,6 +89,24 @@ def handover(secure_env, monkeypatch):
 def confirm(case, **changes):
     values = {"sender": config.smtp_settings(case["bid"])["SMTP_FROM"], "reason": "职责交接后继续处理失败邮件", **changes}
     return case["b"].post(f"/api/notifications/{case['nid']}/authorize-resend", headers=case["hb"], data=values)
+
+
+def test_interview_new_recipient_still_requires_handover_confirmation(handover):
+    from tests.test_interview_invite_notifications import invite_form
+
+    case = handover("interview")
+    client, headers, path = case["b"], case["hb"], case["url"]
+    with case["factory"]() as session:
+        candidate_id = session.get(Interview, case["target_id"]).application.candidate_id
+    edit = client.post(f"/api/candidates/{candidate_id}/profile", headers=headers,
+                       data={"version": 1, "email": "updated@example.test"})
+    assert edit.status_code == 200
+    data = invite_form(client, path)
+    case["delivery"][0] = True
+    assert client.post(path, headers=headers, data=data).status_code == 409 and not case["messages"]
+    assert confirm(case).status_code == 200
+    assert client.post(path, headers=headers, data=data).json()["status"] == "sent"
+    assert [str(message["To"]) for message in case["messages"]] == ["updated@example.test"]
 
 
 def test_handover_exam_retry_ignores_later_simulated_mail(handover):

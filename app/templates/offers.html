@@ -3,6 +3,32 @@
 {% block page_title %}Offer{% endblock %}
 {% block page_subtitle %}核对条款、完成审批，并跟踪候选人的回复{% endblock %}
 {% block content %}
+{% set self_review = current_user.can_approve_offers and not current_user.offer_approver_id %}
+{% if team_offers %}
+<section class="work-surface">
+  <header class="surface-header"><h2 class="surface-title">团队待审批 <span class="count-badge">{{ team_offers|length }}</span></h2></header>
+  <div class="surface-body stack-sm">
+    {% for item in team_offers %}
+    <details class="workflow-inline-details">
+      <summary>{{ item.candidate_name }} · 经办人 {{ item.username }} · 第 {{ item.terms.revision }} 版</summary>
+      <p>收件人 {{ item.candidate_name }}（{{ item.candidate_email }}）</p>
+      <div class="offer-copy">{{ item.content }}</div>
+      <div class="button-row">
+        <form method="post" action="/api/offers/{{ item.id }}/approve">
+          <input type="hidden" name="version" value="{{ item.terms.revision }}">
+          <button class="button button-primary" type="submit">审批通过</button>
+        </form>
+        <form method="post" action="/api/offers/{{ item.id }}/return" class="inline-form">
+          <input type="hidden" name="version" value="{{ item.terms.revision }}">
+          <label class="field">退回原因<input class="input" name="reason" required></label>
+          <button class="button" type="submit">退回修改</button>
+        </form>
+      </div>
+    </details>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
 {% set selected_status = selected_offer and ('expired' if selected_offer.id in expired_offer_ids else selected_offer.status.value) %}
 {% set link_issued = selected_status == 'approved' and offer_detail.reply_url %}
 {% set offer_labels = {'draft':'草稿','pending_approval':'待审批','approved':'已审批','sent':'已发送','accepted':'已接受','declined':'已拒绝','expired':'已过期'} %}
@@ -24,7 +50,7 @@
             <td class="action-cell">
               <div class="button-row">
                 <a class="button button-sm" href="/offers?offer_id={{ offer.id }}&recruitment_type={{ offer.application.job.recruitment_type }}">查看</a>
-                {% if current_user.can_approve_offers and status == 'pending_approval' %}
+                {% if self_review and status == 'pending_approval' %}
                 <form method="post" action="/api/offers/{{ offer.id }}/approve"><input type="hidden" name="version" value="{{ (offer.terms or {}).get('revision',0) }}"><button class="button button-sm" type="submit">审批通过</button></form>
                 {% endif %}
                 {% if status == 'approved' %}
@@ -57,6 +83,9 @@
 
       <section class="tab-panel is-active" data-tab-panel="terms">
         {% if selected_offer.status.value in ['draft','pending_approval','approved'] %}
+        {% if selected_offer.status.value == 'draft' and selected_offer.approvals and selected_offer.approvals[-1].status.value == 'rejected' %}
+        <p class="notice notice-warning">退回原因：{{ selected_offer.approvals[-1].decision_reason }}</p>
+        {% endif %}
         {% if selected_status == 'expired' %}<p class="notice notice-warning">Offer 已过期，请更新有效期并重新提交审批。</p>{% endif %}
         {% if selected_status == 'approved' %}<details class="workflow-inline-details"><summary>修改已审批条款（须重新审批）</summary>{% endif %}
         <form method="post" action="/api/offers/{{ selected_offer.id }}/terms" class="form-grid" data-unsaved-warning>
@@ -68,7 +97,7 @@
           <label class="field">有效期（北京时间）<input class="input" name="expires_local" type="datetime-local" value="{{ (selected_offer.expires_at|beijing_time).strftime('%Y-%m-%dT%H:%M') if selected_offer.expires_at else '' }}" required></label>
           <button class="button button-primary" type="submit">保存并提交审批</button>
         </form>
-        {% if current_user.can_approve_offers and selected_offer.status.value in ['pending_approval','approved'] %}<form method="post" action="/api/offers/{{ selected_offer.id }}/return" class="inline-form" data-unsaved-warning><input type="hidden" name="version" value="{{ (selected_offer.terms or {}).get('revision',0) }}"><label class="field">退回原因<input class="input" name="reason" required></label><button class="button" type="submit">退回修改</button></form>{% endif %}
+        {% if self_review and selected_offer.status.value in ['pending_approval','approved'] %}<form method="post" action="/api/offers/{{ selected_offer.id }}/return" class="inline-form" data-unsaved-warning><input type="hidden" name="version" value="{{ (selected_offer.terms or {}).get('revision',0) }}"><label class="field">退回原因<input class="input" name="reason" required></label><button class="button" type="submit">退回修改</button></form>{% endif %}
         {% if selected_status == 'approved' %}</details>{% endif %}
         {% endif %}
         <div class="info-grid offer-info-grid">
@@ -85,7 +114,7 @@
         {% if offer_detail.pending_terms %}<p class="notice notice-warning">缺失条款：{{ offer_detail.pending_terms|join("、") }}</p>{% endif %}
         <div class="button-row">
           <form method="post" action="/api/offers/{{ selected_offer.id }}/generate-draft"><button class="button" type="submit">生成邮件草稿 / 审批摘要</button></form>
-          {% if current_user.can_approve_offers and selected_status == 'pending_approval' %}<form method="post" action="/api/offers/{{ selected_offer.id }}/approve"><input type="hidden" name="version" value="{{ (selected_offer.terms or {}).get('revision',0) }}"><button class="button" type="submit">审批通过</button></form>{% endif %}
+          {% if self_review and selected_status == 'pending_approval' %}<form method="post" action="/api/offers/{{ selected_offer.id }}/approve"><input type="hidden" name="version" value="{{ (selected_offer.terms or {}).get('revision',0) }}"><button class="button" type="submit">审批通过</button></form>{% endif %}
           {% if selected_status == 'approved' %}
           <form method="post" action="/api/offers/{{ selected_offer.id }}/send"><button class="button button-primary" type="submit" data-confirm="将向 {{ selected_offer.candidate_email }} 发送已审批的 Offer，确认发送？">邮件发送 Offer</button></form>
           {% if not offer_detail.reply_url %}
@@ -132,7 +161,7 @@
       <section class="tab-panel" data-tab-panel="delivery">
         <div class="stack-sm">
           <h3 class="section-title">审批记录</h3>
-          <div class="activity-list">{% for approval in selected_offer.approvals %}<div class="activity-item"><span class="activity-dot"></span><span>{{ approval.approver or '管理员' }} · {{ approval.status.value }}{% if approval.decision_reason %}<br>{{ approval.decision_reason }}{% endif %}</span><time class="activity-time">{{ approval.decided_at or approval.created_at }}</time></div>{% else %}<p class="muted">暂无审批记录</p>{% endfor %}</div>
+          <div class="activity-list">{% for approval in selected_offer.approvals %}<div class="activity-item"><span class="activity-dot"></span><span>{{ approval.approver or '待指定审批人' }} · {{ approval.status.value }}{% if approval.snapshot and approval.snapshot.terms %} · 第 {{ approval.snapshot.terms.revision }} 版{% endif %}{% if approval.decision_reason %}<br>{{ approval.decision_reason }}{% endif %}</span><time class="activity-time">{{ approval.decided_at or approval.created_at }}</time></div>{% else %}<p class="muted">暂无审批记录</p>{% endfor %}</div>
           <h3 class="section-title">发放记录</h3>
           <div class="activity-list">{% for item in offer_detail.notifications %}<div class="activity-item"><span class="activity-dot"></span><span>{{ item.channel }} · {{ item.status.value }}<br>{{ item.subject or item.content }}</span><time class="activity-time">{{ item.created_at }}</time></div>{% else %}<p class="muted">尚未发放</p>{% endfor %}</div>
           <h3 class="section-title">候选人回复</h3>

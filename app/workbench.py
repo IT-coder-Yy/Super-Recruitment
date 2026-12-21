@@ -239,6 +239,6 @@ def build_workbench_context(
         "reminders": [
             {"label": "待复核", "description": "查看资料与评估证据", "count": summary.get("pending_review", 0), "href": "/candidates", "icon": "file"},
             {"label": "待反馈", "description": "补充面试结论", "count": summary.get("pending_feedback", 0), "href": "/interviews", "icon": "calendar"},
-            {"label": "待审批", "description": "查看 Offer 方案", "count": pending_offers, "href": "/offers", "icon": "audit"},
+            {"label": "待审批", "description": "查看 Offer 方案", "count": pending_offers + summary.get("team_pending", 0), "href": "/offers", "icon": "audit"},
         ],
     }}

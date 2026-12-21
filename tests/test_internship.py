@@ -187,7 +187,7 @@ def test_internship_two_interviews_offer_approval_and_onboarding(env):
     with factory() as session:
         assert session.scalars(select(Interview.round).where(Interview.application_id == app_id).order_by(Interview.round)).all() == [1, 2]
         offer = session.scalar(select(Offer).where(Offer.application_id == app_id))
-        assert offer.status == OfferStatus.PENDING_APPROVAL
+        assert offer.status == OfferStatus.DRAFT
         offer_id = offer.id
     assert client.post(f"/api/offers/{offer_id}/send", headers=headers).status_code == 422
     post(client, headers, f"/api/offers/{offer_id}/terms", version=0, company_name="虚构公司", job_title="虚构实习工程师",

@@ -16,7 +16,7 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import delete, desc, func, or_, select, tuple_
+from sqlalchemy import delete, desc, func, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, defer, joinedload, load_only
 from starlette.middleware.sessions import SessionMiddleware
@@ -109,6 +109,7 @@ from app.services.offers import (
     missing_offer_terms,
     create_offer,
     notify_internal,
+    notify_offer_review,
     record_export_run,
     respond_offer,
     record_offer_delivery,
@@ -287,6 +288,9 @@ def _foreign_resource(request: Request, user_id: int) -> bool:
               "notifications": Notification, "import/tasks": ImportTask, "exams/resources": ExamResource}
     match = re.match(r"^/(?:api/)?(" + "|".join(models) + r")/(\d+)(?:/|$)", request.url.path)
     targets = [(models[match[1]], int(match[2]))] if match else []
+    # 仅这两个操作允许指定主管代审，由 require_offer_approval 在写事务中校验归属。
+    if request.method == "POST" and re.fullmatch(r"/api/offers/\d+/(approve|return)", request.url.path):
+        targets = []
     for name, model in (("offer_id", Offer), ("application_id", Application), ("job_id", Job), ("resource_id", ExamResource)):
         value = request.query_params.get(name)
         if value and value.isdecimal():
@@ -351,6 +355,7 @@ async def require_authentication(request: Request, call_next):
         "username": user.username,
         "is_admin": user.is_admin,
         "can_approve_offers": user.is_admin or user.can_approve_offers,
+        "offer_approver_id": user.offer_approver_id,
     }
     admin_action = (path.startswith("/api/settings/llm") or path.startswith("/settings/llm")
                     or path == "/settings/wecom" or path == "/settings" and request.method == "POST")
@@ -938,6 +943,7 @@ def health() -> dict[str, str]:
 def workbench(request: Request, filters: Annotated[CandidateListParams, Query()], session: Session = Depends(get_db)):
     recruitment_type = _recruitment_type(request)
     summary = _dashboard_data(session, recruitment_type, breakdown=False)
+    summary["team_pending"] = _team_offers(session, request, count=True)
     pager = _candidate_page(session, recruitment_type, filters, board=True)
     rows = pager["rows"]
     return _render(
@@ -1184,6 +1190,30 @@ def interviews_page(request: Request, session: Session = Depends(get_db)):
     )
 
 
+def _active_reviewer_id(user_id: int):
+    # 读取待审列表和写入审批决定时，都用当前权限，避免请求途中被撤权。
+    return select(User.id).where(User.id == user_id, User.is_active,
+                                 User.is_admin | User.can_approve_offers).correlate(None).scalar_subquery()
+
+
+def _team_offers(session: Session, request: Request, *, count: bool = False):
+    """跨账号只投影指定经办人已提交的审批材料，不加载候选人档案和发放凭证。"""
+    user = request.state.current_user
+    if not user["can_approve_offers"]:
+        return 0 if count else []
+    query = select(Offer.id, User.username, Offer.candidate_name, Offer.candidate_email, Offer.terms, Offer.content).join(
+        User, User.id == Offer.owner_user_id).join(Offer.application).join(Application.job).where(
+        User.offer_approver_id == _active_reviewer_id(user["id"]), User.is_active,
+        Application.status == ApplicationStatus.OFFER_PENDING, Offer.status == OfferStatus.PENDING_APPROVAL,
+        Offer.terms["revision"].as_integer() > 0, Offer.expires_at > datetime.now(timezone.utc))
+    kind = _recruitment_type(request)
+    if kind != "all":
+        query = query.where(Job.recruitment_type == kind)
+    if count:
+        return session.connection().scalar(query.with_only_columns(func.count(Offer.id)))
+    return session.connection().execute(query.order_by(Offer.updated_at)).all()
+
+
 @app.get("/offers")
 def offers_page(
     request: Request,
@@ -1199,6 +1229,7 @@ def offers_page(
         "offers.html",
         "offers",
         offers=offers,
+        team_offers=_team_offers(session, request),
         expired_offer_ids={item.id for item in [*offers, selected_offer] if item and offer_expired(item)},
         selected_offer=selected_offer,
         offer_detail=_offer_detail(session, selected_offer) if selected_offer else None,
@@ -2038,21 +2069,35 @@ def create_offer_api(
         raise HTTPException(422, str(exc)) from exc
 
 
-def require_offer_approval(request: Request) -> None:
-    if not request.state.current_user["can_approve_offers"]:
+def require_offer_approval(offer_id: int, request: Request, session: Session = Depends(get_db)) -> int:
+    user = request.state.current_user
+    if not user["can_approve_offers"]:
         raise HTTPException(403, "当前账号没有此操作权限")
+    # 与审批写入共用事务。指定主管后，即使经办人另有审批权也不能自批。
+    owners = select(User.id).where(User.is_active,
+        func.coalesce(User.offer_approver_id, User.id) == _active_reviewer_id(user["id"]))
+    owner_id = session.connection().scalar(update(Offer).where(
+        Offer.id == offer_id, Offer.owner_user_id.in_(owners),
+        or_(Offer.owner_user_id == user["id"], (Offer.status == OfferStatus.PENDING_APPROVAL)
+            & (Offer.terms["revision"].as_integer() > 0)),
+    ).values(updated_at=Offer.updated_at).returning(Offer.owner_user_id))
+    if owner_id is None:
+        raise HTTPException(403, "当前账号无权审批或该版本已不在待审列表，请刷新后核对")
+    return owner_id
 
 
-@app.post("/api/offers/{offer_id}/approve", dependencies=[Depends(require_offer_approval)])
+@app.post("/api/offers/{offer_id}/approve")
 def approve_offer_api(
     offer_id: int,
     reason: str = Form("单级审批通过"),
     version: int = Form(...),
+    owner_id: int = Depends(require_offer_approval),
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
-        offer = approve_offer(session, offer_id, reason=reason, version=version)
-        session.commit()
+        with account_scope(owner_id):
+            offer = approve_offer(session, offer_id, reason=reason, version=version)
+            session.commit()
         return {"ok": True, "offer_id": offer.id, "status": offer.status.value}
     except ValueError as exc:
         session.rollback()
@@ -2565,24 +2610,31 @@ def notification_result(notification: Notification) -> dict:
                         "sending": "发送处理中，请勿重复提交", "unknown": "送达结果未知，请先在通知中心核实"}.get(notification.status.value, notification.status.value)}
 
 
+async def _offer_terms_form(request: Request):
+    return dict(await request.form())
+
+
 @app.post("/api/offers/{offer_id}/terms")
-async def edit_offer_terms_api(offer_id: int, request: Request, session: Session = Depends(get_db)):
+def edit_offer_terms_api(offer_id: int, form: dict = Depends(_offer_terms_form), session: Session = Depends(get_db)):
     try:
-        form = dict(await request.form())
         offer = save_offer_terms(session, offer_id, form, version=int(form.pop("version")))
+        message = notify_offer_review(session, offer)
         session.commit()
-        return {"ok": True, "message": "条款已保存，需要重新审批", "revision": offer.terms["revision"]}
+        return {"ok": True, "message": message, "revision": offer.terms["revision"]}
     except (ValueError, KeyError) as exc:
         session.rollback()
         raise HTTPException(409, str(exc)) from exc
 
 
-@app.post("/api/offers/{offer_id}/return", dependencies=[Depends(require_offer_approval)])
-def return_offer_api(offer_id: int, version: int = Form(...), reason: str = Form(...), session: Session = Depends(get_db)):
+@app.post("/api/offers/{offer_id}/return")
+def return_offer_api(offer_id: int, version: int = Form(...), reason: str = Form(...),
+                     owner_id: int = Depends(require_offer_approval), session: Session = Depends(get_db)):
     try:
-        return_offer(session, offer_id, version=version, reason=reason)
-        session.commit()
-        return {"ok": True, "message": "已退回修改"}
+        with account_scope(owner_id):
+            offer = return_offer(session, offer_id, version=version, reason=reason)
+            message = notify_offer_review(session, offer)
+            session.commit()
+        return {"ok": True, "message": message}
     except ValueError as exc:
         session.rollback()
         raise HTTPException(409, str(exc)) from exc

@@ -34,6 +34,7 @@ from app.models import (
     OfferStatus,
     OnboardingStatus,
     OnboardingTask,
+    User,
     utc_now,
 )
 from app.services.workflow import (
@@ -107,13 +108,6 @@ def submit_interview_feedback(
             reason=comment or "面试反馈通过，进入 Offer 流程",
         )
         offer = create_offer(session, application.id, actor=actor)
-        notify_internal(
-            session,
-            title="Offer 待审批",
-            content=f"{application.candidate.name or '候选人'} 的 {application.job.title} Offer 已创建，等待审批。",
-            target_type="offer",
-            target_id=offer.id,
-        )
     else:
         raise ValueError("next_action 仅支持 next_round、reject 或 offer")
 
@@ -161,7 +155,7 @@ def create_offer(
     )
     offer = Offer(
         application_id=application.id,
-        status=OfferStatus.PENDING_APPROVAL,
+        status=OfferStatus.DRAFT,
         candidate_name=candidate.name or "待补充姓名",
         candidate_email=candidate.email,
         company_name="Testin",
@@ -174,12 +168,6 @@ def create_offer(
     )
     session.add(offer)
     session.flush()
-    approval = OfferApproval(
-        offer_id=offer.id,
-        approver="管理员",
-        status=OfferApprovalStatus.PENDING,
-    )
-    session.add(approval)
     write_audit_log(
         session,
         actor=actor,
@@ -203,7 +191,10 @@ def missing_offer_terms(offer: Offer) -> list[str]:
     values = {"薪资": (offer.terms or {}).get("salary"), "补贴（无补贴请填无）": (offer.terms or {}).get("subsidy"),
               "岗位": offer.job_title, "报到日期": offer.report_time, "报到地址": offer.report_location,
               "办公地址": offer.office_location, "有效期": offer.expires_at, "收件邮箱": offer.candidate_email}
-    return [name for name, value in values.items() if not value or "待" in str(value) or "确认" in str(value)]
+    missing = [name for name, value in values.items() if not value or "待" in str(value) or "确认" in str(value)]
+    if not (offer.company_name or "").strip():
+        missing.append("公司")
+    return missing
 
 
 def save_offer_terms(session: Session, offer_id: int, values: dict, *, version: int) -> Offer:
@@ -237,11 +228,29 @@ def save_offer_terms(session: Session, offer_id: int, values: dict, *, version: 
         job_title=offer.job_title, report_time=offer.report_time, report_location=offer.report_location, office_location=offer.office_location)
     offer.content += f"\n【薪资】{offer.terms['salary']}\n【补贴】{offer.terms['subsidy']}\n【有效期】{beijing_time(expiry):%Y-%m-%d %H:%M}（北京时间）"
     offer.status, offer.candidate_token = OfferStatus.PENDING_APPROVAL, None
-    session.add(OfferApproval(offer_id=offer.id, status=OfferApprovalStatus.PENDING, snapshot=offer_snapshot(offer)))
+    owner = session.get(User, offer.owner_user_id) if offer.owner_user_id else None
+    reviewer = session.get(User, owner.offer_approver_id) if owner and owner.offer_approver_id else owner
+    can_review = reviewer and reviewer.is_active and (reviewer.is_admin or reviewer.can_approve_offers)
+    session.add(OfferApproval(offer_id=offer.id, status=OfferApprovalStatus.PENDING, snapshot=offer_snapshot(offer),
+                              approver=reviewer.username if can_review else ""))
     write_audit_log(session, actor="HR", action="offer.terms_revised", entity_type="offer", entity_id=offer.id,
                     before_data=before, after_data=offer_snapshot(offer))
     session.flush()
     return offer
+
+
+def notify_offer_review(session: Session, offer: Offer) -> str:
+    # 群内只提示办理人和版本。条款、候选人信息和退回原因留在有权限的页面。
+    submitted = offer.status == OfferStatus.PENDING_APPROVAL
+    version = offer.terms["revision"]
+    target = offer.approvals[-1].approver if submitted else session.get(User, offer.owner_user_id).username
+    if not target:
+        return "条款已保存，请联系管理员指定审批人"
+    action = "审核条款" if submitted else "查看退回原因并修改"
+    notify_internal(session, title="Offer 待审批" if submitted else "Offer 已退回",
+                    content=f"请 {target} 登录 Offer 页面{action}（#{offer.id}，第 {version} 版）。",
+                    target_type="offer", target_id=offer.id, dedupe_template=f"offer_{offer.status.value}_v{version}")
+    return "条款已提交审批" if submitted else "已退回修改"
 
 
 def offer_expired(offer: Offer) -> bool:

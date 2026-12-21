@@ -485,7 +485,7 @@ def test_offer_and_onboarding_full_loop(
     offers = authenticated_client.get("/api/offers")
     assert offers.status_code == 200
     offer = next(item for item in offers.json() if item["application_id"] == application_id)
-    assert offer["status"] == "pending_approval"
+    assert offer["status"] == "draft"
 
     draft = authenticated_client.post(
         f"/api/offers/{offer['id']}/generate-draft",

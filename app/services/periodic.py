@@ -11,8 +11,8 @@ from app.services.workflow import get_or_create_follow_up, write_audit_log
 RULES = DEFAULT_FOLLOWUP_RULES + (
     FollowUpRule("exam_pending", ("assessment_pending", "written_pending"), ("status_changed_at",), timedelta(hours=48),
                  "测评或笔试待跟进", "核实发放及 HR 结论", "{candidate_name} 的考试阶段需要 HR 核实"),
-    FollowUpRule("offer_approval_pending", ("offer_pending",), ("status_changed_at",), timedelta(hours=24),
-                 "Offer 待办理", "完善条款并审批", "{candidate_name} 的 Offer 待办理"),
+    FollowUpRule("offer_approval_pending", ("offer_pending",), ("offer_updated_at", "status_changed_at"), timedelta(hours=24),
+                 "Offer 待审批", "请审批人核对已提交的条款", "有 Offer 等待审批超过 24 小时，请登录查看。"),
     FollowUpRule("offer_release_pending", ("offer_approved",), ("offer_updated_at",), timedelta(hours=48),
                  "已审批 Offer 待跟进", "核对有效期和转交情况，跟进候选人答复", "{candidate_name} 的 Offer 已审批，请核对发放和答复情况"),
     FollowUpRule("onboarding_pending", ("onboarding",), ("status_changed_at",), timedelta(days=2),
@@ -63,16 +63,21 @@ def run_followups(session_factory, *, now=None):
     with session_factory() as session:
         rows = []
         sources = {}
-        # 手动签发不会产生邮件送达时间，也不应再催审批。
-        approved = dict(session.execute(select(Offer.application_id, Offer.updated_at).where(
-            Offer.status == OfferStatus.APPROVED)).all())
+        # 草稿不催审批，重新提交后从本轮提交时间计时。
+        offers = {aid: (state, changed) for aid, state, changed in session.execute(
+            select(Offer.application_id, Offer.status, Offer.updated_at).where(
+                Offer.status.in_([OfferStatus.DRAFT, OfferStatus.PENDING_APPROVAL, OfferStatus.APPROVED])))}
         for application, name in session.execute(select(Application, Candidate.name).join(Application.candidate)):
             extra = (application.extra_data or {}).get("onboarding", {})
             latest = max(application.interviews, key=lambda i: i.round) if application.interviews else None
             interview_end = None
             status = application.status.value
-            if application.status == ApplicationStatus.OFFER_PENDING and application.id in approved:
-                status = "offer_approved"
+            offer_state, offer_updated = offers.get(application.id, (None, None))
+            if application.status == ApplicationStatus.OFFER_PENDING:
+                if offer_state == OfferStatus.DRAFT:
+                    continue
+                if offer_state == OfferStatus.APPROVED:
+                    status = "offer_approved"
             if latest and latest.status == InterviewStatus.CONFIRMED and latest.confirmed_end_at and not latest.feedback:
                 from app.workbench import appointment_time
                 interview_end = appointment_time(latest.confirmed_end_at)
@@ -80,7 +85,7 @@ def run_followups(session_factory, *, now=None):
                     status = "feedback_pending"
             sources[application.id] = (application.created_at, application.updated_at, application.candidate_id, name)
             rows.append({"id": application.id, "status": status, "candidate_name": name,
-                         "offer_updated_at": _utc(approved.get(application.id)),
+                         "offer_updated_at": _utc(offer_updated),
                          "owner": application.owner, "created_at": _utc(application.created_at), "applied_at": _utc(application.applied_at),
                          "status_changed_at": _utc(application.status_changed_at), "onboarding_date": extra.get("expected_date"), "interview_end_at": interview_end})
         close_legacy_followups(session, now=now)

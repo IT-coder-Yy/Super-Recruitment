@@ -28,7 +28,7 @@ ADDED_COLUMNS = {
     "import_files": {"file_identity": "VARCHAR", "file_key": "VARCHAR"},
     "candidates": {"archived": "BOOLEAN NOT NULL DEFAULT 0"},
     "users": {"is_active": "BOOLEAN NOT NULL DEFAULT 1", "is_admin": "BOOLEAN NOT NULL DEFAULT 0",
-              "can_approve_offers": "BOOLEAN NOT NULL DEFAULT 0"},
+              "can_approve_offers": "BOOLEAN NOT NULL DEFAULT 0", "offer_approver_id": "INTEGER REFERENCES users(id)"},
     "interviews": {"meeting_id": "VARCHAR(32)", "meeting_request": "JSON"},
     "jobs": {"recruitment_type": "VARCHAR(20) NOT NULL DEFAULT 'autumn'"},
     "exam_resources": {"job_id": "INTEGER REFERENCES jobs(id)", "request_key": "VARCHAR(64)",

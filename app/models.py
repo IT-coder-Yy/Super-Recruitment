@@ -195,6 +195,7 @@ class User(TimestampMixin, Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1", nullable=False)
     is_admin: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
     can_approve_offers: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
+    offer_approver_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
 
 
 class PendingUploadRemoval(Base):

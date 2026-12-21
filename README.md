@@ -117,7 +117,8 @@ docker compose up
 <summary>管理员须知 · 账号权限、数据备份与旧版升级</summary>
 
 - **创建账号** — 系统不开放自由注册。为 HR 建号时，将上方命令的 `first-admin` 换成新用户名，并去掉 `--admin`。
-- **账号权限** — 各账号只能查看自己的招聘资料，审批 Offer 需管理员身份或单独授权。授权和交接命令见 `python -m app.accounts --help`。
+- **账号权限** — 招聘资料默认按账号隔离。审批 Offer 需管理员身份或单独授权（`python -m app.accounts update 主管账号 --approve-offers yes`）。账号交接命令见 `python -m app.accounts --help`。
+- **指定审批人** — 在服务器运行 `python -m app.accounts update 经办人账号 --offer-approver 主管账号`。该经办人提交的完整条款仅由指定主管审批，仍由经办人发放。运行 `python -m app.accounts update 经办人账号 --clear-offer-approver` 可解除指定。
 - **备份与恢复** — 升级或迁移前先停服，备份 `.env` 和整个 `data/` 目录。旧备份可能包含后来清除的简历，恢复后请先核对并清除这些资料，再开放访问。
 - **旧版升级** — 将 `APP_ENV=demo` 改为 `local` 或 `production`，并替换示例密钥。若 `demo-admin` 因使用公开密码被停用，停服后在项目环境中运行 `python -m app.accounts reset-password demo-admin`。升级后核对审批权限和历史资料归属。
 

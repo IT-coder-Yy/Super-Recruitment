@@ -96,6 +96,7 @@ APPLICATION_TRANSITIONS: dict[ApplicationStatus, frozenset[ApplicationStatus]] =
     ),
     ApplicationStatus.OFFER_SENT: frozenset(
         {
+            ApplicationStatus.OFFER_PENDING,  # 更正收件人，撤销原链接后重新审批
             ApplicationStatus.OFFER_ACCEPTED,
             ApplicationStatus.OFFER_DECLINED,
         }

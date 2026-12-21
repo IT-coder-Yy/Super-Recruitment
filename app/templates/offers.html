@@ -89,7 +89,11 @@
       </div>
 
       <section class="tab-panel is-active" data-tab-panel="terms">
-        {% if selected_offer.status.value in ['draft','pending_approval','approved'] %}
+        {% set candidate = selected_offer.application.candidate %}
+        {% if selected_offer.status.value in ['draft','pending_approval','approved'] or (selected_offer.status.value == 'sent' and not selected_offer.recipient_matches) %}
+        {% if not selected_offer.recipient_matches %}
+        <p class="notice notice-warning">收件人已从 {{ selected_offer.candidate_name }}（{{ selected_offer.candidate_email }}）变更为 {{ candidate.name }}（{{ candidate.email }}）。原链接已失效，请核对后重新提交审批。</p>
+        {% endif %}
         {% if selected_offer.status.value == 'draft' and selected_offer.approvals and selected_offer.approvals[-1].status.value == 'rejected' %}
         <p class="notice notice-warning">退回原因：{{ selected_offer.approvals[-1].decision_reason }}</p>
         {% endif %}
@@ -97,12 +101,14 @@
         {% if selected_status == 'approved' %}<details class="workflow-inline-details"><summary>修改已审批条款（须重新审批）</summary>{% endif %}
         <form method="post" action="/api/offers/{{ selected_offer.id }}/terms" class="form-grid" data-unsaved-warning>
           <input type="hidden" name="version" value="{{ (selected_offer.terms or {}).get('revision',0) }}">
+          <input type="hidden" name="candidate_name" value="{{ candidate.name or '' }}">
+          <input type="hidden" name="candidate_email" value="{{ candidate.email or '' }}">
           {% for key,label in [('company_name','公司'),('job_title','岗位'),('office_location','办公地址'),('report_location','报到地址')] %}
           <label class="field">{{ label }}<input class="input" name="{{ key }}" value="{{ selected_offer[key] or '' }}" required></label>{% endfor %}
           {% for key,label in [('salary','薪资'),('subsidy','补贴，无补贴请填无')] %}<label class="field">{{ label }}<input class="input" name="{{ key }}" value="{{ (selected_offer.terms or {}).get(key,'') }}" required></label>{% endfor %}
           <label class="field">报到日期<input class="input" name="report_time" type="date" value="{{ selected_offer.report_time or '' }}" required></label>
           <label class="field">有效期（北京时间）<input class="input" name="expires_local" type="datetime-local" value="{{ (selected_offer.expires_at|beijing_time).strftime('%Y-%m-%dT%H:%M') if selected_offer.expires_at else '' }}" required></label>
-          <button class="button button-primary" type="submit">保存并提交审批</button>
+          <button class="button button-primary" type="submit" data-confirm="确认提交 {{ candidate.name }}（{{ candidate.email }}）的 Offer 条款审批？">保存并提交审批</button>
         </form>
         {% if self_review and selected_offer.status.value in ['pending_approval','approved'] %}<form method="post" action="/api/offers/{{ selected_offer.id }}/return" class="inline-form" data-unsaved-warning><input type="hidden" name="version" value="{{ (selected_offer.terms or {}).get('revision',0) }}"><label class="field">退回原因<input class="input" name="reason" required></label><button class="button" type="submit">退回修改</button></form>{% endif %}
         {% if selected_status == 'approved' %}</details>{% endif %}

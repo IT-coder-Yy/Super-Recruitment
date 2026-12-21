@@ -107,6 +107,7 @@ from app.services.offers import (
     offer_reply_status,
     save_offer_terms,
     return_offer,
+    revoke_offer_recipient,
     missing_offer_terms,
     create_offer,
     notify_internal,
@@ -1076,6 +1077,13 @@ def supplement_candidate_api(
         if changed & {"name", "email"}:
             if renew_interview_invitations(session, candidate):
                 message += "。原待预约链接已作废，请核对新收件人后再发邀请"
+            offers = session.scalars(select(Offer).join(Offer.application).where(
+                Application.candidate_id == candidate.id, or_(Offer.candidate_token.is_not(None),
+                    Offer.status.in_([OfferStatus.PENDING_APPROVAL, OfferStatus.APPROVED, OfferStatus.SENT])))).all()
+            for offer in offers:
+                revoke_offer_recipient(session, offer)
+            if offers:
+                message += "。原 Offer 链接已撤销，待答复的 Offer 需重新提交审批"
         session.commit()
     except ValueError as exc:
         session.rollback()
@@ -2195,7 +2203,7 @@ def offers_api(request: Request, session: Session = Depends(get_db)) -> list[dic
 @app.get("/offer/{token}")
 def public_offer_page(token: str, request: Request, session: Session = Depends(get_db)):
     offer = session.scalar(select(Offer).where(Offer.candidate_token == token))
-    if offer is None:
+    if offer is None or not offer.recipient_matches:
         raise HTTPException(404, "Offer 链接不存在")
     reply_status = offer_reply_status(session, offer)
     if not reply_status and offer.status in {OfferStatus.DRAFT, OfferStatus.PENDING_APPROVAL, OfferStatus.APPROVED}:

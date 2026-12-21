@@ -50,7 +50,8 @@ def recover_inflight(session):
         write_audit_log(session, actor="系统恢复", action="notification.interrupted", entity_type="notification", entity_id=item.id)
     receipts = select(Notification).join(Offer, Notification.target_id == Offer.id).where(
         Notification.channel == "email", Notification.target_type == "offer", Notification.status == NotificationStatus.SENT,
-        Offer.sent_at.is_(None),
+        Offer.sent_at.is_(None), Offer.candidate_token.is_not(None),
+        Notification.template == "offer_email_v" + Offer.terms["revision"].as_string(),
         Offer.status.in_((OfferStatus.APPROVED, OfferStatus.ACCEPTED, OfferStatus.DECLINED, OfferStatus.EXPIRED)),
     ).order_by(Notification.created_at, Notification.id)
     for mail in session.scalars(receipts):

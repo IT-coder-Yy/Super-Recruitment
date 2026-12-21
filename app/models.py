@@ -677,6 +677,11 @@ class Offer(AccountOwned, TimestampMixin, Base):
         back_populates="offer", cascade="all, delete-orphan"
     )
 
+    @property
+    def recipient_matches(self) -> bool:
+        candidate = self.application.candidate
+        return (self.candidate_name, self.candidate_email) == (candidate.name, candidate.email)
+
 
 class OfferApproval(AccountOwned, TimestampMixin, Base):
     __tablename__ = "offer_approvals"

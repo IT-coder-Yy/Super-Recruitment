@@ -53,6 +53,7 @@ def handover(secure_env, monkeypatch):
                 record, _ = ready_offer(session)
                 target_id = record.id
                 url = f"/api/offers/{target_id}/send"
+                values = {"version": 1, "recipient": record.candidate_email}
             elif kind == "exam":
                 record = application(session, ApplicationStatus.ASSESSMENT_PENDING)
                 paper = resource(session)
@@ -215,7 +216,7 @@ def test_sender_change_after_confirmation_requires_new_authorization(handover):
     assert confirm(case).status_code == 200
     config.save_smtp_settings(user_id=case["bid"], host="smtp.example.test", port=465, use_ssl=True,
         username="new@example.test", password="synthetic-smtp-secret", from_address="new@example.test")
-    assert case["b"].post(case["url"], headers=case["hb"]).status_code == 422
+    assert case["b"].post(case["url"], headers=case["hb"], data=case["values"]).status_code == 422
     assert len(case["attempts"]) == 1
     assert confirm(case).status_code == 200
 
@@ -243,7 +244,7 @@ def test_concurrent_confirm_and_send_do_not_duplicate_mail(handover):
     case["delivery"][0] = True
     with ThreadPoolExecutor(2) as pool:
         assert all(r.status_code == 200 for r in pool.map(
-            lambda _: case["b"].post(case["url"], headers=case["hb"]), range(2)))
+            lambda _: case["b"].post(case["url"], headers=case["hb"], data=case["values"]), range(2)))
     assert len(case["messages"]) == 1 and len(case["attempts"]) == 2
 
 
@@ -255,7 +256,7 @@ def test_second_handover_requires_receiver_to_confirm_again(handover):
         assign_data(session, session.get(User, case["aid"]), source=session.get(User, case["bid"]))
     config.save_smtp_settings(user_id=case["aid"], host="smtp.example.test", port=465, use_ssl=True,
         username="receiver@example.test", password="synthetic-smtp-secret", from_address="receiver@example.test")
-    assert case["a"].post(case["url"], headers=case["ha"]).status_code == 422
+    assert case["a"].post(case["url"], headers=case["ha"], data=case["values"]).status_code == 422
     result = case["a"].post(f"/api/notifications/{case['nid']}/authorize-resend", headers=case["ha"],
                            data={"sender": "receiver@example.test", "reason": "再次交接"})
     assert result.status_code == 200
@@ -400,7 +401,7 @@ def test_return_transfer_keeps_the_handover_used_by_each_attempt(handover):
     case = handover()
     assert confirm(case).status_code == 200
     for _ in range(2):
-        assert case["b"].post(case["url"], headers=case["hb"]).status_code == 200
+        assert case["b"].post(case["url"], headers=case["hb"], data=case["values"]).status_code == 200
     query = select(Notification).where(Notification.channel == "email").order_by(Notification.id)
     with case["factory"].begin() as session:
         attempts = session.scalars(query).all()
@@ -439,13 +440,13 @@ def test_first_retry_requires_confirmation_for_this_handover(handover, scenario)
                 old.provider_response = {**old.provider_response, "handover_audit_id": audit.id}
     # 在创建发送记录之前拦住任何未确认的尝试，测试不允许它到达 SMTP。
     with patch.object(Notification, "__init__", side_effect=AssertionError("尚未确认就开始新发送")):
-        assert client.post(case["url"], headers=headers).status_code == 422
+        assert client.post(case["url"], headers=headers, data=case["values"]).status_code == 422
     assert len(case["attempts"]) == 1
     confirmed = client.post(f"/api/notifications/{case['nid']}/authorize-resend", headers=headers,
         data={"sender": config.smtp_settings(owner)["SMTP_FROM"], "reason": "核实本次交接"})
     assert confirmed.status_code == 200 and len(case["attempts"]) == 1
     case["delivery"][0] = True
-    sent = client.post(case["url"], headers=headers)
+    sent = client.post(case["url"], headers=headers, data=case["values"])
     assert sent.status_code == 200 and len(case["messages"]) == 1
     with case["factory"]() as session:
         new = session.get(Notification, sent.json()["notification_id"])
@@ -594,8 +595,8 @@ def test_exam_retry_for_finished_stage_keeps_original_candidate(handover, stage)
 def test_upgrade_recovers_sent_handover_from_old_authorization(handover, transferred_again):
     case = handover()
     assert confirm(case).status_code == 200
-    sent = case["b"].post(case["url"], headers=case["hb"]).json()["notification_id"]
-    repeated = case["b"].post(case["url"], headers=case["hb"]).json()["notification_id"]
+    sent = case["b"].post(case["url"], headers=case["hb"], data=case["values"]).json()["notification_id"]
+    repeated = case["b"].post(case["url"], headers=case["hb"], data=case["values"]).json()["notification_id"]
     factory = case["factory"]
     with factory.begin() as session:
         assign_data(session, session.get(User, case["aid"]), source=session.get(User, case["bid"]))
@@ -636,7 +637,7 @@ def test_upgrade_recovers_sent_handover_from_old_authorization(handover, transfe
 def test_upgrade_reuses_only_confirmed_legacy_retry(handover, old_version, has_proof):
     case = handover()
     assert confirm(case).status_code == 200
-    failed_id = case["b"].post(case["url"], headers=case["hb"]).json()["notification_id"]
+    failed_id = case["b"].post(case["url"], headers=case["hb"], data=case["values"]).json()["notification_id"]
     factory = case["factory"]
     with factory.begin() as session:
         failed = session.get(Notification, failed_id)
@@ -654,7 +655,7 @@ def test_upgrade_reuses_only_confirmed_legacy_retry(handover, old_version, has_p
         expected = {**metadata, "current_handover_audit_id": handover_id} if has_proof else metadata
         assert session.get(Notification, failed_id).provider_response == expected
     case["delivery"][0] = True
-    retry = case["b"].post(case["url"], headers=case["hb"])
+    retry = case["b"].post(case["url"], headers=case["hb"], data=case["values"])
     assert retry.status_code == (200 if has_proof else 422)
     assert len(case["messages"]) == (1 if has_proof else 0)
 
@@ -665,7 +666,7 @@ def test_upgrade_reuses_only_confirmed_legacy_retry(handover, old_version, has_p
 def test_upgrade_follows_confirmed_retry_chain(handover, old_version, broken):
     case = handover()
     assert confirm(case).status_code == 200
-    ids = [case["b"].post(case["url"], headers=case["hb"]).json()["notification_id"] for _ in range(3)]
+    ids = [case["b"].post(case["url"], headers=case["hb"], data=case["values"]).json()["notification_id"] for _ in range(3)]
     factory = case["factory"]
     with factory.begin() as session:
         first, middle, last = [session.get(Notification, nid) for nid in ids]
@@ -693,7 +694,7 @@ def test_upgrade_follows_confirmed_retry_chain(handover, old_version, broken):
         assert session.get(Notification, ids[-1]).provider_response == expected
         assert session.scalar(select(func.count(AuditLog.id)).where(AuditLog.action == "notification.resend_authorized")) == 1
     case["delivery"][0] = True
-    retry = case["b"].post(case["url"], headers=case["hb"])
+    retry = case["b"].post(case["url"], headers=case["hb"], data=case["values"])
     assert retry.status_code == (422 if broken else 200)
     assert len(case["messages"]) == (0 if broken else 1)
 
@@ -705,8 +706,8 @@ def test_upgrade_preserves_confirmation_until_delivery_is_verified(handover, pen
     case = handover()
     assert confirm(case).status_code == 200
     client, headers, factory = case["b"], case["hb"], case["factory"]
-    assert client.post(case["url"], headers=headers).status_code == 200
-    nid = client.post(case["url"], headers=headers).json()["notification_id"]
+    assert client.post(case["url"], headers=headers, data=case["values"]).status_code == 200
+    nid = client.post(case["url"], headers=headers, data=case["values"]).json()["notification_id"]
     with factory.begin() as session:
         mail = session.get(Notification, nid)
         old = dict(mail.provider_response)
@@ -720,12 +721,12 @@ def test_upgrade_preserves_confirmation_until_delivery_is_verified(handover, pen
         assert mail.status == pending and mail.provider_response == {**old, "current_handover_audit_id": handover_id}
         recover_inflight(session)
     case["delivery"][0] = True
-    client.post(case["url"], headers=headers)
+    client.post(case["url"], headers=headers, data=case["values"])
     assert len(case["attempts"]) == 3
     verified = client.post(f"/api/notifications/{nid}/verify", headers=headers,
                            data={"delivered": str(received).lower(), "note": "HR 已向收件人核实"})
     assert verified.status_code == 200
-    retried = client.post(case["url"], headers=headers)
+    retried = client.post(case["url"], headers=headers, data=case["values"])
     if not received:
         assert retried.status_code == 200 and retried.json()["ok"]
     assert len(case["messages"]) == (0 if received else 1)

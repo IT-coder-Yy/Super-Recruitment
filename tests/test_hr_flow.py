@@ -10,7 +10,7 @@ from app.models import (Application, ApplicationStatus, AuditLog, Evaluation, Fo
                         NotificationStatus, Offer, OfferStatus, OnboardingTask, utc_now)
 from app.services import offers, periodic
 from app.services.workflow import get_or_create_job_version
-from tests.test_demo_contracts import application, env, post, ready_offer
+from tests.test_demo_contracts import delivery_fields, application, env, post, ready_offer
 
 
 def upload(client, headers, **params):
@@ -112,13 +112,15 @@ def test_offer_link_does_not_survive_changes_or_bypass_approval(env):
 def test_returned_link_stays_invalid_after_reapproval_and_email(env):
     client, headers, factory = env
     with factory() as session:
-        offer, _ = ready_offer(session)
+        offer, values = ready_offer(session)
     url = f"/api/offers/{offer.id}"
     link = post(client, headers, url + "/share", version=1)["offer_url"]
     assert client.post(link + "/respond", data={"accepted": "typo"}).status_code == 422
     post(client, headers, url + "/return", version=1, reason="收回转交链接")
-    post(client, headers, url + "/approve", version=1)
-    post(client, headers, url + "/send")
+    assert client.post(url + "/approve", headers=headers, data={"version": 1}).status_code == 422
+    post(client, headers, url + "/terms", version=1, **values)
+    post(client, headers, url + "/approve", version=2)
+    post(client, headers, url + "/send", version=2, recipient=offer.candidate_email)
     old = client.get(link, headers={"Accept": "text/html"})
     assert old.status_code == 404 and "请重新打开最新的链接" in old.text
     assert old.headers["cache-control"] == "no-store" and old.headers["referrer-policy"] == "no-referrer"
@@ -132,7 +134,7 @@ def test_unknown_email_delivery_blocks_offer_link(env):
     client, headers, factory = env
     with factory() as session:
         record, _ = ready_offer(session)
-        record = offers.send_offer(session, record.id)
+        record = offers.send_offer(session, record.id, **delivery_fields(record))
         session.commit()
         notification = session.scalar(select(Notification).filter_by(target_type="offer", channel="email"))
         notification.status = NotificationStatus.UNKNOWN
@@ -158,7 +160,7 @@ def test_manual_review_can_pause_then_continue_internship(env):
 def test_offer_retry_uses_current_link_and_preserves_failed_attempt(env, monkeypatch, reapprove):
     client, headers, factory = env
     with factory() as session:
-        offer, _ = ready_offer(session)
+        offer, values = ready_offer(session)
     path = f"/api/offers/{offer.id}"
     links = []
 
@@ -169,18 +171,22 @@ def test_offer_retry_uses_current_link_and_preserves_failed_attempt(env, monkeyp
         return {}
 
     monkeypatch.setattr(smtplib.SMTP_SSL, "send_message", send)
-    assert not client.post(path + "/send", headers=headers).json()["ok"]
+    failed = post(client, headers, path + "/send", **delivery_fields(offer))
+    assert not failed["ok"]
     if reapprove:
         post(client, headers, path + "/return", version=1, reason="重新核对")
-        post(client, headers, path + "/approve", version=1)
+        post(client, headers, path + "/terms", version=1, **values)
+        post(client, headers, path + "/approve", version=2)
     else:
         post(client, headers, path + "/share", version=1)
-    sent = post(client, headers, path + "/send")
+    sent = post(client, headers, path + "/send", version=2 if reapprove else 1, recipient=offer.candidate_email)
     assert len(links) == 2 and client.get(links[0]).status_code == 404
     assert links[1] == sent["offer_url"] and "接受 Offer" in client.get(links[1]).text
     with factory() as session:
         latest = session.get(Notification, sent["notification_id"])
-        previous = session.get(Notification, latest.provider_response["retry_of"])
+        previous = session.get(Notification, failed["notification_id"])
+        if not reapprove:
+            assert latest.provider_response["retry_of"] == previous.id
         assert previous.status == NotificationStatus.FAILED and links[0] in previous.content
         assert latest.status == NotificationStatus.SENT and links[1] in latest.content
 

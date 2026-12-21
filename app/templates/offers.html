@@ -2,6 +2,13 @@
 {% block title %}Offer{% endblock %}
 {% block page_title %}Offer{% endblock %}
 {% block page_subtitle %}核对条款、完成审批，并跟踪候选人的回复{% endblock %}
+{% macro send_form(offer, label, size='') %}
+<form method="post" action="/api/offers/{{ offer.id }}/send">
+  <input type="hidden" name="version" value="{{ offer.terms.revision }}">
+  <input type="hidden" name="recipient" value="{{ offer.candidate_email }}">
+  <button class="button button-primary {{ size }}" type="submit" data-confirm="确认向 {{ offer.candidate_name }}（{{ offer.candidate_email }}）发送第 {{ offer.terms.revision }} 版 Offer？薪资 {{ offer.terms.salary }}，补贴 {{ offer.terms.subsidy }}。">{{ label }}</button>
+</form>
+{% endmacro %}
 {% block content %}
 {% set self_review = current_user.can_approve_offers and not current_user.offer_approver_id %}
 {% if team_offers %}
@@ -54,7 +61,7 @@
                 <form method="post" action="/api/offers/{{ offer.id }}/approve"><input type="hidden" name="version" value="{{ (offer.terms or {}).get('revision',0) }}"><button class="button button-sm" type="submit">审批通过</button></form>
                 {% endif %}
                 {% if status == 'approved' %}
-                <form method="post" action="/api/offers/{{ offer.id }}/send"><button class="button button-primary button-sm" type="submit" data-confirm="将向 {{ offer.candidate_email }} 发送已审批的 Offer，确认发送？">发到邮箱</button></form>
+                {{ send_form(offer, '发到邮箱', 'button-sm') }}
                 {% endif %}
                 {% if offer.candidate_token and status == 'sent' %}<a class="button button-sm" href="/offer/{{ offer.candidate_token }}">候选人链接</a>{% endif %}
               </div>
@@ -116,7 +123,7 @@
           <form method="post" action="/api/offers/{{ selected_offer.id }}/generate-draft"><button class="button" type="submit">生成邮件草稿 / 审批摘要</button></form>
           {% if self_review and selected_status == 'pending_approval' %}<form method="post" action="/api/offers/{{ selected_offer.id }}/approve"><input type="hidden" name="version" value="{{ (selected_offer.terms or {}).get('revision',0) }}"><button class="button" type="submit">审批通过</button></form>{% endif %}
           {% if selected_status == 'approved' %}
-          <form method="post" action="/api/offers/{{ selected_offer.id }}/send"><button class="button button-primary" type="submit" data-confirm="将向 {{ selected_offer.candidate_email }} 发送已审批的 Offer，确认发送？">邮件发送 Offer</button></form>
+          {{ send_form(selected_offer, '邮件发送 Offer') }}
           {% if not offer_detail.reply_url %}
           <form method="post" action="/api/offers/{{ selected_offer.id }}/share">
             <input type="hidden" name="version" value="{{ (selected_offer.terms or {}).get('revision',0) }}">

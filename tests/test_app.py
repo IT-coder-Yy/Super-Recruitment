@@ -512,6 +512,7 @@ def test_offer_and_onboarding_full_loop(
     sent = authenticated_client.post(
         f"/api/offers/{offer['id']}/send",
         headers=_csrf_headers(authenticated_client),
+        data={"version": saved.json()["revision"], "recipient": offer["candidate_email"]},
     )
     assert sent.status_code == 200
     sent_payload = sent.json()

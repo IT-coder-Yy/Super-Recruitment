@@ -102,6 +102,7 @@ from app.services.offers import (
     approve_offer,
     beijing_time,
     issue_offer_link,
+    offer_email_template,
     offer_expired,
     offer_reply_status,
     save_offer_terms,
@@ -2147,13 +2148,21 @@ def share_offer(offer_id: int, version: int = Form(...), session: Session = Depe
 
 @app.post("/api/offers/{offer_id}/send")
 def send_offer_api(
-    offer_id: int, session: Session = Depends(get_db)
+    offer_id: int, version: int = Form(...), recipient: str = Form(...), session: Session = Depends(get_db)
 ) -> dict[str, Any]:
     try:
-        offer = send_offer(session, offer_id)
+        offer = send_offer(session, offer_id, version=version, recipient=recipient)
+        if not offer.candidate_token or offer.terms.get("revision") != version:
+            session.rollback()
+            raise HTTPException(409, "发信期间原链接已撤销，请在通知中心核实邮件结果并重新审批")
+        notification = session.scalar(select(Notification).where(
+            Notification.target_type == "offer", Notification.target_id == offer.id, Notification.channel == "email",
+            Notification.template == offer_email_template(offer), Notification.recipient == recipient,
+            Notification.status != NotificationStatus.MOCKED).order_by(Notification.id.desc()).limit(1))
+        if not notification:
+            raise ValueError("本版 Offer 已结束，未发送邮件，请刷新后核对")
         session.commit()
-        notification = session.scalar(select(Notification).where(Notification.target_type == "offer", Notification.target_id == offer.id, Notification.channel == "email").order_by(Notification.id.desc()))
-        return {**(notification_result(notification) if notification else {"ok": True}),
+        return {**notification_result(notification),
                 "offer_id": offer.id, "status": offer.status.value, "candidate_email": offer.candidate_email,
                 "offer_url": public_url(f"/offer/{offer.candidate_token}")}
     except ValueError as exc:
@@ -2170,6 +2179,7 @@ def offers_api(request: Request, session: Session = Depends(get_db)) -> list[dic
             "id": offer.id,
             "application_id": offer.application_id,
             "status": offer.status.value,
+            "version": (offer.terms or {}).get("revision", 0),
             "candidate_name": offer.candidate_name,
             "candidate_email": offer.candidate_email,
             "job_title": offer.job_title,

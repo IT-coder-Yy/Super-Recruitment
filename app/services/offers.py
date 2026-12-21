@@ -187,6 +187,20 @@ def offer_snapshot(offer: Offer) -> dict:
             "candidate_email": offer.candidate_email, "content": offer.content}
 
 
+def offer_email_template(offer: Offer) -> str:
+    return f"offer_email_v{(offer.terms or {}).get('revision', 0)}"
+
+
+def _delivery_blocks_change(session: Session, offer: Offer) -> bool:
+    # 结果未知的邮件须先核实。已撤销的历史投递不能阻止新版本重审和发放。
+    blocked = Notification.status.in_([NotificationStatus.SENDING, NotificationStatus.UNKNOWN])
+    if offer.status != OfferStatus.DRAFT:
+        blocked |= (Notification.status == NotificationStatus.SENT) & (Notification.template == offer_email_template(offer))
+    return session.scalar(select(Notification.id).where(
+        Notification.target_type == "offer", Notification.target_id == offer.id,
+        Notification.channel == "email", blocked).limit(1)) is not None
+
+
 def missing_offer_terms(offer: Offer) -> list[str]:
     values = {"薪资": (offer.terms or {}).get("salary"), "补贴（无补贴请填无）": (offer.terms or {}).get("subsidy"),
               "岗位": offer.job_title, "报到日期": offer.report_time, "报到地址": offer.report_location,
@@ -204,9 +218,7 @@ def save_offer_terms(session: Session, offer_id: int, values: dict, *, version: 
     current = int((offer.terms or {}).get("revision", 0))
     if version != current:
         raise ValueError("Offer 条款已更新，请刷新后再保存")
-    delivery = session.scalar(select(Notification).where(Notification.target_type == "offer", Notification.target_id == offer.id,
-        Notification.channel == "email", Notification.status.in_([NotificationStatus.SENDING, NotificationStatus.UNKNOWN, NotificationStatus.SENT])).limit(1))
-    if delivery:
+    if _delivery_blocks_change(session, offer):
         raise ValueError("邮件已发送或送达待核实，不能改写条款")
     before = offer_snapshot(offer)
     report = datetime.fromisoformat(values["report_time"])
@@ -259,20 +271,18 @@ def offer_expired(offer: Offer) -> bool:
             and offer.expires_at is not None and _as_utc_aware(offer.expires_at) <= utc_now())
 
 
-def approve_offer(session: Session, offer_id: int, *, approver: str = "管理员", reason: str = "单级审批通过", version: int | None = None) -> Offer:
+def approve_offer(session: Session, offer_id: int, *, version: int, approver: str = "管理员", reason: str = "单级审批通过") -> Offer:
     offer = lock_record(session, Offer, offer_id)
-    snapshot = offer_snapshot(offer)
-    if version is not None and version != (offer.terms or {}).get("revision", 0):
-        raise ValueError("条款版本已更新，请重新审核")
-    if offer.status == OfferStatus.APPROVED:
-        return offer
-    if offer.status not in {OfferStatus.PENDING_APPROVAL, OfferStatus.DRAFT}:
-        raise ValueError("当前 Offer 状态不允许审批")
+    if offer.status != OfferStatus.PENDING_APPROVAL or version != (offer.terms or {}).get("revision"):
+        raise ValueError("该版本已不在待审列表，请刷新后重新核对")
+    if not offer.recipient_matches or offer.application.status != ApplicationStatus.OFFER_PENDING:
+        raise ValueError("投递状态或收件人已变化，请刷新并重新提交审批")
     missing = missing_offer_terms(offer)
     if missing:
         raise ValueError("审批前请补齐：" + "、".join(missing))
     if offer_expired(offer):
         raise ValueError("Offer 已过期，请更新条款后重新审批")
+    snapshot = offer_snapshot(offer)
     approval = OfferApproval(offer_id=offer.id, status=OfferApprovalStatus.APPROVED, approver=current_actor.get() or approver,
                             decision_reason=reason, decided_at=utc_now(), snapshot=snapshot)
     session.add(approval)
@@ -286,7 +296,7 @@ def return_offer(session: Session, offer_id: int, *, version: int, reason: str) 
     offer = lock_record(session, Offer, offer_id)
     if offer.status not in {OfferStatus.PENDING_APPROVAL, OfferStatus.APPROVED} or version != (offer.terms or {}).get("revision", 0) or not reason.strip():
         raise ValueError("请在当前条款版本下填写退回原因")
-    if session.scalar(select(Notification.id).where(Notification.target_type == "offer", Notification.target_id == offer.id, Notification.channel == "email", Notification.status.not_in([NotificationStatus.FAILED, NotificationStatus.MOCKED])).limit(1)):
+    if _delivery_blocks_change(session, offer):
         raise ValueError("发送结果待核实或已送达，不能退回")
     offer.status, offer.candidate_token = OfferStatus.DRAFT, None
     session.add(OfferApproval(offer_id=offer.id, status=OfferApprovalStatus.REJECTED, approver=current_actor.get() or "HR",
@@ -317,11 +327,7 @@ def issue_offer_link(session: Session, offer_id: int, *, version: int) -> Offer:
     _check_release(session, offer)
     if _has_issued_link(session, offer):
         return offer
-    if session.scalar(select(Notification.id).where(
-        Notification.target_type == "offer", Notification.target_id == offer.id,
-        Notification.channel == "email", Notification.status.in_(
-            [NotificationStatus.SENDING, NotificationStatus.UNKNOWN, NotificationStatus.SENT]),
-    ).limit(1)):
+    if _delivery_blocks_change(session, offer):
         raise ValueError("请先核实邮件发送结果，避免重复发放")
     offer.candidate_token = secrets.token_urlsafe(24)
     write_audit_log(session, actor="HR", action="offer.link_issued", entity_type="offer", entity_id=offer.id,
@@ -329,8 +335,10 @@ def issue_offer_link(session: Session, offer_id: int, *, version: int) -> Offer:
     return offer
 
 
-def send_offer(session: Session, offer_id: int, *, actor: str = "本地管理员") -> Offer:
+def send_offer(session: Session, offer_id: int, *, version: int, recipient: str, actor: str = "本地管理员") -> Offer:
     offer = lock_record(session, Offer, offer_id)
+    if version != (offer.terms or {}).get("revision") or recipient != offer.candidate_email or not offer.recipient_matches:
+        raise ValueError("Offer 版本或收件人已变化，请刷新后核对薪资和收件人")
     if offer.status in {OfferStatus.SENT, OfferStatus.ACCEPTED, OfferStatus.DECLINED}:
         return offer
     _check_release(session, offer)
@@ -340,9 +348,9 @@ def send_offer(session: Session, offer_id: int, *, actor: str = "本地管理员
     result = send_email_notification(session, recipient=offer.candidate_email,
         subject=f"欢迎加入 {offer.company_name}｜{offer.job_title} 录用通知",
         content=f"{offer.content}\n\n请打开确认链接：{public_url('/offer/' + offer.candidate_token)}",
-        target_type="offer", target_id=offer.id, template=f"offer_email_v{(offer.terms or {}).get('revision', 0)}")
-    if result.status == NotificationStatus.SENT:
-        offer = record_offer_delivery(session, offer_id, result, actor=actor)
+        target_type="offer", target_id=offer.id, template=offer_email_template(offer))
+    # SMTP 调用期间已释放写锁，任何送达结果都要重新读取当前链接。
+    offer = record_offer_delivery(session, offer_id, result, actor=actor)
     session.flush()
     return offer
 
@@ -350,7 +358,8 @@ def send_offer(session: Session, offer_id: int, *, actor: str = "本地管理员
 def record_offer_delivery(session: Session, offer_id: int, notification: Notification, *, actor: str = "HR") -> Offer:
     """记录已核实的历史发送事实；即使核实时过期，也不再发信或复活已终止投递。"""
     offer = lock_record(session, Offer, offer_id)
-    if notification.channel != "email" or notification.status != NotificationStatus.SENT:
+    if (notification.channel != "email" or notification.status != NotificationStatus.SENT
+            or notification.template != offer_email_template(offer) or not offer.candidate_token):
         return offer
     if offer.status == OfferStatus.APPROVED:
         offer.status = OfferStatus.SENT

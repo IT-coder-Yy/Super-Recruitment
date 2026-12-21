@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from pypdf import PdfWriter
 from sqlalchemy import func, select
 
-from tests.test_demo_contracts import env, application, ready_offer, post, enter_interview
+from tests.test_demo_contracts import delivery_fields, env, application, ready_offer, post, enter_interview
 import app.main as main
 from app.ai.client import LLMClient
 from tests.workflow_support import evaluation_response
@@ -440,7 +440,7 @@ def test_both_hr_users_all_business_audit_actions(env):
                 post(client, csrf, f'/api/offers/{offer.id}/return', version=1, reason='修订薪资')
                 post(client, csrf, f'/api/offers/{offer.id}/terms', version=1, **{**values, 'salary': '虚构：350 元/天'})
                 post(client, csrf, f'/api/offers/{offer.id}/approve', version=2)
-                post(client, csrf, f'/api/offers/{offer.id}/send')
+                post(client, csrf, f'/api/offers/{offer.id}/send', version=2, recipient=offer.candidate_email)
                 with factory() as session: token = session.get(Offer, offer.id).candidate_token
                 with TestClient(main.app) as candidate:
                     assert candidate.post(f'/offer/{token}/respond', data={'accepted': 'true'}).status_code == 200
@@ -578,7 +578,7 @@ def test_onboarding_branches_restart_reminders_and_frozen_offer(env, tmp_path, b
     prepared = offer_from_normal_path(env)
     with factory() as session:
         offer = session.get(Offer, prepared.id)
-        offers.send_offer(session, offer.id); session.commit()
+        offers.send_offer(session, offer.id, **delivery_fields(offer)); session.commit()
         offers.respond_offer(session, offer.candidate_token, accepted=True); session.commit()
         snapshot = offers.offer_snapshot(offer)
         tasks = session.scalars(select(OnboardingTask).where(OnboardingTask.application_id == offer.application_id)).all()
@@ -641,7 +641,7 @@ def test_beijing_midnight_dashboard_exports_and_stage_filters(env, monkeypatch):
             row.created_at = now-timedelta(days=10); row.updated_at = now; session.commit()
     with factory() as session:
         offer, _ = ready_offer(session)
-        offers.send_offer(session, offer.id); session.commit()
+        offers.send_offer(session, offer.id, **delivery_fields(offer)); session.commit()
         offers.respond_offer(session, offer.candidate_token, accepted=False); session.commit()
         offer.application.created_at = now-timedelta(days=10)
         expected[offer.candidate_name] = ('历史未记录 / 未办理', '历史未记录 / 未办理', '', '')
@@ -735,7 +735,7 @@ def test_s07_s08_from_import_exam_branches_and_cross_resource_gate(env, kind, de
 def test_s03_offer_branches_from_import(env, monkeypatch, outcome):
     client, headers, factory = env
     offer = offer_from_normal_path(env, 3)
-    post(client, headers, f'/api/offers/{offer.id}/send')
+    post(client, headers, f'/api/offers/{offer.id}/send', version=1, recipient=offer.candidate_email)
     with factory() as session: token = session.get(Offer, offer.id).candidate_token
     if outcome == 'expired': monkeypatch.setattr(offers, 'utc_now', lambda: utc_now()+timedelta(days=10))
     response = client.post(f'/offer/{token}/respond', data={'accepted': 'false' if outcome == 'declined' else 'true'})
@@ -809,15 +809,15 @@ def test_s04_from_import_model_invite_mail_recovery_and_restart(env, monkeypatch
     monkeypatch.setenv('SMTP_HOST', 'smtp.example.test'); monkeypatch.setenv('SMTP_SSL', 'false')
     monkeypatch.setattr(offers.smtplib, 'SMTP', SMTP)
     for outcome in ['failed', 'unknown']:
-        post(client, headers, f'/api/offers/{offer_id}/send')
+        post(client, headers, f'/api/offers/{offer_id}/send', version=1, recipient=record.candidate.email)
         with factory() as session:
             assert session.get(Application, record.id).status == ApplicationStatus.OFFER_PENDING
             notification = session.scalar(select(Notification).where(Notification.channel == 'email').order_by(Notification.id.desc()))
             assert notification.status.value == outcome
-    post(client, headers, f'/api/offers/{offer_id}/send'); assert len(calls) == 1
+    post(client, headers, f'/api/offers/{offer_id}/send', version=1, recipient=record.candidate.email); assert len(calls) == 1
     post(client, headers, f'/api/notifications/{notification.id}/verify', delivered='false', note='HR 核对日志确认未送达')
     outcome = 'success'
-    post(client, headers, f'/api/offers/{offer_id}/send'); assert len(calls) == 2
+    post(client, headers, f'/api/offers/{offer_id}/send', version=1, recipient=record.candidate.email); assert len(calls) == 2
     with factory() as session: token = session.get(Offer, offer_id).candidate_token
     assert client.post(f'/offer/{token}/respond', data={'accepted': 'true'}).status_code == 200
     run_followups(factory)
@@ -832,7 +832,7 @@ def test_s04_from_import_model_invite_mail_recovery_and_restart(env, monkeypatch
 def test_s06_replay_import_approval_reply_arrival_after_restart(env, tmp_path):
     client, headers, factory = env
     prepared = offer_from_normal_path(env, 6)
-    post(client, headers, f'/api/offers/{prepared.id}/send')
+    post(client, headers, f'/api/offers/{prepared.id}/send', version=1, recipient=prepared.candidate_email)
     with factory() as session:
         offer = session.get(Offer, prepared.id); token = offer.candidate_token
         task = session.scalar(select(ImportTask)); import_id = task.id
@@ -872,7 +872,7 @@ def test_booking_confirmation_rechecks_buffer_after_other_candidate_books(env):
 def test_s01_frozen_r01_two_exam_passes_to_independent_arrival(env):
     client, headers, factory = env
     offer = offer_from_normal_path(env, 1, passed_exams=True)
-    post(client, headers, f'/api/offers/{offer.id}/send')
+    post(client, headers, f'/api/offers/{offer.id}/send', version=1, recipient=offer.candidate_email)
     with factory() as session: token = session.get(Offer, offer.id).candidate_token
     with TestClient(main.app) as candidate:
         assert candidate.post(f'/offer/{token}/respond', data={'accepted': 'true'}).status_code == 200

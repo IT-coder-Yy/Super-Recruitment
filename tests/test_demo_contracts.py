@@ -82,6 +82,10 @@ def resource(session, kind="assessment"):
     return record
 
 
+def delivery_fields(offer):
+    return {"version": offer.terms["revision"], "recipient": offer.candidate_email}
+
+
 def ready_offer(session):
     record = application(session, ApplicationStatus.OFFER_PENDING)
     offer = offers.create_offer(session, record.id)
@@ -351,17 +355,17 @@ def test_offer_version_reapproval_smtp_failure_retry_and_freeze(env, monkeypatch
         monkeypatch.setenv("SMTP_HOST", "smtp.example.test")
         monkeypatch.setenv("SMTP_SSL", "false")
         monkeypatch.setattr(offers.smtplib, "SMTP", lambda *a, **kw: (_ for _ in ()).throw(ConnectionRefusedError()))
-        offers.send_offer(session, offer.id); session.commit()
+        offers.send_offer(session, offer.id, **delivery_fields(offer)); session.commit()
         assert offer.status == OfferStatus.APPROVED and offer.application.status == ApplicationStatus.OFFER_PENDING
         assert session.scalar(select(Notification).where(Notification.channel == "email")).status == NotificationStatus.FAILED
         path = f"/offer/{offer.candidate_token}"
         assert f'action="{path}/respond"' not in client.get(path).text
         assert client.post(path + "/respond", data={"accepted": "true"}).status_code == 422
         monkeypatch.setenv("SMTP_SSL", "true")
-        offers.send_offer(session, offer.id); session.commit()
+        offers.send_offer(session, offer.id, **delivery_fields(offer)); session.commit()
         assert offer.status == OfferStatus.SENT and offer.application.status == ApplicationStatus.OFFER_SENT
         count = session.scalar(select(func.count(Notification.id)))
-        offers.send_offer(session, offer.id); session.commit()
+        offers.send_offer(session, offer.id, **delivery_fields(offer)); session.commit()
         assert session.scalar(select(func.count(Notification.id))) == count
         assert "http://testserver/offer/" in session.scalars(select(Notification).order_by(Notification.id.desc())).first().content
         with pytest.raises(ValueError):
@@ -411,7 +415,7 @@ def test_onboarding_preparation_does_not_join_and_withdraw_blocks_old_actions(en
     client, headers, factory = env
     with factory() as session:
         offer, _ = ready_offer(session)
-        offers.send_offer(session, offer.id); session.commit()
+        offers.send_offer(session, offer.id, **delivery_fields(offer)); session.commit()
         offers.respond_offer(session, offer.candidate_token, accepted=True); session.commit()
         app = offer.application
         tasks = session.scalars(select(OnboardingTask).where(OnboardingTask.application_id == app.id)).all()
@@ -711,7 +715,7 @@ def test_offer_never_sends_after_application_rejected(env):
         offer.application.status = ApplicationStatus.REJECTED
         session.commit()
         with pytest.raises(ValueError, match="禁止发信"):
-            offers.send_offer(session, offer.id)
+            offers.send_offer(session, offer.id, **delivery_fields(offer))
         assert session.scalar(select(func.count(Notification.id))) == 0
 
 
@@ -720,7 +724,7 @@ def test_offer_public_reply_branches(env, outcome):
     client, _, factory = env
     with factory() as session:
         offer, _ = ready_offer(session)
-        offers.send_offer(session, offer.id); session.commit()
+        offers.send_offer(session, offer.id, **delivery_fields(offer)); session.commit()
         if outcome == "expired":
             offer.expires_at = utc_now()-timedelta(seconds=1); session.commit()
     accepted = "false" if outcome == "declined" else "true"
@@ -745,7 +749,7 @@ def test_ended_interview_reminder_and_legacy_tasks_close(env):
         end = datetime.now().replace(tzinfo=None)-timedelta(days=2)
         session.add(Interview(application_id=app.id, round=1, status=InterviewStatus.CONFIRMED, confirmed_start_at=end-timedelta(hours=1), confirmed_end_at=end))
         offer, _ = ready_offer(session)
-        offers.send_offer(session, offer.id); session.commit()
+        offers.send_offer(session, offer.id, **delivery_fields(offer)); session.commit()
         offers.respond_offer(session, offer.candidate_token, accepted=True); session.commit()
         task = session.scalar(select(OnboardingTask).where(OnboardingTask.offer_id == offer.id))
         session.add(FollowUpTask(target_type="onboarding", target_id=task.id, rule_code="onboarding_pending", window_key="legacy"))
@@ -807,7 +811,7 @@ def test_concurrent_offer_edit_and_send_preserves_approved_snapshot(env):
                 if action == "edit":
                     offers.save_offer_terms(session, offer.id, {**values, "salary":"虚构：400 元/天"}, version=1)
                 else:
-                    offers.send_offer(session, offer.id)
+                    offers.send_offer(session, offer.id, **delivery_fields(offer))
                 session.commit()
                 return "ok"
             except ValueError:
@@ -978,7 +982,7 @@ def test_unknown_offer_delivery_verified_after_expiry_never_resends(env, monkeyp
     client, headers, factory = env
     with factory() as session:
         offer, _ = ready_offer(session)
-        offers.send_offer(session,offer.id); session.commit()
+        offers.send_offer(session, offer.id, **delivery_fields(offer)); session.commit()
         notification=session.scalar(select(Notification).where(Notification.target_type=="offer",Notification.channel=="email"))
         # 模拟 DATA 后进程中断：发送事实未明，业务仍在批准状态。
         notification.status=NotificationStatus.UNKNOWN
@@ -998,7 +1002,7 @@ def test_unknown_offer_delivery_verified_after_expiry_never_resends(env, monkeyp
 def test_legacy_offer_reply_before_resend_receipt(env, monkeypatch, receipt, accepted):
     client, headers, factory = env
     with factory() as session:
-        offer, _, _ = legacy_sent_offer(session)
+        offer, _, _, _ = legacy_sent_offer(session)
         session.connection().exec_driver_sql("DELETE FROM app_schema_versions WHERE version = 8")
         session.commit()
         init_db(session.get_bind())
@@ -1017,7 +1021,7 @@ def test_legacy_offer_reply_before_resend_receipt(env, monkeypatch, receipt, acc
         return {}
 
     monkeypatch.setattr(offers.smtplib.SMTP_SSL, "send_message", smtp_receipt)
-    sent = post(client, headers, f"/api/offers/{offer.id}/send")
+    sent = post(client, headers, f"/api/offers/{offer.id}/send", **delivery_fields(offer))
     mail_id = sent["notification_id"]
     if receipt not in {"smtp", "restart_before_reply"}:
         reply()
@@ -1059,8 +1063,8 @@ def test_fresh_process_restart_preserves_business_records_and_can_continue(env, 
         interview_app=application(session,ApplicationStatus.INTERVIEW_CONFIRMED)
         session.add(Interview(application_id=interview_app.id,round=1,status=InterviewStatus.CONFIRMED,
                               confirmed_start_at=utc_now()+timedelta(days=1),confirmed_end_at=utc_now()+timedelta(days=1,hours=1),meeting_url="https://meeting.example.test/mock"))
-        offer,_=ready_offer(session); offers.send_offer(session,offer.id); session.commit()
-        accepted,_=ready_offer(session); offers.send_offer(session,accepted.id); session.commit()
+        offer,_=ready_offer(session); offers.send_offer(session, offer.id, **delivery_fields(offer)); session.commit()
+        accepted,_=ready_offer(session); offers.send_offer(session, accepted.id, **delivery_fields(accepted)); session.commit()
         offers.respond_offer(session,accepted.candidate_token,accepted=True); session.commit()
         update_onboarding(session,accepted.application_id,action="update",version=0,values={"expected_date":(utc_now()+timedelta(days=2)).date().isoformat(),"location":"虚构前台"}); session.commit()
     run_followups(factory)
@@ -1090,14 +1094,14 @@ def test_unconfigured_mail_keeps_offer_approved_and_retry_sends_once(env, monkey
     with monkeypatch.context() as missing:
         missing.setenv(missing_setting, "")
         assert not config.public_integration_settings()["smtp_configured"]
-        result = client.post(path, headers=headers)
+        result = client.post(path, headers=headers, data=delivery_fields(offer))
         assert result.status_code == 422 and "SMTP" in result.json()["detail"]
     with factory() as session:
         assert session.get(Offer, offer.id).status == OfferStatus.APPROVED
         assert session.scalar(select(func.count(Notification.id)).where(Notification.channel == "email")) == 0
-    sent = post(client, headers, path)
+    sent = post(client, headers, path, **delivery_fields(offer))
     assert sent["ok"] and sent["status"] == "sent"
-    assert post(client, headers, path)["notification_id"] == sent["notification_id"]
+    assert post(client, headers, path, **delivery_fields(offer))["notification_id"] == sent["notification_id"]
 
 
 def test_historical_simulated_exam_requires_explicit_real_delivery(env):
@@ -1125,7 +1129,7 @@ def test_historical_simulated_exam_requires_explicit_real_delivery(env):
 
 
 def legacy_sent_offer(session):
-    offer, _ = ready_offer(session)
+    offer, terms = ready_offer(session)
     offer.candidate_token = uuid.uuid4().hex
     mail = dict(channel="email", target_type="offer", target_id=offer.id, template="offer_email_v1",
                 recipient=offer.candidate_email, subject="录用通知",
@@ -1135,14 +1139,14 @@ def legacy_sent_offer(session):
     session.flush()
     offer.status, offer.sent_at = OfferStatus.SENT, legacy.created_at  # 旧版把模拟邮件记为已发送。
     offer.application.status = ApplicationStatus.OFFER_SENT
-    return offer, mail, legacy
+    return offer, mail, legacy, terms
 
 
 @pytest.mark.parametrize("history", ["mocked", "failed", "sent", "sending", "unknown", "accepted", "expired", "rejected"])
 def test_upgrade_only_reopens_undelivered_active_offers(env, history):
     client, headers, factory = env
     with factory() as session:
-        offer, mail, legacy = legacy_sent_offer(session)
+        offer, mail, legacy, _ = legacy_sent_offer(session)
         if history in {"failed", "sent", "sending", "unknown"}:
             session.add(Notification(**mail, status=NotificationStatus(history)))
         elif history == "accepted":
@@ -1166,9 +1170,9 @@ def test_upgrade_only_reopens_undelivered_active_offers(env, history):
         assert session.get(Notification, legacy.id).status == NotificationStatus.MOCKED
     assert (f'action="{path}"' in client.get(f"/offers?offer_id={offer.id}").text) == retryable
     if retryable:
-        received = post(client, headers, path)
+        received = post(client, headers, path, **delivery_fields(offer))
         assert received["ok"] and received["status"] == "sent" and received["notification_id"] != legacy.id
-        assert post(client, headers, path)["notification_id"] == received["notification_id"]
+        assert post(client, headers, path, **delivery_fields(offer))["notification_id"] == received["notification_id"]
         with factory() as session:
             init_db(session.get_bind())
             assert session.get(Offer, offer.id).application.status == ApplicationStatus.OFFER_SENT
@@ -1180,7 +1184,7 @@ def test_upgrade_only_reopens_undelivered_active_offers(env, history):
 def test_previously_issued_offer_link_after_upgrade(env, monkeypatch, choice, existing_v8):
     client, headers, factory = env
     with factory() as session:
-        offer, _, _ = legacy_sent_offer(session)
+        offer, _, _, terms = legacy_sent_offer(session)
         path = f"/offer/{offer.candidate_token}"
         session.connection().exec_driver_sql("DELETE FROM app_schema_versions WHERE version = 8")
         session.commit()
@@ -1205,7 +1209,9 @@ def test_previously_issued_offer_link_after_upgrade(env, monkeypatch, choice, ex
         return
     if choice == "return_and_reapprove":
         post(client, headers, f"/api/offers/{offer.id}/return", version=1, reason="收回已发的链接")
-        post(client, headers, f"/api/offers/{offer.id}/approve", version=1)
+        assert client.post(f"/api/offers/{offer.id}/approve", headers=headers, data={"version": 1}).status_code == 422
+        post(client, headers, f"/api/offers/{offer.id}/terms", version=1, **terms)
+        post(client, headers, f"/api/offers/{offer.id}/approve", version=2)
         assert f'action="{path}/respond"' not in client.get(path).text
         assert client.post(path + "/respond", data={"accepted": "true"}).status_code == 422
         return

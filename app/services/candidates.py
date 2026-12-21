@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections import defaultdict, deque
 from collections.abc import Mapping
 from typing import Any
 
@@ -9,7 +10,7 @@ from sqlalchemy import select, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import AuditLog, Candidate, CandidateSource, DedupStatus, Evaluation
+from app.models import Application, AuditLog, Candidate, CandidateSource, DedupStatus
 from app.services.auth import current_actor
 from copy import deepcopy
 from app.schemas import CandidateCreate, CandidateSourceCreate
@@ -307,7 +308,14 @@ def candidate_facts(candidate: Candidate, *, sources: list[CandidateSource] | No
     return structured, migrated
 
 
-def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, Any], *, version: int, application_id: int | None = None) -> None:
+def application_chat(application: Application) -> str:
+    manual = (application.extra_data or {}).get("manual_chat")
+    if manual is not None:
+        return manual
+    return "\n".join(str(m.get("content", "")) for link in application.source_links for m in (link.source.raw_chat or []))
+
+
+def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, Any], *, version: int, application_id: int | None = None) -> set[str]:
     from app.services.workflow import write_audit_log
     from app.services.imports import build_human_summary
 
@@ -325,24 +333,43 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
         raise ValueError("姓名与手机号已属于其他候选人，请人工核对，未自动合并")
     structured, migrated = candidate_facts(candidate)
     facts = structured.setdefault("candidate", {})
+    changed = migrated | {key for key, value in identity.items() if value != getattr(candidate, key)}
     facts.update(identity)
-    if "skills" in changes:
-        facts["skills"] = [x.strip() for x in re.split(r"[\n,，;；]", changes["skills"] or "") if x.strip()]
+    if "skills" in changes and changes["skills"] != "；".join(facts.get("skills") or []):
+        skills = [x.strip() for x in re.split(r"[\n,，;；]", changes["skills"] or "") if x.strip()]
+        if skills != (facts.get("skills") or []):
+            facts["skills"] = skills
+            changed.add("skills")
     if "experience" in changes:
-        facts["project_experience"] = [{"name": "人工确认经历", "description": x.strip(), "evidence": x.strip()}
-                                       for x in (changes["experience"] or "").splitlines() if x.strip()]
+        # 按出现顺序复用未改的经历，删一行时保留其他项目的名称、角色和证据。
+        original = [(item.get("description") or item.get("evidence") or "待补充描述", item)
+                    for item in facts.get("project_experience") or [] if isinstance(item, dict)]
+        lines = [x.strip() for x in (changes["experience"] or "").splitlines() if x.strip()]
+        if lines != [x.strip() for text, _ in original for x in text.splitlines() if x.strip()]:
+            saved = defaultdict(deque)
+            for text, item in original:
+                saved[text.strip()].append(item)
+            facts["project_experience"] = [
+                saved[x].popleft() if saved[x] else {"name": "人工确认经历", "description": x, "evidence": x}
+                for x in lines]
+            changed.add("experience")
+    affected = []
     if "chat_summary" in changes:
         applications = [a for a in candidate.applications if application_id is None or a.id == application_id]
         if len(applications) != 1:
             raise ValueError("沟通记录需要指定本次投递，避免混入其他岗位")
         application = applications[0]
-        application.extra_data = {**(application.extra_data or {}), "manual_chat": changes["chat_summary"]}
-        write_audit_log(session, actor="HR", action="application.chat_revised", entity_type="application", entity_id=application.id,
-                        after_data={"manual_chat": changes["chat_summary"], "revision": revision + 1})
-    if "note" in changes:
+        if changes["chat_summary"].splitlines() != application_chat(application).splitlines():
+            application.extra_data = {**(application.extra_data or {}), "manual_chat": changes["chat_summary"]}
+            write_audit_log(session, actor="HR", action="application.chat_revised", entity_type="application", entity_id=application.id,
+                            after_data={"manual_chat": changes["chat_summary"], "revision": revision + 1})
+            changed.add("chat_summary")
+            affected = [application]
+    if "note" in changes and changes["note"] != facts.get("note", ""):
         facts["note"] = changes["note"]
+        changed.add("note")
     structured["revision"] = revision + 1
-    structured["manual_fields"] = sorted(set(structured.get("manual_fields", [])) | set(changes))
+    structured["manual_fields"] = sorted(set(structured.get("manual_fields", [])) | changed)
     structured["human_summary"] = build_human_summary(structured)
     structured["human_summary"]["note"] = facts.get("note", "")
     for key, value in identity.items():
@@ -350,13 +377,12 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
     candidate.normalized_name = normalize_name(candidate.name)
     candidate.normalized_phone = normalize_phone(candidate.phone)
     candidate.structured_data = structured
-    changed_fields = set(changes) | migrated
-    if changed_fields & {"skills", "experience", "chat_summary"}:
-        for application in candidate.applications:
-            if changed_fields == {"chat_summary"} and application_id and application.id != application_id:
-                continue
-            for evaluation in application.evaluations:
-                evaluation.is_stale = True
+    if changed & {"skills", "experience"}:
+        affected = candidate.applications
+    for application in affected:
+        for evaluation in application.evaluations:
+            evaluation.is_stale = True
     write_audit_log(session, actor="HR", action="candidate.supplemented", entity_type="candidate", entity_id=candidate.id,
                     before_data=before, after_data=structured, details={"revision": revision + 1})
     session.flush()
+    return changed

@@ -84,7 +84,7 @@ from app.workbench import STAGES, appointment_time, build_workbench_context, lat
 from app.interview_calendar import build_interview_calendar
 from app.services.auth import current_actor, current_user_id, normalize_username, verify_password
 from app.ownership import AccountAccessDenied, account_scope
-from app.services.candidates import normalize_name, normalize_phone, revise_candidate
+from app.services.candidates import application_chat, candidate_facts, normalize_name, normalize_phone, revise_candidate
 from app.services.exporter import export_recruitment_csv, export_recruitment_xlsx
 from app.services.imports import (
     confirm_import_task,
@@ -532,17 +532,21 @@ def _candidate_profile(candidate: Candidate) -> dict[str, Any]:
                 raw_chat_lines.append(str(content))
 
     if isinstance(human_summary, dict):
+        if structured.get("manual_supplement"):
+            data = candidate_facts(candidate)[0]["candidate"]
         headline = human_summary.get("headline")
-        skills = human_summary.get("skills") or []
+        skills = data.get("skills", human_summary.get("skills")) or []
         education = human_summary.get("education") or []
-        projects = human_summary.get("projects") or []
+        # 编辑框必须使用完整经历，摘要最多只有六条。
+        projects = (_profile_experiences(data["project_experience"]) if "project_experience" in data
+                    else human_summary.get("projects") or [])
         internships = human_summary.get("internships") or []
         work_experience = human_summary.get("work_experience") or []
         chat_summary = human_summary.get("chat_summary")
         availability = human_summary.get("availability")
         missing_fields = human_summary.get("missing_fields") or []
         warnings = human_summary.get("warnings") or []
-        note = human_summary.get("note")
+        note = data.get("note", human_summary.get("note"))
     else:
         headline = data.get("summary")
         skills = data.get("skills") or []
@@ -1012,7 +1016,7 @@ def candidate_detail(
     exam_receipt = _saved_exam_receipt(session, selected, kind) if selected and kind in exams.KINDS else None
     selected = selected or next(iter(candidate.applications), None)
     if selected:
-        profile["chat_summary"] = (selected.extra_data or {}).get("manual_chat", "\n".join(str(m.get("content", "")) for link in selected.source_links for m in (link.source.raw_chat or [])))
+        profile["chat_summary"] = application_chat(selected)
     audits = session.scalars(
         select(AuditLog)
         .where(
@@ -1060,12 +1064,13 @@ def supplement_candidate_api(
         "experience": experience, "chat_summary": chat_summary, "note": note,
     }.items() if value is not None}
     try:
-        revise_candidate(session, candidate, changes, version=version, application_id=application_id)
+        changed = revise_candidate(session, candidate, changes, version=version, application_id=application_id)
+        message = "资料已保存"
         session.commit()
     except ValueError as exc:
         session.rollback()
         raise HTTPException(409, str(exc)) from exc
-    return {"ok": True, "message": "资料已保存；受影响的旧评估已标记过期", "revision": candidate.structured_data["revision"]}
+    return {"ok": True, "message": message, "revision": candidate.structured_data["revision"]}
 
 
 @app.post("/api/candidates/{candidate_id}/archive")

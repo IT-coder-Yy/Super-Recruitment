@@ -83,11 +83,13 @@ def evaluate_application_record(session: Session, application: Application) -> d
             "missing_information": result.get("missing_information", []),
         })
         evaluation.input_snapshot = snapshot
-        # 模型调用期间若 HR 修改资料，新结果也必须标记过期。
+        # 备注也会改变档案版本和证据编号，评分只比较实际内容和 JD 版本。
         session.refresh(application.candidate)
         session.refresh(application)
         latest_jd = session.scalar(select(JobVersion).where(JobVersion.job_id == application.job_id, JobVersion.is_current.is_(True)))
-        evaluation.is_stale = matching_input(application) != snapshot or bool(latest_jd and latest_jd.id != snapshot["input_version"]["job_version_id"])
+        latest = matching_input(application)
+        changed = any(latest[key] != snapshot[key] for key in ("candidate", "job", "chat", "source_documents"))
+        evaluation.is_stale = changed or bool(latest_jd and latest_jd.id != snapshot["input_version"]["job_version_id"])
         attempt.status, attempt.evaluation_id = "succeeded", evaluation.id
         sequence = [ApplicationStatus.CAPTURED, ApplicationStatus.PARSING, ApplicationStatus.NEEDS_REVIEW,
                     ApplicationStatus.PARSED, ApplicationStatus.DEDUPLICATED, ApplicationStatus.EVALUATING, ApplicationStatus.EVALUATION_REVIEW]

@@ -248,8 +248,9 @@ def save_offer_terms(session: Session, offer_id: int, values: dict, *, version: 
         setattr(offer, key, values[key].strip())
     offer.report_time, offer.expires_at = report.date().isoformat(), expiry
     candidate = offer.application.candidate
-    if (values.get("candidate_name", candidate.name or "") != (candidate.name or "")
-            or values.get("candidate_email", candidate.email or "") != (candidate.email or "")):
+    if ((not offer.recipient_matches and not {"candidate_name", "candidate_email"}.issubset(values))
+            or values.get("candidate_name", offer.candidate_name or "") != (candidate.name or "")
+            or values.get("candidate_email", offer.candidate_email or "") != (candidate.email or "")):
         raise ValueError("姓名或邮箱已变化，请刷新后重新核对收件人")
     if not candidate.name:
         raise ValueError("请先补充候选人姓名")

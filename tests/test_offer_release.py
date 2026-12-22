@@ -63,12 +63,15 @@ def test_corrected_recipient_requires_new_review_and_new_link(env, original, cha
     assert client.post(path + "/share", headers=headers, data={"version": 1}).status_code == 409
     stale = client.post(path + "/terms", headers=headers, data=previous)
     assert stale.status_code == 409 and "刷新" in stale.text
+    for partial in ({}, {"candidate_name": offer.candidate_name}, {"candidate_email": "fixed@example.test"}):
+        missing = client.post(path + "/terms", headers=headers, data={**terms, **partial, "version": 1})
+        assert missing.status_code == 409 and "核对收件人" in missing.text
     with factory() as session:
         draft = session.get(Offer, offer.id)
         assert draft.status == OfferStatus.DRAFT and draft.application.status == ApplicationStatus.OFFER_PENDING
         assert not session.scalar(select(OnboardingTask.id))
     post(client, headers, profile, version=2, name="更正后的姓名")
-    post(client, headers, path + "/terms", version=1, **terms)
+    post(client, headers, path + "/terms", version=1, candidate_name="更正后的姓名", candidate_email="fixed@example.test", **terms)
     post(client, headers, path + "/approve", version=2)
     with factory.begin() as session:
         recover_inflight(session)

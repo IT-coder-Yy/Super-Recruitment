@@ -1,5 +1,5 @@
 """按本账号的业务关联清除个人资料，保留不含快照的审计事件。"""
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from sqlalchemy import and_, delete, func, or_, select, union_all, update
@@ -16,6 +16,14 @@ from app.services.workflow import write_audit_log
 
 def _identities(records, *kinds):
     return [(kind, record.id, record.created_at) for record in records for kind in kinds]
+
+
+def linked_candidate_targets(session, candidate_ids):
+    """已确认关联的旧主档仍保留原始审计编号。"""
+    links = select(AuditLog.after_data).where(AuditLog.action == "candidate.linked",
+        AuditLog.entity_type == "candidate", AuditLog.entity_id.in_(candidate_ids))
+    return [("candidate", key, datetime.fromisoformat(born)) for data in session.scalars(links) if data
+            for key, born in data["origins"]]
 
 
 def _import_events(task):
@@ -178,6 +186,8 @@ def _current_targets(session, candidate_id, targets):
     previous = starts.get(("candidate.deleted", candidate_id), 0)
     if previous > birth:
         raise ValueError(f"候选人 #{candidate_id} 的创建记录不完整，请先核对删除审计 #{previous}")
+    # 手工关联前，原账号的投递和审批可能早于接收方建档。
+    birth = min(starts.get(("candidate.created", key), 0) for name, key, _ in targets if name == "candidate")
     return [(name, number, born, max(birth, starts.get((name + ".created", number), 0)))
             for name, number, born in targets]
 
@@ -209,6 +219,7 @@ def purge_candidate(session: Session, candidate: Candidate) -> set[str]:
     ):
         targets.extend(_identities(session.execute(select(model.id, model.created_at).where(condition)), *kinds))
     cleared_at = utc_now()
+    targets.extend(linked_candidate_targets(session, [candidate.id]))
     cleared = _clear_history(session, import_targets + _current_targets(session, candidate.id, targets), cleared_at)
     filenames = _remove_import_tasks(session, tasks)
     _record_purge(session, "candidate.deleted", "candidate", candidate.id, cleared_at, filenames, cleared)

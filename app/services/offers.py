@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.adapters.notifications import send_wecom_notification
 from app.config import smtp_settings
 from app.services.auth import current_actor, current_user_id
+from app.services.onboarding import ensure_single_hire
 from app.models import (
     Application,
     ApplicationStatus,
@@ -370,6 +371,7 @@ def _check_release(session: Session, offer: Offer) -> None:
         raise ValueError("当前条款没有对应审批快照，请重新审批")
     if missing_offer_terms(offer) or offer_expired(offer):
         raise ValueError("Offer 条款缺失或已过期")
+    ensure_single_hire(session, offer.application, offer.report_time)
 
 
 def issue_offer_link(session: Session, offer_id: int, *, version: int) -> Offer:
@@ -481,6 +483,8 @@ def respond_offer(
     if reply_status == OfferStatus.EXPIRED:
         _expire_offer(session, offer)
         return offer
+    if accepted:
+        ensure_single_hire(session, offer.application, offer.report_time)
 
     if offer.status == OfferStatus.APPROVED:
         transition_application(session, offer.application_id, ApplicationStatus.OFFER_SENT, actor="候选人",

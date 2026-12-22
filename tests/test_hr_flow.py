@@ -10,7 +10,7 @@ from app.models import (Application, ApplicationStatus, AuditLog, Evaluation, Fo
                         NotificationStatus, Offer, OfferStatus, OnboardingTask, utc_now)
 from app.services import offers, periodic
 from app.services.workflow import get_or_create_job_version
-from tests.test_demo_contracts import delivery_fields, application, env, post, ready_offer
+from tests.test_demo_contracts import delivery_fields, application, early_feedback, env, post, ready_offer
 
 
 def upload(client, headers, **params):
@@ -63,7 +63,7 @@ def test_manual_hiring_from_resume_to_joining(env, monkeypatch):
     booking = post(client, headers, base + "/schedule", meeting_mode="onsite", location="一楼大厅", interviewer="王老师")
     assert client.post(booking["booking_url"] + "/confirm", data={"slot_id": booking["slots"][0]["id"]}).status_code == 200
     feedback = post(client, headers, f"/api/interviews/{booking['interview_id']}/feedback",
-                    result="通过", comment="核对项目", next_action="offer")
+                    result="通过", comment="核对项目", next_action="offer", **early_feedback())
     oid = feedback["offer_id"]
     url = f"/api/offers/{oid}"
     assert client.post(url + "/share", headers=headers, data={"version": 0}).status_code == 409

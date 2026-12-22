@@ -162,7 +162,12 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || '.test-runs/ui-flow
     await page.reload();
     await page.goto(base+`/interviews#interview-${interviewId}`);
     const feedback=page.locator(`form[action="/api/interviews/${interviewId}/feedback"]`);
+    await feedback.locator('[name=result]').selectOption('通过');
     await feedback.locator('[name=next_action]').selectOption(action);
+    const actualEnd = new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',dateStyle:'short',timeStyle:'short'}).format();
+    await feedback.locator('[name=actual_end_at]').fill(actualEnd.replace(' ','T'));
+    await feedback.locator('[name=actual_reason]').fill('双方协商提前面试');
+    await feedback.locator('[name=actual_confirmed]').check();
     await feedback.locator('[name=comment]').fill('虚构验收反馈：实现和测试证据已核实');
     await shot('round-'+rounds.length+'-feedback');
     await submit(feedback); await state(action==='next_round'?'next_round':'offer_pending');

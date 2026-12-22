@@ -1955,9 +1955,12 @@ def schedule_application(
 @app.post("/api/interviews/{interview_id}/feedback")
 def submit_interview_feedback_api(
     interview_id: int,
-    result: str = Form("通过"),
+    result: str = Form(...),
     comment: str = Form(""),
-    next_action: str = Form("offer"),
+    next_action: str = Form(...),
+    actual_end_at: datetime | Literal[""] = Form(""),
+    actual_reason: str = Form("", max_length=300),
+    actual_confirmed: bool = Form(False),
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
@@ -1967,6 +1970,9 @@ def submit_interview_feedback_api(
             result=result,
             comment=comment,
             next_action=next_action,
+            actual_end_at=actual_end_at or None,
+            actual_reason=actual_reason,
+            actual_confirmed=actual_confirmed,
         )
         if payload.get("offer_id"):
             payload["redirect"] = f"/offers?offer_id={payload['offer_id']}"

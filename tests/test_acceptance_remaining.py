@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from pypdf import PdfWriter
 from sqlalchemy import func, select
 
-from tests.test_demo_contracts import delivery_fields, env, application, ready_offer, post, enter_interview
+from tests.test_demo_contracts import delivery_fields, env, application, ready_offer, post, enter_interview, early_feedback
 import app.main as main
 from app.ai.client import LLMClient
 from tests.workflow_support import evaluation_response
@@ -101,7 +101,7 @@ def offer_from_normal_path(env, number=1, *, passed_exams=False):
         enter_interview(client, headers, record.id)
     booking = post(client, headers, f'/api/applications/{record.id}/schedule')
     assert client.post(booking['booking_url']+'/confirm', data={'slot_id': booking['slots'][0]['id']}).status_code == 200
-    post(client, headers, f"/api/interviews/{booking['interview_id']}/feedback", next_action='offer', result='通过', comment='HR 核实虚构面试证据')
+    post(client, headers, f"/api/interviews/{booking['interview_id']}/feedback", next_action='offer', result='通过', comment='HR 核实虚构面试证据', **early_feedback())
     with factory() as session:
         offer = session.scalar(select(Offer).where(Offer.application_id == record.id))
     values = {'company_name': '虚构验收公司', 'job_title': '虚构后端岗位', 'salary': '虚构300元/天', 'subsidy': '无',
@@ -564,7 +564,7 @@ def test_rejection_never_changes_same_person_other_job(env, stage):
         enter_interview(client, headers, record.id)
         schedule = post(client, headers, f'/api/applications/{record.id}/schedule')
         assert client.post(schedule['booking_url']+'/confirm', data={'slot_id': schedule['slots'][0]['id']}).status_code == 200
-        post(client, headers, f"/api/interviews/{schedule['interview_id']}/feedback", next_action='reject', result='未通过', comment='本岗位不匹配')
+        post(client, headers, f"/api/interviews/{schedule['interview_id']}/feedback", next_action='reject', result='不通过', comment='本岗位不匹配', **early_feedback())
         assert client.post(f"/api/interviews/{schedule['interview_id']}/send-invite", headers=headers).status_code == 409
     for action in ['schedule', 'offer']:
         assert client.post(f'/api/applications/{record.id}/{action}', headers=headers).status_code == (409 if action == 'schedule' else 422)
@@ -753,7 +753,7 @@ def test_s05_from_import_repeat_source_manual_facts_and_reassessment(env, target
     enter_interview(client, headers, record.id)
     booking = post(client, headers, f'/api/applications/{record.id}/schedule')
     assert client.post(booking['booking_url']+'/confirm', data={'slot_id': booking['slots'][0]['id']}).status_code == 200
-    post(client, headers, f"/api/interviews/{booking['interview_id']}/feedback", next_action='next_round' if target == 'next_round' else 'offer', result='通过', comment='虚构核实')
+    post(client, headers, f"/api/interviews/{booking['interview_id']}/feedback", next_action='next_round' if target == 'next_round' else 'offer', result='通过', comment='虚构核实', **early_feedback())
     duplicate = import_sample(env, 5, record.job_id)
     assert duplicate.id == record.id and duplicate.status.value == target
     post(client, headers, f'/api/candidates/{record.candidate_id}/profile', version=1, experience='HR 核实的新 Rust 项目', skills='Rust', application_id=record.id, chat_summary='仅此岗位新增沟通')
@@ -792,7 +792,7 @@ def test_s04_from_import_model_invite_mail_recovery_and_restart(env, monkeypatch
     assert renewed['interview_id'] == first['interview_id']
     assert client.post(first['booking_url']+'/confirm', data={'slot_id': first['slots'][0]['id']}).status_code == 404
     assert client.post(renewed['booking_url']+'/confirm', data={'slot_id': renewed['slots'][0]['id']}).status_code == 200
-    post(client, headers, f"/api/interviews/{renewed['interview_id']}/feedback", next_action='offer', result='通过', comment='虚构面试核实')
+    post(client, headers, f"/api/interviews/{renewed['interview_id']}/feedback", next_action='offer', result='通过', comment='虚构面试核实', **early_feedback())
     with factory() as session: offer_id = session.scalar(select(Offer.id).where(Offer.application_id == record.id))
     post(client, headers, f'/api/offers/{offer_id}/terms', version=0, company_name='虚构公司', job_title='虚构岗位', salary='虚构300元/天', subsidy='无',
          office_location='虚构办公区', report_location='虚构前台', report_time=(utc_now()+timedelta(days=7)).date().isoformat(), expires_at=(utc_now()+timedelta(days=3)).isoformat())

@@ -8,7 +8,7 @@ import pytest
 from openpyxl import load_workbook
 from sqlalchemy import func, select
 
-from tests.test_demo_contracts import env, application, post
+from tests.test_demo_contracts import env, application, early_feedback, post
 from app.models import Application, ApplicationStatus, AuditLog, ExamDispatch, Interview, Job, Offer, OfferStatus, OnboardingTask, utc_now
 from app.schemas import JobCreate
 from app.services import exams
@@ -183,7 +183,7 @@ def test_internship_two_interviews_offer_approval_and_onboarding(env):
                     recipient="flow@example.test", booking_token=booking["booking_url"].rsplit("/", 1)[-1])["status"] == "sent"
         confirmed = client.post(booking["booking_url"] + "/confirm", data={"slot_id": booking["slots"][0]["id"]})
         assert confirmed.status_code == 200 and "打开腾讯会议" in confirmed.text
-        post(client, headers, f"/api/interviews/{booking['interview_id']}/feedback", next_action=action, result="通过", comment="虚构面试证据")
+        post(client, headers, f"/api/interviews/{booking['interview_id']}/feedback", next_action=action, result="通过", comment="虚构面试证据", **early_feedback())
     with factory() as session:
         assert session.scalars(select(Interview.round).where(Interview.application_id == app_id).order_by(Interview.round)).all() == [1, 2]
         offer = session.scalar(select(Offer).where(Offer.application_id == app_id))

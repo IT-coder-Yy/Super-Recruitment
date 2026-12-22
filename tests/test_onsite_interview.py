@@ -12,7 +12,7 @@ from app.models import Application, ApplicationStatus, AuditLog, Interview, Inte
 from app.ownership import account_scope
 from app.services import meetings
 from tests.test_account_isolation import secure_env
-from tests.test_demo_contracts import application, env, post
+from tests.test_demo_contracts import application, early_feedback, env, post
 from tests.test_interview_invite_notifications import invite_form
 
 
@@ -57,7 +57,7 @@ def test_onsite_booking_without_meeting_service(env, monkeypatch):
         assert row.application.status == ApplicationStatus.INTERVIEW_CONFIRMED
         log = session.scalar(select(AuditLog).where(AuditLog.action == "interview.confirmed"))
         assert log.after_data["meeting_mode"] == "onsite"
-    feedback = post(client, headers, f"/api/interviews/{ident}/feedback", result="通过", next_action="next_round")
+    feedback = post(client, headers, f"/api/interviews/{ident}/feedback", result="通过", next_action="next_round", **early_feedback())
     assert feedback["status"] == "next_round"
 
 

@@ -58,28 +58,40 @@ def submit_interview_feedback(
     result: str,
     comment: str,
     next_action: str,
+    actual_end_at: datetime | None = None,
+    actual_reason: str = "",
+    actual_confirmed: bool = False,
     actor: str = "本地管理员",
 ) -> dict[str, Any]:
+    from app.services.meetings import CHANGE_PENDING
+    from app.workbench import appointment_time
+
     interview = lock_record(session, Interview, interview_id)
     now = utc_now()
+    feedback: dict[str, Any] = {"result": result, "comment": comment, "next_action": next_action}
+    if actual_end_at or actual_reason or actual_confirmed:
+        if not actual_confirmed or not actual_reason.strip() or not actual_end_at:
+            raise ValueError("请确认面试已完成，填写实际结束时间和提前或补录原因")
+        actual_end_at = appointment_time(actual_end_at)
+        if actual_end_at > now:
+            raise ValueError("实际结束时间不能晚于当前时间")
+        feedback.update(actual_end_at=actual_end_at.isoformat(),
+                        actual_reason=actual_reason.strip(), actual_confirmed=True)
     if interview.feedback:
-        if all(interview.feedback.get(k) == v for k, v in {"result": result, "comment": comment, "next_action": next_action}.items()):
+        if all(interview.feedback.get(k) == v for k, v in feedback.items()):
             return {"application_id": interview.application_id, "status": interview.application.status.value}
         raise ValueError("本轮已有反馈，不能覆盖旧结论")
     if interview.status != InterviewStatus.CONFIRMED:
         raise ValueError("请先完成本轮面试预约")
-    from app.services.meetings import CHANGE_PENDING
     if interview.meeting_status in CHANGE_PENDING:
         raise ValueError("请先核实会议变更，再提交面试反馈")
+    if next_action not in {"通过": ("next_round", "offer"), "不通过": ("reject",)}.get(result, ()):
+        raise ValueError("请核对面试结论和下一步，通过后可进入下一轮或拟定 Offer，不通过只能淘汰")
+    if not actual_end_at and (not interview.confirmed_end_at or appointment_time(interview.confirmed_end_at) > now):
+        raise ValueError("面试尚未到预约结束时间或缺少排期，请确认已完成并填写实际结束时间和原因")
     actor = current_actor.get() or actor
     application = interview.application
-    interview.feedback = {
-        "result": result,
-        "comment": comment,
-        "next_action": next_action,
-        "actor": actor,
-        "submitted_at": utc_now().isoformat(),
-    }
+    interview.feedback = {**feedback, "actor": actor, "submitted_at": now.isoformat()}
     interview.status = InterviewStatus.COMPLETED
 
     _move_to_feedback_pending(session, application, actor=actor)
@@ -101,7 +113,7 @@ def submit_interview_feedback(
             is_human_action=True,
             reason=comment or "面试反馈不通过",
         )
-    elif next_action == "offer":
+    else:
         transition_application(
             session,
             application.id,
@@ -111,8 +123,6 @@ def submit_interview_feedback(
             reason=comment or "面试反馈通过，进入 Offer 流程",
         )
         offer = create_offer(session, application.id, actor=actor)
-    else:
-        raise ValueError("next_action 仅支持 next_round、reject 或 offer")
 
     session.execute(update(FollowUpTask).where(
         FollowUpTask.target_type == "application", FollowUpTask.target_id == application.id,

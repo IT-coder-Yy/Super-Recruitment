@@ -84,7 +84,8 @@ from app.workbench import STAGES, appointment_time, build_workbench_context, lat
 from app.interview_calendar import build_interview_calendar
 from app.services.auth import current_actor, current_user_id, normalize_username, verify_password
 from app.ownership import AccountAccessDenied, account_scope
-from app.services.candidates import application_chat, candidate_facts, normalize_name, normalize_phone, revise_candidate
+from app.services.candidates import (application_chat, candidate_for_edit, experience_text, normalize_name, normalize_phone,
+                                     revise_candidate, separate_experiences)
 from app.services.exporter import export_recruitment_csv, export_recruitment_xlsx
 from app.services.imports import (
     confirm_import_task,
@@ -526,10 +527,10 @@ def _candidate_page(session: Session, kind: str, params: CandidateListParams, *,
 def _candidate_profile(candidate: Candidate) -> dict[str, Any]:
     structured = candidate.structured_data or {}
     human_summary = structured.get("human_summary") if isinstance(structured, dict) else None
-    nested_candidate = structured.get("candidate") if isinstance(structured, dict) else None
-    data = nested_candidate if isinstance(nested_candidate, dict) else structured
-    if not isinstance(data, dict):
-        data = {}
+    editable = candidate_for_edit(candidate)[0]["candidate"] if isinstance(structured, dict) else {}
+    skills = editable.get("skills") or []
+    # 编辑框必须使用完整经历，摘要最多只有六条。
+    projects = _profile_experiences(editable.get("project_experience"))
 
     raw_chat_lines: list[str] = []
     for source in candidate.sources:
@@ -539,26 +540,19 @@ def _candidate_profile(candidate: Candidate) -> dict[str, Any]:
                 raw_chat_lines.append(str(content))
 
     if isinstance(human_summary, dict):
-        if structured.get("manual_supplement"):
-            data = candidate_facts(candidate)[0]["candidate"]
         headline = human_summary.get("headline")
-        skills = data.get("skills", human_summary.get("skills")) or []
         education = human_summary.get("education") or []
-        # 编辑框必须使用完整经历，摘要最多只有六条。
-        projects = (_profile_experiences(data["project_experience"]) if "project_experience" in data
-                    else human_summary.get("projects") or [])
         internships = human_summary.get("internships") or []
         work_experience = human_summary.get("work_experience") or []
         chat_summary = human_summary.get("chat_summary")
         availability = human_summary.get("availability")
         missing_fields = human_summary.get("missing_fields") or []
         warnings = human_summary.get("warnings") or []
-        note = data.get("note", human_summary.get("note"))
     else:
+        data = (structured.get("candidate") or structured) if isinstance(structured, dict) else {}
         headline = data.get("summary")
-        skills = data.get("skills") or []
         education = _profile_list(data.get("education"))
-        projects = _profile_experiences(data.get("project_experience")) or _profile_list(data.get("projects"))
+        projects = projects or _profile_list(data.get("projects"))
         internships = _profile_experiences(data.get("internship_experience"))
         work_experience = _profile_experiences(data.get("work_experience"))
         chat = structured.get("chat") if isinstance(structured, dict) else {}
@@ -567,7 +561,6 @@ def _candidate_profile(candidate: Candidate) -> dict[str, Any]:
         quality = structured.get("quality") if isinstance(structured, dict) else {}
         missing_fields = quality.get("missing_fields") if isinstance(quality, dict) else []
         warnings = quality.get("warnings") if isinstance(quality, dict) else []
-        note = data.get("note")
 
     if isinstance(skills, str):
         skills = [skills]
@@ -582,6 +575,7 @@ def _candidate_profile(candidate: Candidate) -> dict[str, Any]:
         "skills": skills,
         "education": education,
         "projects": projects,
+        "separate_projects": separate_experiences([experience_text(item) for item in projects if isinstance(item, dict)]),
         "internships": internships,
         "work_experience": work_experience,
         "chat_summary": chat_summary,
@@ -589,7 +583,7 @@ def _candidate_profile(candidate: Candidate) -> dict[str, Any]:
         "missing_fields": [{"candidate.name": "姓名", "candidate.phone": "手机", "candidate.email": "邮箱",
                             "candidate.skills": "技能", "job.title": "岗位名称"}.get(key, key) for key in missing_fields or []],
         "warnings": warnings or [],
-        "note": note or "",
+        "note": editable.get("note") or "",
     }
 
 
@@ -639,7 +633,7 @@ def _profile_experiences(value: Any) -> list[dict[str, str]]:
         result.append(
             {
                 "title": title,
-                "description": item.get("description") or item.get("evidence") or "待补充描述",
+                "description": experience_text(item),
                 "evidence": item.get("evidence") or item.get("description") or "",
             }
         )
@@ -1058,6 +1052,7 @@ def supplement_candidate_api(
     email: str | None = Form(None),
     skills: str | None = Form(None),
     experience: str | None = Form(None),
+    experience_items: list[str] | None = Form(None),
     chat_summary: str | None = Form(None),
     note: str | None = Form(None),
     version: int = Form(...),
@@ -1069,7 +1064,7 @@ def supplement_candidate_api(
         raise HTTPException(404, "候选人不存在")
     changes = {key: value for key, value in {
         "name": name, "phone": phone, "email": email, "skills": skills,
-        "experience": experience, "chat_summary": chat_summary, "note": note,
+        "experience": experience, "experience_items": experience_items, "chat_summary": chat_summary, "note": note,
     }.items() if value is not None}
     try:
         changed = revise_candidate(session, candidate, changes, version=version, application_id=application_id)

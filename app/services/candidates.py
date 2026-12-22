@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections import defaultdict, deque
 from collections.abc import Mapping
 from typing import Any
 
@@ -308,11 +307,66 @@ def candidate_facts(candidate: Candidate, *, sources: list[CandidateSource] | No
     return structured, migrated
 
 
+def candidate_for_edit(candidate: Candidate) -> tuple[dict, set[str]]:
+    """编辑和保存共用回填值，旧摘要只补缺失字段，不能覆盖主动清空的列表。"""
+    stored = candidate.structured_data or {}
+    structured, migrated = candidate_facts(candidate)
+    facts = structured["candidate"]
+    summary = stored.get("human_summary") or {}
+    if not stored.get("candidate") and not stored.get("manual_supplement"):
+        for key in ("skills", "project_experience"):
+            if key in stored:
+                facts[key] = stored[key]
+            elif not facts.get(key):
+                facts.pop(key, None)
+    facts.setdefault("skills", summary.get("skills") or [])
+    if "project_experience" not in facts:
+        facts["project_experience"] = [
+            {**item, "name": item.get("name") or item.get("title")} for item in summary.get("projects") or [] if isinstance(item, dict)]
+    facts.setdefault("note", summary.get("note", stored.get("note", "")))
+    return structured, migrated
+
+
 def application_chat(application: Application) -> str:
     manual = (application.extra_data or {}).get("manual_chat")
     if manual is not None:
         return manual
     return "\n".join(str(m.get("content", "")) for link in application.source_links for m in (link.source.raw_chat or []))
+
+
+def experience_text(item: dict) -> str:
+    return item.get("description") or item.get("evidence") or "待补充描述"
+
+
+def separate_experiences(descriptions: list[str]) -> bool:
+    return (any(len(text.splitlines()) != 1 for text in descriptions)
+            or len({text.strip() for text in descriptions}) != len(descriptions))
+
+
+def _edited_projects(projects: list[dict], text: str, items: list[str] | None) -> list[dict]:
+    descriptions = [experience_text(project) for project in projects]
+    result = []
+    saved = {}
+    if items is not None:
+        # 版本已核对。每项与原项目位置对应，空项只删除该项目。
+        if len(items) != len(projects):
+            raise ValueError("经历条数不符，请刷新后重新核对")
+        for project, original, value in zip(projects, descriptions, items):
+            if value.splitlines() == original.splitlines():
+                result.append(project)
+            elif value.strip():
+                result.append({**project, "description": value.strip().replace("\r\n", "\n")})
+    elif text.splitlines() == "\n".join(descriptions).splitlines():
+        return projects
+    elif separate_experiences(descriptions):
+        raise ValueError("存在多行或重复描述的经历，请刷新后分项编辑")
+    else:
+        saved = {desc.strip(): project for desc, project in zip(descriptions, projects)}
+    for line in text.splitlines():
+        line = line.strip()
+        if line:
+            result.append(saved.pop(line, None) or {"name": "人工确认经历", "description": line, "evidence": line})
+    return result
 
 
 def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, Any], *, version: int, application_id: int | None = None) -> set[str]:
@@ -331,8 +385,8 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
     duplicate = find_duplicate_candidate(session, name=identity["name"], phone=identity["phone"])
     if duplicate and duplicate.id != candidate.id:
         raise ValueError("姓名与手机号已属于其他候选人，请人工核对，未自动合并")
-    structured, migrated = candidate_facts(candidate)
-    facts = structured.setdefault("candidate", {})
+    structured, migrated = candidate_for_edit(candidate)
+    facts = structured["candidate"]
     changed = migrated | {key for key, value in identity.items() if value != getattr(candidate, key)}
     facts.update(identity)
     if "skills" in changes and changes["skills"] != "；".join(facts.get("skills") or []):
@@ -340,18 +394,11 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
         if skills != (facts.get("skills") or []):
             facts["skills"] = skills
             changed.add("skills")
-    if "experience" in changes:
-        # 按出现顺序复用未改的经历，删一行时保留其他项目的名称、角色和证据。
-        original = [(item.get("description") or item.get("evidence") or "待补充描述", item)
-                    for item in facts.get("project_experience") or [] if isinstance(item, dict)]
-        lines = [x.strip() for x in (changes["experience"] or "").splitlines() if x.strip()]
-        if lines != [x.strip() for text, _ in original for x in text.splitlines() if x.strip()]:
-            saved = defaultdict(deque)
-            for text, item in original:
-                saved[text.strip()].append(item)
-            facts["project_experience"] = [
-                saved[x].popleft() if saved[x] else {"name": "人工确认经历", "description": x, "evidence": x}
-                for x in lines]
+    if "experience" in changes or "experience_items" in changes:
+        original = [item for item in facts.get("project_experience") or [] if isinstance(item, dict)]
+        projects = _edited_projects(original, changes.get("experience") or "", changes.get("experience_items"))
+        if projects != original:
+            facts["project_experience"] = projects
             changed.add("experience")
     affected = []
     if "chat_summary" in changes:

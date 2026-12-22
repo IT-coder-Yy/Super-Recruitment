@@ -20,9 +20,14 @@ def save_form(env, record, **edits):
     form = page.text.split(f'action="{path}"', 1)[1].split("</form>", 1)[0]
     fields = re.findall(r'<input [^>]*name="(\w+)"[^>]*value="([^"]*)"', form)
     fields += re.findall(r'<textarea [^>]*name="(\w+)"[^>]*>(.*?)</textarea>', form, re.S)
-    values = {name: unescape(value) for name, value in fields}
+    values = {name: unescape(value) for name, value in fields if name != "experience_items"}
+    # 浏览器解析 textarea 时忽略开头的第一个换行。
+    items = [unescape(value).removeprefix("\n") for name, value in fields if name == "experience_items"]
+    if items:
+        values["experience_items"] = items
     assert {"skills", "experience", "chat_summary", "application_id"} <= values.keys()
-    fields = {key: (None, value.replace("\n", "\r\n")) for key, value in (values | edits).items()}
+    fields = [(key, (None, value.replace("\n", "\r\n"))) for key, raw in (values | edits).items()
+              for value in (raw if isinstance(raw, list) else [raw])]
     response = client.post(path, headers=headers, files=fields)
     assert response.status_code == 200, response.text
 
@@ -56,6 +61,30 @@ def test_deleting_one_project_keeps_the_others_evidence(env):
     with env[2]() as session:
         stored = session.get(Candidate, record.candidate_id).structured_data
         assert stored["candidate"]["project_experience"] == projects[1:]
+
+
+@pytest.mark.parametrize("descriptions", [["\n第一行\n第二行\n", "另一项"], ["相同工作", "相同工作"]])
+@pytest.mark.parametrize("deleted", [0, 1])
+def test_delete_by_project_keeps_multiline_and_duplicate_evidence(env, descriptions, deleted):
+    client, headers, factory = env
+    with factory() as session:
+        record = application(session)
+        data = deepcopy(record.candidate.structured_data)
+        projects = [{"name": f"项目{i}", "role": f"角色{i}", "description": text, "evidence": f"材料{i}"}
+                    for i, text in enumerate(descriptions)]
+        data["candidate"]["project_experience"] = projects
+        record.candidate.structured_data = data
+        session.commit()
+    save_form(env, record, note="已核对")
+    path = f"/api/candidates/{record.candidate_id}/supplement"
+    for fields in ({"experience": descriptions[1 - deleted]}, {"experience_items": ["仅一项"]}):
+        assert client.post(path, headers=headers, data={"version": 2, **fields}).status_code == 409
+    items = descriptions.copy()
+    items[deleted] = ""
+    save_form(env, record, experience_items=items)
+    with factory() as session:
+        facts = session.get(Candidate, record.candidate_id).structured_data["candidate"]
+        assert facts["project_experience"] == [projects[1 - deleted]]
 
 
 @pytest.mark.parametrize("field, stale", [

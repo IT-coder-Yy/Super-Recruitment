@@ -3,6 +3,7 @@
 {% block page_title %}面试排期{% endblock %}
 {% block page_subtitle %}确认候选人预约，查看安排并及时提交面试反馈{% endblock %}
 {% block content %}
+{% if only_pending %}<p class="notice">只显示已结束且待反馈的面试。<a href="/interviews?recruitment_type={{ recruitment_type }}">查看全部面试</a></p>{% endif %}
 {% set interview_labels = {'draft':'待排期','invited':'待预约','confirmed':'已确认','completed':'已完成','cancelled':'已取消'} %}
 <div class="workflow-page calendar-layout">
   <aside class="work-surface"><header class="surface-header"><div><h2 class="surface-title">面试队列 <span class="count-badge">{{ interviews|length }}</span></h2><p class="card-subtitle">按最近创建排序</p></div></header><div class="surface-body task-list">

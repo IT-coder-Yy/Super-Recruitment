@@ -83,7 +83,7 @@ from app.models import (
 )
 from app.schemas import (CandidateListParams, EvaluationCreate, EvaluationDimension, InterviewCreate,
                          InterviewSlotCreate, OfferListParams, OnboardingListParams)
-from app.workbench import STAGES, appointment_time, build_workbench_context, latest_application_record_id
+from app.workbench import STAGES, appointment_time, build_workbench_context, latest_application_record_id, pending_feedback
 from app.interview_calendar import build_interview_calendar
 from app.services.auth import current_actor, current_user_id, normalize_username, verify_password
 from app.ownership import AccountAccessDenied, account_scope
@@ -724,7 +724,8 @@ def _dashboard_data(session: Session, recruitment_type: str = "all", *, breakdow
         "recruitment_type": recruitment_type, "exam_counts": exam_counts,
         "total_candidates": session.scalar(candidate_count), "new_today": new_today,
         "pending_schedule": statuses.get("interview_pending", 0) + statuses.get("scheduling", 0),
-        "pending_feedback": statuses.get("feedback_pending", 0),
+        "pending_feedback": session.scalar(select(func.count(Interview.id)).join(Interview.application)
+                                            .where(scope, pending_feedback(datetime.now(timezone.utc)))),
         "total_offers": total_offers, "accepted_offers": accepted, "offer_resends": resends,
         "offer_acceptance_rate": round(accepted * 100 / sent, 1) if sent else 0,
         "offer_conversion_rate": round(submitted * 100 / total, 1) if total else 0,
@@ -1200,10 +1201,13 @@ def evaluations_page(request: Request, session: Session = Depends(get_db)):
 
 
 @app.get("/interviews")
-def interviews_page(request: Request, session: Session = Depends(get_db)):
-    interviews = session.scalars(
-        select(Interview).where(Interview.application_id.in_(_application_ids(_recruitment_type(request)))).order_by(desc(Interview.created_at))
-    ).unique().all()
+def interviews_page(request: Request, only_pending: bool = Query(False, alias="pending_feedback"),
+                    session: Session = Depends(get_db)):
+    now = datetime.now(timezone.utc)
+    query = select(Interview).where(Interview.application_id.in_(_application_ids(_recruitment_type(request))))
+    if only_pending:
+        query = query.join(Interview.application).where(pending_feedback(now))
+    interviews = session.scalars(query.order_by(desc(Interview.created_at))).all()
     booking_urls = {
         item.id: public_url(f"/schedule/{item.booking_token}")
         for item in interviews
@@ -1214,6 +1218,7 @@ def interviews_page(request: Request, session: Session = Depends(get_db)):
         session,
         "interviews.html",
         "interviews",
+        now=now, only_pending=only_pending,
         interviews=interviews,
         booking_urls=booking_urls,
     )

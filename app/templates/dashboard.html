@@ -7,6 +7,7 @@
 <div class="workflow-page workflow-dashboard" data-dashboard data-endpoint="/api/dashboard/summary?recruitment_type={{ recruitment_type }}&amp;calendar_month={{ calendar.month }}&amp;calendar_date={{ calendar.selected_date }}" data-interval="10000">
   <div class="toolbar" aria-label="看板范围">
     <span class="status status-primary">{{ recruitment_types[recruitment_type] }}岗位 · 累计数据</span>
+    <a class="button button-sm" href="/interviews?pending_feedback=true&amp;recruitment_type={{ recruitment_type }}">待反馈 <span data-metric="pending_feedback">{{ summary.pending_feedback }}</span></a>
     <span class="toolbar-spacer"></span><span class="muted">最后更新：<span data-updated-at>刚刚</span></span><a class="button button-sm" href="/api/exports/recruitment.xlsx?recruitment_type={{ recruitment_type }}">导出数据</a>
   </div>
   <section class="metrics-grid" aria-label="招聘核心指标">

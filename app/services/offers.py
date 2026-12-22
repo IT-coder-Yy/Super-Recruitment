@@ -61,6 +61,7 @@ def submit_interview_feedback(
     actor: str = "本地管理员",
 ) -> dict[str, Any]:
     interview = lock_record(session, Interview, interview_id)
+    now = utc_now()
     if interview.feedback:
         if all(interview.feedback.get(k) == v for k, v in {"result": result, "comment": comment, "next_action": next_action}.items()):
             return {"application_id": interview.application_id, "status": interview.application.status.value}
@@ -113,6 +114,10 @@ def submit_interview_feedback(
     else:
         raise ValueError("next_action 仅支持 next_round、reject 或 offer")
 
+    session.execute(update(FollowUpTask).where(
+        FollowUpTask.target_type == "application", FollowUpTask.target_id == application.id,
+        FollowUpTask.rule_code == "interview_feedback_pending", FollowUpTask.status == FollowUpStatus.OPEN,
+    ).values(status=FollowUpStatus.RESOLVED, resolved_at=now))
     write_audit_log(
         session,
         actor=actor,

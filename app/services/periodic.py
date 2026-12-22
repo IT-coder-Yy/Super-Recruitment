@@ -4,12 +4,12 @@ from datetime import timedelta, timezone
 from sqlalchemy import select, update
 from sqlalchemy.orm import load_only
 
-from app.models import Application, ApplicationStatus, Candidate, EvaluationAttempt, FollowUpStatus, FollowUpTask, Notification, NotificationStatus, Offer, OfferStatus, OnboardingTask, OnboardingStatus, InterviewStatus, utc_now
+from app.models import Application, ApplicationStatus, Candidate, EvaluationAttempt, FollowUpStatus, FollowUpTask, Notification, NotificationStatus, Offer, OfferStatus, OnboardingTask, OnboardingStatus, Interview, utc_now
 from app.services.followups import DEFAULT_FOLLOWUP_RULES, FollowUpRule, scan_followups
 from app.services.meetings import renew_invitations
 from app.services.offers import notify_internal, offer_expired, record_offer_delivery
 from app.services.workflow import get_or_create_follow_up, write_audit_log
-from app.workbench import appointment_time, latest_application_record_id
+from app.workbench import appointment_time, latest_application_record_id, pending_feedback
 
 RULES = DEFAULT_FOLLOWUP_RULES + (
     FollowUpRule("exam_pending", ("assessment_pending", "written_pending"), ("status_changed_at",), timedelta(hours=48),
@@ -41,7 +41,6 @@ def run_account_followups(session_factory, *, now=None):
 
 
 def recover_inflight(session):
-    from app.models import Interview
     renew_invitations(session)
     for item in session.scalars(select(Interview).where(Interview.meeting_status == "real_creating")):
         item.meeting_status = "real_unknown"
@@ -70,12 +69,12 @@ def run_followups(session_factory, *, now=None):
         sources = {}
         # 保留已结束的最新单据，避免过期后退回到仅按投递时间催审批。
         latest_offer = latest_application_record_id(Offer, Offer.created_at.desc(), Offer.id.desc())
-        query = select(Application, Candidate.name, Offer).join(Application.candidate).outerjoin(
-            Offer, Offer.id == latest_offer).options(load_only(Offer.status, Offer.updated_at, Offer.expires_at))
-        for application, name, offer in session.execute(query):
+        query = (select(Application, Candidate.name, Offer, Interview.confirmed_end_at).join(Application.candidate)
+                 .outerjoin(Offer, Offer.id == latest_offer)
+                 .outerjoin(Interview, pending_feedback(now))
+                 .options(load_only(Offer.status, Offer.updated_at, Offer.expires_at)))
+        for application, name, offer, end in session.execute(query):
             extra = (application.extra_data or {}).get("onboarding", {})
-            latest = max(application.interviews, key=lambda i: i.round) if application.interviews else None
-            interview_end = None
             status = application.status.value
             if (offer and application.status in {ApplicationStatus.OFFER_PENDING, ApplicationStatus.OFFER_SENT}
                     and offer_expired(offer, now=now)):
@@ -85,15 +84,14 @@ def run_followups(session_factory, *, now=None):
                     continue
                 if offer.status == OfferStatus.APPROVED:
                     status = "offer_approved"
-            if latest and latest.status == InterviewStatus.CONFIRMED and latest.confirmed_end_at and not latest.feedback:
-                interview_end = appointment_time(latest.confirmed_end_at)
-                if interview_end <= now:
-                    status = "feedback_pending"
+            if end:
+                status = "feedback_pending"
             sources[application.id] = (application.created_at, application.updated_at, application.candidate_id, name)
             rows.append({"id": application.id, "status": status, "candidate_name": name,
                          "offer_updated_at": _utc(offer.updated_at) if offer else None,
                          "owner": application.owner, "created_at": _utc(application.created_at), "applied_at": _utc(application.applied_at),
-                         "status_changed_at": _utc(application.status_changed_at), "onboarding_date": extra.get("expected_date"), "interview_end_at": interview_end})
+                         "status_changed_at": _utc(application.status_changed_at), "onboarding_date": extra.get("expected_date"),
+                         "interview_end_at": appointment_time(end) if end else None})
         close_legacy_followups(session, now=now)
         desired = scan_followups(rows, rules=RULES, now=now)
         active = {(d["target_id"], d["rule_code"]) for d in desired}

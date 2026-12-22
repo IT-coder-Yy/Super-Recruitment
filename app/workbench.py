@@ -6,7 +6,7 @@ from datetime import datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import case, func, select
+from sqlalchemy import JSON, case, func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.models import (
@@ -59,6 +59,16 @@ def latest_application_record_id(model, *ordering):
             .order_by(*ordering).limit(1).correlate(Application).scalar_subquery())
 
 
+def pending_feedback(now: datetime):
+    """预约时间按北京时间存储。只取当前轮已结束、还没提交反馈的面试。"""
+    return (
+        (Interview.id == latest_application_record_id(Interview, Interview.round.desc()))
+        & (Interview.status == InterviewStatus.CONFIRMED)
+        & (Interview.confirmed_end_at <= _utc(now).astimezone(ZoneInfo(DEFAULT_TIMEZONE)))
+        & (Interview.feedback.is_(None) | (Interview.feedback == JSON.NULL) | (Interview.feedback == {}))
+    )
+
+
 def build_workbench_context(
     session: Session,
     rows: list[dict[str, Any]],
@@ -75,7 +85,9 @@ def build_workbench_context(
     day_end = day_start + timedelta(days=1)
 
     application_ids = [row["id"] for row in rows]
-    job_ids = dict(session.execute(select(Application.id, Application.job_id).where(Application.id.in_(application_ids))).all())
+    details = select(Application.id, Application.job_id, Interview.id).outerjoin(
+        Interview, pending_feedback(now)).where(Application.id.in_(application_ids))
+    jobs_and_feedback = {key: (job, pending) for key, job, pending in session.execute(details)} if application_ids else {}
     offers = select(Offer).select_from(Application).join(Offer, Offer.id == latest_application_record_id(
         Offer, Offer.created_at.desc(), Offer.id.desc())).where(Application.id.in_(application_ids))
     scope = select(Application.id).join(Job).where(Job.recruitment_type == recruitment_type)
@@ -101,7 +113,7 @@ def build_workbench_context(
             if row["status"] not in statuses:
                 continue
             card = dict(row)
-            card["job_id"] = job_ids[row["id"]]
+            card["job_id"], pending_interview = jobs_and_feedback[row["id"]]
             card["stage"] = stage_key
             card["href"] = f"/candidates/{row['candidate_id']}?recruitment_type={row.get('recruitment_type', 'autumn')}&application_id={row['id']}"
             card["action"] = "查看资料"
@@ -137,9 +149,11 @@ def build_workbench_context(
                 card["action_href"] = f"/exams?recruitment_type={row.get('recruitment_type', 'autumn')}&application_id={row['id']}"
             elif stage_key == "interview":
                 card["tone"] = "info"
+                if pending_interview:
+                    card["status"], card["status_label"] = "feedback_pending", "待反馈"
                 if row.get("interview_id"):
                     card["action_href"] = f"/interviews?recruitment_type={row.get('recruitment_type', 'autumn')}#interview-{row['interview_id']}"
-                    card["action"] = "补充反馈" if row["status"] == "feedback_pending" else "查看面试"
+                    card["action"] = "补充反馈" if card["status"] == "feedback_pending" else "查看面试"
                 else:
                     card["action"] = "安排面试"
                 if row.get("interview_time"):
@@ -150,7 +164,7 @@ def build_workbench_context(
                     "interview_pending": "等待安排面试时段。", "scheduling": "正在协调面试时间。",
                     "interview_confirmed": "面试时间已确认。", "interviewed": "面试已结束，请查看记录。",
                     "feedback_pending": "等待面试官补充面试结论。", "next_round": "等待安排下一轮面试。",
-                }[row["status"]]
+                }[card["status"]]
             elif stage_key == "offer":
                 offer = latest_offers.get(row["id"])
                 if offer:
@@ -244,7 +258,7 @@ def build_workbench_context(
         "overdue_count": overdue_count,
         "reminders": [
             {"label": "待复核", "description": "查看资料与评估证据", "count": summary.get("pending_review", 0), "href": "/candidates", "icon": "file"},
-            {"label": "待反馈", "description": "补充面试结论", "count": summary.get("pending_feedback", 0), "href": "/interviews", "icon": "calendar"},
+            {"label": "待反馈", "description": "补充面试结论", "count": summary.get("pending_feedback", 0), "href": f"/interviews?pending_feedback=true&recruitment_type={recruitment_type}", "icon": "calendar"},
             {"label": "待审批", "description": "查看 Offer 方案", "count": pending_offers + summary.get("team_pending", 0), "href": "/offers", "icon": "audit"},
         ],
     }}

@@ -287,6 +287,11 @@
         <p>归档会把候选人移出当前列表和工作台，资料及历史流程保留，可在已归档列表恢复。</p>
       </form>
       <form method="post" action="/api/candidates/{{ candidate.id }}/delete" class="danger-zone">
+        {% if rejected_tasks %}
+        <p class="notice notice-warning">另有疑似重复的废弃导入，清除档案后仍会保留。未解析的文件仅按文件名和大小提示，请逐份核对后单独清除。
+          {% for id in rejected_tasks %}<a href="/import?rejected_id={{ id }}">查看任务 #{{ id }}</a> {% endfor %}
+        </p>
+        {% endif %}
         <div class="field"><label for="delete-confirm">清除个人资料、简历原件和导入记录</label><input class="input" id="delete-confirm" name="confirm" placeholder="输入 DELETE 确认"></div>
         <button class="button button-danger" type="submit" data-confirm="永久清除候选人的个人资料、投递和关联原件？审计仅留操作记录，备份按保留期清理。">永久清除个人资料</button>
       </form></details>

@@ -434,11 +434,12 @@ def reject_import_task(session: Session, task_id: int) -> ImportTask:
     return task
 
 
-def import_task_rows(session: Session, *, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+def import_task_rows(session: Session, *, limit: int = 50, offset: int = 0, rejected_id: int | None = None) -> list[dict[str, Any]]:
     tasks = session.scalars(
         select(ImportTask).options(
             selectinload(ImportTask.files).defer(ImportFile.raw_text), defer(ImportTask.jd_text)
-        ).order_by(ImportTask.created_at.desc(), ImportTask.id.desc()).offset(offset).limit(limit)
+        ).where((ImportTask.id == rejected_id) & (ImportTask.status == ImportTaskStatus.REJECTED) if rejected_id is not None else True)
+        .order_by(ImportTask.created_at.desc(), ImportTask.id.desc()).offset(offset).limit(limit)
     ).unique().all()
     return [serialize_import_task(task, include_detail=False) for task in tasks]
 

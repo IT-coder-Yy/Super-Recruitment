@@ -46,7 +46,8 @@ SESSION_SECRET = session_secret()
 from app.adapters.tencent_meeting import MeetingError, TencentMeetingAdapter
 from app.api.jobs import jobs_router
 from app.services import meetings
-from app.services.privacy import expire_purged_audits, finish_file_removals, purge_candidate, purge_orphan_import, queue_upload_removals
+from app.services.privacy import (expire_purged_audits, finish_file_removals, purge_candidate, purge_orphan_import,
+                                  queue_upload_removals, rejected_copies)
 from app.ai.service import AIService
 from app.ai.prompts import EVALUATION_VERSION
 from app.db import SessionLocal, get_db, init_db, session_scope
@@ -1060,6 +1061,7 @@ def candidate_detail(
         "candidate_detail.html",
         "candidate_detail",
         candidate=candidate,
+        rejected_tasks=rejected_copies(session, candidate),
         profile=profile,
         exam_receipt=exam_receipt,
         rows=rows,
@@ -1174,10 +1176,10 @@ def _purge_response(session: Session, filenames: set[str], redirect: str):
 
 @app.get("/import")
 def import_page(request: Request, job_id: int | None = None, page: int = Query(1, ge=1, le=2_147_483_647),
-                session: Session = Depends(get_db)):
+                rejected_id: int | None = None, session: Session = Depends(get_db)):
     if job_id is not None and session.get(Job, job_id) is None:
         raise HTTPException(404, "所选岗位不存在")
-    tasks = import_task_rows(session, limit=51, offset=(page - 1) * 50)
+    tasks = import_task_rows(session, limit=51, offset=(page - 1) * 50, rejected_id=rejected_id)
     return _render(
         request,
         session,
@@ -1637,7 +1639,7 @@ def parse_import_task_api(
 @app.post("/api/import/tasks/{task_id}/purge")
 def purge_legacy_import(task_id: int, confirm: str = Form(""), session: Session = Depends(get_db)):
     if confirm != "DELETE":
-        raise HTTPException(422, "请输入 DELETE 确认清除遗留导入")
+        raise HTTPException(422, "请输入 DELETE 确认清除导入任务")
     try:
         task = lock_record(session, ImportTask, task_id)
         filenames = purge_orphan_import(session, task)

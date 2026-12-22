@@ -103,10 +103,11 @@
                     <button class="button button-sm" type="button" data-import-action="parse" data-task-id="{{ task.id }}">开始解析</button>
                     {% endif %}
                     <button class="button button-sm" type="button" data-import-action="view" data-task-id="{{ task.id }}">查看预览</button>
-                    {% if task.status == 'confirmed' and not task.confirmed_application_id %}
+                    {% if task.status in ['confirmed', 'rejected'] and not task.confirmed_application_id %}
+                    {% set kind = '废弃导入' if task.status == 'rejected' else '遗留导入' %}
                     <form method="post" action="/api/import/tasks/{{ task.id }}/purge">
-                      <input class="input" name="confirm" aria-label="输入 DELETE 清除遗留导入" placeholder="输入 DELETE">
-                      <button class="button button-danger" type="submit" data-confirm="永久清除这次遗留导入的原件、解析结果和关联审计快照？">清除遗留导入</button>
+                      <input class="input" name="confirm" aria-label="输入 DELETE 清除{{ kind }}" placeholder="输入 DELETE" required>
+                      <button class="button button-danger" type="submit" data-confirm="永久清除{{ kind }} #{{ task.id }} 的原件、解析结果和关联审计快照？">清除{{ kind }}</button>
                     </form>{% endif %}
                   </div>
                 </td>
@@ -287,6 +288,7 @@ document.addEventListener("DOMContentLoaded", () => {
           {% else %}<small class="muted">AI 未启用，确认入库后可直接人工初筛。</small>{% endif %}
         ` : ""}
         ${task.status !== "confirmed" && task.status !== "rejected" ? `<button class="button button-danger" type="button" data-import-action="reject" data-task-id="${task.id}">废弃导入</button>` : ""}
+        ${task.status === "rejected" ? `<p>原件和预览将保留至手动清除。<a href="/import?rejected_id=${task.id}">核对并清除废弃导入</a></p>` : ""}
         ${task.candidate_id ? `<a class="button" href="/candidates/${task.candidate_id}?application_id=${task.confirmed_application_id}">查看候选人</a>` : ""}
       </section>
       <details class="technical-details">
@@ -416,7 +418,7 @@ document.addEventListener("DOMContentLoaded", () => {
         window.AdminUI?.showToast("已入库", data.message, "success");
         window.location.href = data.candidate_url;
       } else if (action === "reject") {
-        if (!confirm("废弃后不会写入候选人库，是否继续？")) return;
+        if (!confirm("废弃后不会入库，原件和预览将保留至手动清除。确认废弃？")) return;
         const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || "";
         const response = await fetch(`/api/import/tasks/${taskId}/reject`, { method: "POST", headers: { Accept: "application/json", "X-CSRF-Token": csrfToken } });
         const data = await response.json();
@@ -436,7 +438,8 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   document.getElementById("refreshImportTasks")?.addEventListener("click", () => window.location.reload());
-  const initialTaskId = new URLSearchParams(window.location.search).get('task_id');
+  const params = new URLSearchParams(window.location.search);
+  const initialTaskId = params.get('rejected_id') || params.get('task_id');
   const batchErrors = sessionStorage.getItem('importErrors');
   if (batchErrors) { window.AdminUI?.showToast('部分简历需要处理', batchErrors, 'error'); sessionStorage.removeItem('importErrors'); }
   if (initialTaskId && /^\d+$/.test(initialTaskId)) {

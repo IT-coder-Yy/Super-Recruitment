@@ -17,17 +17,47 @@ from tests.test_account_isolation import csrf, secure_env, upload
 from tests.test_privacy_review import legacy_delete
 
 
-def preview(client, headers, name="虚构新候选人", phone="13900009991"):
+def preview(client, headers, name="虚构新候选人", phone="13900009991", *, parse=True):
     content = f"姓名：{name}\n手机号：{phone}\n邮箱：test@example.test"
     response = client.post("/api/import/files", headers=headers,
         data={"job_title": "测试岗位", "jd_text": "Python", "recruitment_type": "autumn"},
         files={"files": ("resume.txt", content.encode(), "text/plain")})
-    tid = response.json()["task"]["id"]
-    return client.post(f"/api/import/tasks/{tid}/parse", headers=headers).json()["task"]
+    task = response.json()["task"]
+    return client.post(f"/api/import/tasks/{task['id']}/parse", headers=headers).json()["task"] if parse else task
 
 
 def remove(client, headers, path):
     return client.post("/api/" + path, headers=headers, data={"confirm": "DELETE"})
+
+
+def test_rejected_copy_requires_separate_confirmation(secure_env):
+    a, b, ha, hb, factory, _ = secure_env
+    first = preview(a, ha)
+    record = a.post(f"/api/import/tasks/{first['id']}/confirm", headers=ha,
+                    data={"version": first["preview"]["revision"]}).json()
+    other, unrelated = preview(a, ha), preview(a, ha, phone="13900009992")
+    path = f"import/tasks/{other['id']}"
+    assert remove(a, ha, path + "/purge").status_code == 409
+    unparsed = preview(a, ha, parse=False)
+    for item in (other, unrelated, unparsed):
+        assert a.post(f"/api/import/tasks/{item['id']}/reject", headers=ha).status_code == 200
+    cid = record["candidate_id"]
+    assert a.get(f"/candidates/{cid}").context["rejected_tasks"] == [other["id"], unparsed["id"]]
+    assert f"/api/{path}/purge" in a.get(f"/import?rejected_id={other['id']}").text
+    assert len(a.get(f"/import?task_id={first['id']}").context["import_tasks"]) == 4
+    assert remove(a, ha, f"candidates/{cid}/delete").status_code == 200
+    with factory() as db:
+        file = Path(db.get(ImportTask, other["id"]).files[0].file_path)
+        assert file.is_file()
+    assert remove(b, hb, path + "/purge").status_code == 403
+    assert a.post(f"/api/{path}/purge", headers=ha).status_code == 422
+    assert remove(a, ha, path + "/purge").status_code == 200
+    assert not file.exists() and a.get(f"/api/{path}").status_code == 404
+    assert a.get(f"/api/import/tasks/{unrelated['id']}").status_code == 200
+    assert remove(a, ha, f"import/tasks/{unparsed['id']}/purge").status_code == 200
+    with factory() as db:
+        events = db.scalars(select(AuditLog).filter_by(entity_type="import_task", entity_id=other["id"])).all()
+        assert events and all(e.purged_at and not e.after_data and not e.before_data for e in events)
 
 
 def test_pre_upgrade_forms_require_refresh_without_logging_out(request, monkeypatch):

@@ -47,6 +47,7 @@ from app.services.workflow import (
 
 
 OFFER_TEMPLATE_VERSION = "testin-offer-2026-06"
+OFFER_REAPPROVAL_STATUSES = (OfferStatus.PENDING_APPROVAL, OfferStatus.APPROVED, OfferStatus.SENT)
 
 
 def submit_interview_feedback(
@@ -192,7 +193,7 @@ def revoke_offer_recipient(session: Session, offer: Offer) -> None:
     before = {"status": offer.status.value, "version": (offer.terms or {}).get("revision", 0),
               "sent_at": offer.sent_at.isoformat() if offer.sent_at else None}
     offer.candidate_token = None
-    if offer.status in {OfferStatus.PENDING_APPROVAL, OfferStatus.APPROVED, OfferStatus.SENT}:
+    if offer.status in OFFER_REAPPROVAL_STATUSES:
         if offer.status == OfferStatus.SENT and offer.application.status == ApplicationStatus.OFFER_SENT:
             transition_application(session, offer.application_id, ApplicationStatus.OFFER_PENDING, actor="HR",
                                    is_human_action=True, reason="收件人已变更，撤销原 Offer 链接并重新审批")

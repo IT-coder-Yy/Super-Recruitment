@@ -99,6 +99,7 @@ from app.services.imports import (
     build_rule_parse,
 )
 from app.services.offers import (
+    OFFER_REAPPROVAL_STATUSES,
     authorize_handover_resend,
     approve_offer,
     beijing_time,
@@ -1074,7 +1075,7 @@ def supplement_candidate_api(
                 message += "。原待预约链接已作废，请核对新收件人后再发邀请"
             offers = session.scalars(select(Offer).join(Offer.application).where(
                 Application.candidate_id == candidate.id, or_(Offer.candidate_token.is_not(None),
-                    Offer.status.in_([OfferStatus.PENDING_APPROVAL, OfferStatus.APPROVED, OfferStatus.SENT])))).all()
+                    Offer.status.in_(OFFER_REAPPROVAL_STATUSES)))).all()
             for offer in offers:
                 revoke_offer_recipient(session, offer)
             if offers:

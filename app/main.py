@@ -9,7 +9,6 @@ import secrets
 import re
 import time
 from typing import Annotated, Any, Literal
-from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.exception_handlers import http_exception_handler
@@ -36,6 +35,7 @@ from app.config import (
     save_smtp_settings,
     smtp_settings,
     user_smtp_file,
+    local_link,
     public_url,
 )
 
@@ -115,7 +115,7 @@ from app.services.offers import (
     offer_reply_status,
     save_offer_terms,
     return_offer,
-    revoke_offer_recipient,
+    revoke_offer_link,
     missing_offer_terms,
     create_offer,
     notify_internal,
@@ -179,7 +179,7 @@ app.mount("/static", StaticFiles(directory=ROOT_DIR / "app" / "static"), name="s
 templates = Jinja2Templates(directory=ROOT_DIR / "app" / "templates")
 templates.env.filters["appointment_time"] = appointment_time
 templates.env.filters["beijing_time"] = beijing_time
-templates.env.tests["local_link"] = lambda url: urlsplit(url).hostname in {"localhost", "127.0.0.1", "::1"}
+templates.env.tests["local_link"] = local_link
 
 PUBLIC_EXACT_PATHS = {"/health", "/login", "/register", "/favicon.ico"}
 PUBLIC_PATH_PREFIXES = ("/static/", "/schedule/", "/offer/")
@@ -741,6 +741,14 @@ def _dashboard_data(session: Session, recruitment_type: str = "all", *, breakdow
     return result
 
 
+def _preview_link(path: str) -> str | None:
+    """配置不完整时，后台仍可核对历史记录，不能复制无效链接。"""
+    try:
+        return public_url(path)
+    except ValueError:
+        return None
+
+
 def _offer_detail(session: Session, offer: Offer | None) -> dict[str, Any] | None:
     if offer is None:
         return None
@@ -772,7 +780,7 @@ def _offer_detail(session: Session, offer: Offer | None) -> dict[str, Any] | Non
             Offer.application_id == offer.application_id, Offer.id > offer.id)) if expired else None,
         "can_record_signature": offer.status == OfferStatus.ACCEPTED and offer.application.status in {
             ApplicationStatus.ONBOARDING, ApplicationStatus.JOINED},
-        "reply_url": public_url(f"/offer/{offer.candidate_token}") if offer.candidate_token and offer_reply_status(session, offer) == OfferStatus.SENT else None,
+        "reply_url": _preview_link(f"/offer/{offer.candidate_token}") if offer.candidate_token and offer_reply_status(session, offer) == OfferStatus.SENT else None,
         "approval_summary": approval_summary,
         "email_draft": offer.content,
         "notifications": notifications,
@@ -1103,7 +1111,7 @@ def supplement_candidate_api(
                 Application.candidate_id == candidate.id, or_(Offer.candidate_token.is_not(None),
                     Offer.status.in_(OFFER_REAPPROVAL_STATUSES)))).all()
             for offer in offers:
-                revoke_offer_recipient(session, offer)
+                revoke_offer_link(session, offer, recipient_changed=True)
             if offers:
                 message += "。原 Offer 链接已撤销，待答复的 Offer 需重新提交审批"
         session.commit()
@@ -1211,7 +1219,7 @@ def interviews_page(request: Request, only_pending: bool = Query(False, alias="p
         query = query.join(Interview.application).where(pending_feedback(now))
     interviews = session.scalars(query.order_by(desc(Interview.created_at))).all()
     booking_urls = {
-        item.id: public_url(f"/schedule/{item.booking_token}")
+        item.id: _preview_link(f"/schedule/{item.booking_token}")
         for item in interviews
         if item.booking_token
     }
@@ -1936,12 +1944,17 @@ def schedule_application(
         if saved_slot.status == InterviewSlotStatus.RELEASED:
             saved_slot.status = InterviewSlotStatus.AVAILABLE
     interview.status = InterviewStatus.INVITED
+    try:
+        booking_url = public_url(f"/schedule/{token}")
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(409, str(exc)) from exc
     session.commit()
     session.expire(interview, ["slots"])
     return {
         "ok": True,
         "interview_id": interview.id,
-        "booking_url": public_url(f"/schedule/{token}"),
+        "booking_url": booking_url,
         "redirect": f"/interviews?recruitment_type={application.job.recruitment_type}#interview-{interview.id}",
         "slots": [
             {
@@ -2054,8 +2067,8 @@ def send_interview_invite_api(
         Notification.target_type == "interview", Notification.target_id == interview.id,
         Notification.channel == "email", Notification.status != NotificationStatus.MOCKED,
     )
-    booking_url = public_url(f"/schedule/{token}")
     try:
+        booking_url = public_url(f"/schedule/{token}")
         booking = interview.meeting_request or {}
         if booking.get("mode") == "onsite":
             instructions = f"面试地点：{booking['location']}。"
@@ -2233,12 +2246,30 @@ def send_offer_api(
         if not notification:
             raise ValueError("本版 Offer 已结束，未发送邮件，请刷新后核对")
         session.commit()
+        url = public_url(f"/offer/{offer.candidate_token}")
+        if notification.status == NotificationStatus.SENT and url not in notification.content:
+            raise ValueError("原邮件使用了其他访问地址，未重复发送。请撤销原链接并重新审批后补发")
         return {**notification_result(notification),
                 "offer_id": offer.id, "status": offer.status.value, "candidate_email": offer.candidate_email,
-                "offer_url": public_url(f"/offer/{offer.candidate_token}")}
+                "offer_url": url}
     except ValueError as exc:
         session.rollback()
         raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/offers/{offer_id}/revoke")
+def revoke_sent_offer(offer_id: int, version: int = Form(...), session: Session = Depends(get_db)):
+    try:
+        offer = lock_record(session, Offer, offer_id)
+        if (offer.status != OfferStatus.SENT or offer.application.status != ApplicationStatus.OFFER_SENT
+                or offer_expired(offer) or (offer.terms or {}).get("revision") != version):
+            raise ValueError("仅能撤销当前版本已发出且等待答复的链接，请刷新后核对")
+        revoke_offer_link(session, offer, recipient_changed=False)
+        session.commit()
+        return {"ok": True, "message": "原链接已撤销，请核对访问地址并重新提交条款审批"}
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(409, str(exc)) from exc
 
 
 @app.get("/api/offers")

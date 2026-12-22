@@ -205,7 +205,7 @@ def offer_snapshot(offer: Offer) -> dict:
             "candidate_name": offer.candidate_name, "candidate_email": offer.candidate_email, "content": offer.content}
 
 
-def revoke_offer_recipient(session: Session, offer: Offer) -> None:
+def revoke_offer_link(session: Session, offer: Offer, *, recipient_changed: bool) -> None:
     """保留原审批和邮件记录。已答复的只撤销访问，未答复的退回草稿。"""
     before = {"status": offer.status.value, "version": (offer.terms or {}).get("revision", 0),
               "sent_at": offer.sent_at.isoformat() if offer.sent_at else None}
@@ -214,10 +214,12 @@ def revoke_offer_recipient(session: Session, offer: Offer) -> None:
     offer.candidate_token = None
     if offer.status in OFFER_REAPPROVAL_STATUSES:
         if offer.status == OfferStatus.SENT and offer.application.status == ApplicationStatus.OFFER_SENT:
+            reason = "收件人已变更" if recipient_changed else "更正候选人访问地址"
             transition_application(session, offer.application_id, ApplicationStatus.OFFER_PENDING, actor="HR",
-                                   is_human_action=True, reason="收件人已变更，撤销原 Offer 链接并重新审批")
+                                   is_human_action=True, reason=reason + "，撤销原 Offer 链接并重新审批")
         offer.status, offer.sent_at = OfferStatus.DRAFT, None
-    write_audit_log(session, actor="HR", action="offer.recipient_changed", entity_type="offer", entity_id=offer.id,
+    action = "offer.recipient_changed" if recipient_changed else "offer.link_revoked"
+    write_audit_log(session, actor="HR", action=action, entity_type="offer", entity_id=offer.id,
                     before_data=before, after_data={"status": offer.status.value})
 
 
@@ -246,7 +248,7 @@ def missing_offer_terms(offer: Offer) -> list[str]:
 def save_offer_terms(session: Session, offer_id: int, values: dict, *, version: int) -> Offer:
     offer = lock_record(session, Offer, offer_id)
     if offer.status == OfferStatus.SENT and not offer.recipient_matches:
-        revoke_offer_recipient(session, offer)  # 升级前已改过档案的发放记录
+        revoke_offer_link(session, offer, recipient_changed=True)  # 升级前已改过档案的发放记录
     if offer.status not in {OfferStatus.DRAFT, OfferStatus.PENDING_APPROVAL, OfferStatus.APPROVED} or expired_delivery(session, offer):
         raise ValueError("已发放或已结束的 Offer 条款不可修改")
     current = int((offer.terms or {}).get("revision", 0))

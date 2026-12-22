@@ -148,6 +148,12 @@
         {% if offer_detail.pending_terms %}<p class="notice notice-warning">缺失条款：{{ offer_detail.pending_terms|join("、") }}</p>{% endif %}
         <div class="button-row">
           <form method="post" action="/api/offers/{{ selected_offer.id }}/generate-draft"><button class="button" type="submit">生成邮件草稿 / 审批摘要</button></form>
+          {% if selected_status == 'sent' and selected_offer.application.status.value == 'offer_sent' %}
+          <form method="post" action="/api/offers/{{ selected_offer.id }}/revoke">
+            <input type="hidden" name="version" value="{{ selected_offer.terms.revision }}">
+            <button class="button" type="submit" data-confirm="邮件中的访问地址有误？撤销后旧链接立即失效，须核对地址并重新审批才能补发。">撤销链接并退回草稿</button>
+          </form>
+          {% endif %}
           {% if self_review and selected_status == 'pending_approval' %}<form method="post" action="/api/offers/{{ selected_offer.id }}/approve"><input type="hidden" name="version" value="{{ (selected_offer.terms or {}).get('revision',0) }}"><button class="button" type="submit">审批通过</button></form>{% endif %}
           {% if selected_status == 'approved' %}
           {{ send_form(selected_offer, '邮件发送 Offer') }}

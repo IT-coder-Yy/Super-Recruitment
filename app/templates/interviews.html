@@ -112,6 +112,8 @@
       </div>
       <p class="card-subtitle">生成链接不会自动发信。请复制链接或发送预约邮件，候选人确认后系统会{{ '登记线下面试' if onsite else '创建腾讯会议' }}并开放反馈入口。</p>
     </div>
+    {% elif interview.booking_token and not booking_url %}
+    <p class="notice notice-warning">请联系管理员设置候选人可访问的 APP_PUBLIC_BASE_URL，再发送预约链接。</p>
     {% elif interview.status.value not in ['confirmed', 'completed', 'cancelled'] and interview.meeting_status not in ['real_creating','real_unknown','real_failed'] %}
     <div class="inline-form"><p class="card-subtitle">请先在候选人详情中点击“生成面试时段”，生成后这里会展示候选人预约链接。</p></div>
     {% endif %}

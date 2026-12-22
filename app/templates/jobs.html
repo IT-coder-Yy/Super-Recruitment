@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}岗位管理{% endblock %}
 {% block page_title %}岗位管理{% endblock %}
-{% block page_subtitle %}维护岗位要求和负责人，按岗位导入简历、查看投递{% endblock %}
+{% block page_subtitle %}维护岗位要求和联系人，按岗位导入简历、查看投递{% endblock %}
 {% block topbar_actions %}
   {% if job %}<a class="button button-primary" href="/import?job_id={{ job.id }}&amp;recruitment_type={{ job.recruitment_type }}">为此岗位导入简历</a>{% endif %}
 {% endblock %}
@@ -16,7 +16,7 @@
       {% for item, total, visible in rows %}
       <a class="review-item{% if item == job %} is-active{% endif %}" href="/jobs?job_id={{ item.id }}&amp;recruitment_type={{ recruitment_type }}"{% if item == job %} aria-current="page"{% endif %}>
         <strong>#{{ item.id }} {{ item.title }}</strong>
-        <p>{{ recruitment_types[item.recruitment_type] }} · {{ item.owner or '未分配' }} · {{ visible }} 份投递{% if total > visible %}，另有 {{ total - visible }} 份已归档{% endif %}</p>
+        <p>{{ recruitment_types[item.recruitment_type] }} · 经办人 {{ current_user.username }} · {{ visible }} 份投递{% if total > visible %}，另有 {{ total - visible }} 份已归档{% endif %}</p>
       </a>
       {% else %}
       <div class="empty-state"><h3>暂无岗位</h3><p>创建岗位后，导入简历时可以直接选用。</p></div>
@@ -48,7 +48,7 @@
           </label>
           {% if total %}<input type="hidden" name="recruitment_type" value="{{ job.recruitment_type }}">{% endif %}
           <label class="field">所属部门（可选）<input class="input" name="department" value="{{ (job.department or '') if job else '' }}" maxlength="120"></label>
-          <label class="field">负责人<input class="input" name="owner" value="{{ (job.owner or '') if job else current_user.username }}" maxlength="120"></label>
+          <label class="field">岗位联系人<input class="input" name="owner" value="{{ (job.owner or '') if job else current_user.username }}" maxlength="120"><small class="muted">仅作备注，不会分派投递。经办账号为 {{ current_user.username }}。</small></label>
         </div>
         <label class="field">岗位职责与要求（JD{% if current %} · 第 {{ current.version_number }} 版{% endif %}）
           <textarea class="textarea" name="jd_raw" rows="8" maxlength="10000" required placeholder="填写工作内容、必备技能与加分项">{{ current.jd_raw if current else '' }}</textarea>

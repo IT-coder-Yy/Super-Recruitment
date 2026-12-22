@@ -9,11 +9,11 @@ from app.config import ensure_runtime_dirs, reload_env
 ensure_runtime_dirs()
 reload_env()
 
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import case, delete, insert, select, update
 from sqlalchemy.orm import load_only
 from app.db import Base, SessionLocal, engine, init_db
 from app.migrations import backup_database
-from app.models import AuditLog, LoginSession, Notification, NotificationStatus, User
+from app.models import Application, AuditLog, FollowUpTask, Job, LoginSession, Notification, NotificationStatus, OnboardingTask, User
 from app.ownership import account_scope
 from app.services.auth import hash_password, normalize_username
 
@@ -67,6 +67,12 @@ def assign_data(session, target: User, *, source: User | None = None,
             continue
         condition = table.c.owner_user_id == source.id if source else table.c.owner_user_id.is_(None)
         values = {"owner_user_id": target.id}
+        if table is Application.__table__:
+            values["owner"] = target.username
+        elif table in (FollowUpTask.__table__, OnboardingTask.__table__):
+            values["owner"] = case((table.c.status == "open", target.username), else_=table.c.owner)
+        elif source and table is Job.__table__:
+            values["owner"] = case((table.c.owner == source.username, target.username), else_=table.c.owner)
         if not source and table is AuditLog.__table__:
             values["purged_at"] = None
         if "updated_at" in table.c:

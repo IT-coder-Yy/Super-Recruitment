@@ -1,5 +1,8 @@
 """候选人筛选、归档和账号交接使用相同的实际经办范围。"""
 import csv
+import sqlite3
+from contextlib import closing
+from datetime import timedelta
 from html import unescape
 from io import BytesIO, StringIO
 import re
@@ -7,11 +10,24 @@ import re
 from openpyxl import load_workbook
 from sqlalchemy import select
 
+from app.accounts import assign_data
+from app.db import init_db
 from app.models import (Application, AuditLog, Candidate, ExportRun, FollowUpStatus, FollowUpTask,
                         Job, JobVersion, OnboardingStatus, OnboardingTask, User, utc_now)
 from app.ownership import account_scope
+from app.services.periodic import run_account_followups
 from tests.test_account_isolation import secure_env
 from tests.test_demo_contracts import post, ready_offer
+
+
+def import_for_job(client, headers, job_id, *, name="虚构甲", phone="13900000001"):
+    raw = f"姓名：{name}\n手机号：{phone}\n邮箱：{phone}@example.test"
+    task = client.post("/api/import/files", headers=headers, data={"job_id": job_id},
+                       files={"files": ("cv.txt", raw.encode())}).json()["task"]
+    path = f"/api/import/tasks/{task['id']}"
+    parsed = post(client, headers, path + "/parse")["task"]
+    return {**post(client, headers, path + "/confirm", version=parsed["preview"]["revision"]),
+            "task_id": task["id"], "contact": parsed["owner"]}
 
 
 def test_exports_follow_all_filtered_pages_and_archive(secure_env):
@@ -48,3 +64,71 @@ def test_exports_follow_all_filtered_pages_and_archive(secure_env):
     post(client, headers, archive, archived=False)
     assert "甲+丁" in client.get("/evaluations").text
     assert client.get("/api/dashboard/summary").json()["pending_review"] == 5
+
+
+def test_job_contact_is_not_an_assignment_and_handover_keeps_history(secure_env, monkeypatch):
+    a, b, ha, _, factory, (aid, bid) = secure_env
+    monkeypatch.setattr("app.services.offers.send_wecom_notification", lambda _: {"ok": True})
+    jid = post(a, ha, "/api/jobs", title="开发", jd_raw="熟悉 Python", recruitment_type="autumn", owner="owner-b")["job_id"]
+    assert "不会分派" in a.get(f"/jobs?job_id={jid}").text and "不会分派" in a.get("/import").text
+    assert import_for_job(a, ha, jid)["contact"] == "owner-b"
+    assert a.get("/api/candidates").json()[0]["owner"] == "owner-a"
+    assert b.get("/api/candidates").json() == [] and b.get(f"/jobs?job_id={jid}").status_code == 403
+    now = utc_now()
+    run_account_followups(factory, now=now + timedelta(hours=5))
+    with account_scope(aid), factory() as db:
+        offer, _ = ready_offer(db)
+        for status in (OnboardingStatus.OPEN, OnboardingStatus.DONE):
+            db.add(OnboardingTask(application_id=offer.application_id, offer_id=offer.id,
+                                  title="准备工位", status=status, owner="owner-a"))
+        db.commit()
+    with factory.begin() as db:
+        assign_data(db, db.get(User, bid), source=db.get(User, aid))
+    run_account_followups(factory, now=now + timedelta(hours=54))
+    assert not a.get("/api/candidates").json()
+    assert [row["owner"] for row in b.get("/api/candidates").json()] == ["owner-b"] * 2
+    exported = b.get("/api/exports/recruitment.csv").content.decode("utf-8-sig")
+    assert [row["负责人"] for row in csv.DictReader(StringIO(exported))] == ["owner-b"] * 2
+    with factory() as db:
+        assert dict(db.execute(select(OnboardingTask.status, OnboardingTask.owner)).all()) == {
+            OnboardingStatus.OPEN: "owner-b", OnboardingStatus.DONE: "owner-a"}
+        tasks = db.scalars(select(FollowUpTask).where(FollowUpTask.status == FollowUpStatus.OPEN)).all()
+        assert len(tasks) >= 2 and {(t.owner_user_id, t.owner) for t in tasks} == {(bid, "owner-b")}
+        assert db.scalar(select(AuditLog.actor).where(AuditLog.action == "job.created",
+                         AuditLog.entity_id == jid)) == f"{aid}:owner-a"
+
+
+def test_upgrade_repairs_only_current_handlers_once(secure_env, tmp_path):
+    client, _, _, _, factory, (aid, _) = secure_env
+    with account_scope(aid), factory() as db:
+        offer, _ = ready_offer(db)
+        record = db.get(Application, offer.application_id)
+        record.owner, record.job.owner = "旧经办", "岗位联系人"
+        for status in (OnboardingStatus.OPEN, OnboardingStatus.DONE):
+            db.add(OnboardingTask(application_id=record.id, offer_id=offer.id,
+                                  title="准备工位", status=status, owner="旧经办"))
+        for status in (FollowUpStatus.OPEN, FollowUpStatus.RESOLVED):
+            db.add(FollowUpTask(target_type="application", target_id=record.id, rule_code="test",
+                                window_key=status.value, status=status, owner="旧经办"))
+        db.commit()
+        engine, updated = db.get_bind(), record.updated_at
+    with factory.begin() as db:
+        db.add(FollowUpTask(target_type="application", target_id=record.id, rule_code="legacy",
+                            window_key="legacy", owner="未认领"))
+        db.connection().exec_driver_sql("DELETE FROM app_schema_versions WHERE version=13")
+        actors = db.execute(select(AuditLog.id, AuditLog.actor).order_by(AuditLog.id)).all()
+    init_db(engine)
+    init_db(engine)
+    with factory() as db:
+        assert db.connection().exec_driver_sql("SELECT max(version) FROM app_schema_versions").scalar() == 13
+        assert db.get(Application, record.id).updated_at == updated.replace(tzinfo=None)
+        assert db.get(Job, record.job_id).owner == "岗位联系人"
+        assert db.scalars(select(FollowUpTask.owner).order_by(FollowUpTask.id)).all() == ["owner-a", "旧经办", "未认领"]
+        assert db.scalars(select(OnboardingTask.owner).order_by(OnboardingTask.id)).all() == ["owner-a", "旧经办"]
+        assert db.execute(select(AuditLog.id, AuditLog.actor).order_by(AuditLog.id)).all() == actors
+    assert client.get("/api/candidates?q=owner-a").json()[0]["owner"] == "owner-a"
+    assert "owner-a" in client.get("/api/exports/recruitment.csv").content.decode("utf-8-sig")
+    backup, = (tmp_path / "backups").glob("*.db")
+    with closing(sqlite3.connect(backup)) as original:
+        assert original.execute("SELECT max(version) FROM app_schema_versions").fetchone() == (12,)
+        assert original.execute("SELECT owner FROM applications").fetchone() == ("旧经办",)

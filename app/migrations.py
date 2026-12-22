@@ -231,7 +231,7 @@ def prepare_upgrade(engine: Engine) -> Path | None:
     backup = None
     with engine.connect() as connection:
         version_pending = ("app_schema_versions" not in tables or
-                           connection.scalar(text("SELECT COUNT(*) FROM app_schema_versions WHERE version BETWEEN 1 AND 12")) != 12)
+                           connection.scalar(text("SELECT COUNT(*) FROM app_schema_versions WHERE version BETWEEN 1 AND 13")) != 13)
     if (pending or version_pending) and engine.dialect.name == "sqlite" and engine.url.database not in (None, ":memory:"):
         backup = backup_database(engine)
     with engine.begin() as connection:
@@ -543,6 +543,17 @@ def finish_upgrade(engine: Engine) -> list[dict]:
                 offers.c.status == "pending_approval", offers.c.candidate_token.is_(None),
                 or_(offers.c.terms.is_(None), offers.c.terms == JSON.NULL)).values(status="draft"))
             connection.execute(text("INSERT INTO app_schema_versions(version) VALUES (12)"))
+        if engine.dialect.name == "sqlite" and not connection.scalar(text("SELECT 1 FROM app_schema_versions WHERE version=13")):
+            # 旧版投递和提醒沿用了岗位联系人，或交接前的经办人。已结任务保留原记录。
+            users = Base.metadata.tables["users"]
+            for name in ("applications", "follow_up_tasks", "onboarding_tasks"):
+                table = Base.metadata.tables[name]
+                correction = table.update().where(table.c.owner_user_id == users.c.id,
+                                                  table.c.owner.is_distinct_from(users.c.username))
+                if name != "applications":
+                    correction = correction.where(table.c.status == "open")
+                connection.execute(correction.values(owner=users.c.username, updated_at=table.c.updated_at))
+            connection.execute(text("INSERT INTO app_schema_versions(version) VALUES (13)"))
         if engine.dialect.name == "sqlite" and connection.exec_driver_sql("PRAGMA foreign_key_check").fetchone():
             raise ValueError("迁移后的外键检查未通过，请保留失败副本并从备份恢复")
     return duplicates

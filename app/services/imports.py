@@ -21,6 +21,7 @@ from app.models import (
     ParseRunStatus,
     ResumeParseRun,
     Job,
+    User,
     utc_now,
 )
 from app.schemas import ApplicationCreate, CandidateCreate, CandidateSourceCreate, JobCreate
@@ -358,7 +359,7 @@ def confirm_import_task(
             job_version_id=job_version.id,
             source_id=source.id,
             channel=task.channel or "本地上传",
-            owner=task.owner or "HR",
+            owner=session.get(User, task.owner_user_id).username if task.owner_user_id else task.owner or "HR",
             applied_at=utc_now(),
             extra_data={
                 "import_task_id": task.id,

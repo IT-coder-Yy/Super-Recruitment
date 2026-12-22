@@ -30,8 +30,9 @@
               <input class="input" id="jobTitle" name="job_title" maxlength="200" required placeholder="例如：AI 应用开发实习生">
             </div>
             <div class="field">
-              <label for="owner">负责人</label>
-              <input class="input" id="owner" name="owner" value="HR">
+              <label for="owner">岗位联系人</label>
+              <input class="input" id="owner" name="owner" value="{{ current_user.username }}">
+              <small class="muted">仅作备注，不会分派投递。经办账号为 {{ current_user.username }}。</small>
             </div>
           </div>
           <details class="workflow-inline-details"><summary>补充岗位 JD（可选）</summary><div class="field">

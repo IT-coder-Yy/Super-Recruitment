@@ -7,7 +7,7 @@ from uuid import uuid4
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.adapters.tencent_meeting import MeetingError, MeetingQuotaError, TencentMeetingAdapter, verified_meeting
+from app.adapters.tencent_meeting import CLOSED_STATES, MeetingError, MeetingQuotaError, TencentMeetingAdapter, verified_meeting
 from app.config import session_secret
 from app.models import (Application, ApplicationStatus, Candidate, Interview, InterviewSlot, InterviewSlotStatus,
                         InterviewStatus, Notification, NotificationStatus)
@@ -246,13 +246,16 @@ def reconcile_booking(session: Session, interview_id: int, *, meeting_code: str 
     interview = lock_record(session, Interview, interview_id)
     if interview.meeting_status in CHANGE_PENDING:
         return reconcile_change(session, interview)
-    if interview.meeting_status == "real_created":
+    closing = interview.status == InterviewStatus.COMPLETED and interview.meeting_status == "real_created"
+    if interview.meeting_status in {"real_created", "real_closed"} and not closing:
         return interview
-    if interview.meeting_status not in PENDING or not interview.meeting_request:
+    if closing and not interview.meeting_id:
+        raise ValueError("缺少原会议 ID，无法核实结案")
+    if (not closing and interview.meeting_status not in PENDING) or not interview.meeting_request:
         raise ValueError("只有待核实的建会记录可以查询恢复")
     snapshot = dict(interview.meeting_request)
     adapter = TencentMeetingAdapter()
-    if adapter.account_fingerprint != snapshot["account_fingerprint"]:
+    if adapter.account_fingerprint != snapshot.get("account_fingerprint"):
         raise ValueError("会议账号配置已变化，请恢复原配置后核实")
     meeting_id = interview.meeting_id
     if not meeting_id and not meeting_code:
@@ -261,11 +264,24 @@ def reconcile_booking(session: Session, interview_id: int, *, meeting_code: str 
     session.commit()
     try:
         result = adapter.get_meeting(meeting_id=meeting_id, meeting_code=meeting_code)
+        if closing and (str(result.get("meeting_id")) != meeting_id or result.get("status") not in CLOSED_STATES):
+            raise MeetingError("尚未确认本次会议已结束")
     except Exception as exc:
         interview = lock_record(session, Interview, interview_id)
         _audit(session, interview, "query_failed", error_type=type(exc).__name__)
         session.commit()
+        if closing:
+            raise MeetingError("未核实本次会议已结束，继续保留资料，请在腾讯会议核实后重试") from None
         raise MeetingError("查询未确认已有会议，保留占用；请核实，不会自动重建") from None
+    if closing:
+        interview = lock_record(session, Interview, interview_id)
+        if (interview.meeting_status != "real_created" or interview.status != InterviewStatus.COMPLETED
+                or interview.meeting_id != meeting_id or interview.meeting_request != snapshot):
+            raise ValueError("会议记录已变化，请刷新后重新核实")
+        interview.meeting_status = "real_closed"
+        _audit(session, interview, "closed", meeting_id=meeting_id, status=result["status"])
+        session.commit()
+        return interview
     return _accept_result(session, interview_id, snapshot, result)
 
 

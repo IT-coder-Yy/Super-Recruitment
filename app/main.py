@@ -1157,7 +1157,7 @@ def _delete_candidate(
         raise HTTPException(422, "请输入 DELETE 确认删除")
     if any(i.meeting_status in meetings.PENDING or i.meeting_status == "real_created"
            for a in candidate.applications for i in a.interviews):
-        raise HTTPException(409, "候选人存在真实会议或待核实建会记录，请先保留资料并处理会议")
+        raise HTTPException(409, "请先在面试排期核实会议。已完成的线上面试需核实腾讯会议已结束并结案")
     try:
         filenames = purge_candidate(session, candidate)
     except ValueError as exc:

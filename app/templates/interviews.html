@@ -62,6 +62,14 @@
       </form>
     </div></details>
     {% endif %}
+    {% if not onsite and interview.status.value == 'completed' %}
+    <form method="post" action="/api/interviews/{{ interview.id }}/meeting/reconcile">
+      <button class="button" type="submit">核实腾讯会议已结束并结案</button>
+      <p class="card-subtitle">只查询原会议，确认结束后才能清除候选人资料。结案不会删除档案。</p>
+    </form>
+    {% endif %}
+    {% elif interview.meeting_status == 'real_closed' %}
+    <p class="notice" role="status">已核实腾讯会议结束，已结案。</p>
     {% elif interview.meeting_status in ['real_updating','real_update_unknown','real_cancelling','real_cancel_unknown'] %}
     <div class="inline-form"><p class="notice notice-warning" role="status">会议{{ '改期' if interview.meeting_request.change.action == 'update' else '取消' }}处理中或结果待核实。已保留相关时段，请先查询；不会重复提交变更。</p>
       {% if interview.meeting_request.change.action == 'update' %}<p>拟改为：{{ interview.meeting_request.change.start_time }} — {{ interview.meeting_request.change.end_time }}（北京时间）</p>{% endif %}

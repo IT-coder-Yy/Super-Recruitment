@@ -6,7 +6,7 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from app.models import Interview, InterviewStatus, ApplicationStatus, Notification
+from app.models import AuditLog, Interview, InterviewStatus, ApplicationStatus, Notification
 from app.services import meetings
 from app.services.periodic import recover_inflight
 from app.workbench import appointment_time
@@ -40,6 +40,36 @@ def updated(snapshot, data):
 def ack_cancel(body=''):
     return httpx.Response(200, json={'jsonrpc': '2.0', 'id': 1, 'result': {'content': [
         {'type': 'text', 'text': json.dumps({'status_code': 200, 'body': body})}]}})
+
+
+def test_completed_interview_needs_verified_closure_before_purge(env, wire):
+    client, headers, factory = env
+    calls, responses = wire
+    record, ident, snapshot, _ = prepared(env)
+    with factory.begin() as db:
+        row = db.get(Interview, ident)
+        row.confirmed_start_at -= timedelta(days=10)
+        row.confirmed_end_at -= timedelta(days=10)
+    feedback = client.post(f"/api/interviews/{ident}/feedback", headers=headers,
+                           data={"result": "不通过", "next_action": "reject", "comment": "岗位不符",
+                                 "actual_end_at": "", "actual_reason": ""})
+    assert feedback.status_code == 200 and "核实腾讯会议已结束并结案" in client.get("/interviews").text
+    path = f"/api/candidates/{record.candidate_id}/delete"
+    assert client.post(path, headers=headers, data={"confirm": "DELETE"}).status_code == 409
+    for result in (httpx.ReadTimeout("timeout"), httpx.Response(200, json=reply(snapshot, status="MEETING_STATE_STARTED")),
+                   httpx.Response(200, json=reply(snapshot, status="MEETING_STATE_NULL")),
+                   httpx.Response(200, json=reply(snapshot, status="MEETING_STATE_ENDED", meeting_id="987654321"))):
+        responses.append(result)
+        assert query(env, ident).status_code == 503
+        assert client.post(path, headers=headers, data={"confirm": "DELETE"}).status_code == 409
+    responses.append(httpx.Response(200, json=reply(snapshot, status="MEETING_STATE_ENDED")))
+    assert query(env, ident).status_code == query(env, ident).status_code == 200
+    assert [call["name"] for call in calls] == ["schedule_meeting"] + ["get_meeting"] * 5
+    with factory() as db:
+        assert db.get(Interview, ident).meeting_status == "real_closed"
+        audit = db.scalars(select(AuditLog).where(AuditLog.action == "interview.meeting_closed")).one()
+        assert "demo-hr" in audit.actor and audit.details["status"] == "MEETING_STATE_ENDED"
+    assert client.post(path, headers=headers, data={"confirm": "DELETE"}).status_code == 200
 
 
 def test_reschedule_query_cancel_and_stale_submit_never_repeat(env, wire):

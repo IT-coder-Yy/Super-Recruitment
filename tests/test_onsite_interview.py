@@ -3,12 +3,15 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from threading import Barrier
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from app.main import app
 from app.models import Application, ApplicationStatus, AuditLog, Interview, InterviewSlot, InterviewSlotStatus, Notification
+from app.ownership import account_scope
 from app.services import meetings
+from tests.test_account_isolation import secure_env
 from tests.test_demo_contracts import application, env, post
 from tests.test_interview_invite_notifications import invite_form
 
@@ -122,10 +125,13 @@ def test_onsite_reschedule_to_released_slot_and_cancel(env, monkeypatch):
         assert row.application.status == ApplicationStatus.INTERVIEW_PENDING
 
 
+def common_start(first, second):
+    return min({s["start_at"] for s in first["slots"]} & {s["start_at"] for s in second["slots"]})
+
+
 def test_onsite_and_online_reservations_compete_for_same_slot(env):
-    bookings = [schedule(env, **ONSITE), schedule(env, meeting_mode="tencent", interviewer="王老师")]
-    common = {s["start_at"] for s in bookings[0]["slots"]} & {s["start_at"] for s in bookings[1]["slots"]}
-    start = min(common)
+    bookings = [schedule(env, **ONSITE), schedule(env, meeting_mode="tencent", interviewer=ONSITE["interviewer"])]
+    start = common_start(*bookings)
     barrier = Barrier(2)
 
     def confirm(booking):
@@ -136,6 +142,67 @@ def test_onsite_and_online_reservations_compete_for_same_slot(env):
 
     with ThreadPoolExecutor(2) as pool:
         assert sorted(pool.map(confirm, bookings)) == [200, 409]
+
+
+def arrange(secure_env, who, person="HR-01", room="A-01"):
+    a, b, ha, hb, factory, users = secure_env
+    client, headers = ((a, ha), (b, hb))[who]
+    with account_scope(users[who]):
+        return schedule((client, headers, factory), meeting_mode="onsite", interviewer=person, location=room)
+
+
+@pytest.mark.parametrize("who,person,room,expected", [
+    (1, "HR-01", "A-01", [200, 409]), (1, " hr-01 ", "A-02", [200, 409]),
+    (1, "HR-02", "a-01", [200, 409]), (0, "HR-02", "A-02", [200, 200]),
+])
+def test_parallel_booking_uses_shared_resources(secure_env, who, person, room, expected):
+    bookings = arrange(secure_env, 0), arrange(secure_env, who, person, room)
+    start = common_start(*bookings)
+    barrier = Barrier(2)
+
+    def submit(index):
+        client, booking = secure_env[index], bookings[index]
+        slot = next(s["id"] for s in booking["slots"] if s["start_at"] == start)
+        url = booking["booking_url"]
+        barrier.wait(timeout=10)
+        response = client.post(url + "/confirm", data={"slot_id": slot}, headers={"Accept": "text/html"})
+        if response.status_code == 409:
+            assert f'href="/schedule/{url.rsplit("/", 1)[1]}"' in response.text
+            assert f'name="slot_id" value="{slot}"' not in client.get(url).text
+            assert client.post(url + "/confirm", data={"slot_id": booking["slots"][-1]["id"]}).status_code == 200
+        return response.status_code
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(submit, range(2))) == expected
+
+
+def test_unassigned_legacy_interview_keeps_account_busy(secure_env):
+    a, _, _, _, factory, _ = secure_env
+    first = arrange(secure_env, 0)
+    slot = first["slots"][2]
+    assert a.post(first["booking_url"] + "/confirm", data={"slot_id": slot["id"]}).status_code == 200
+    with factory.begin() as db:
+        db.get(Interview, first["interview_id"]).interviewers = []
+    for who in (0, 1):
+        other = arrange(secure_env, who, "HR-02", "A-02")
+        assert (slot["start_at"] in {s["start_at"] for s in other["slots"]}) == (who == 1)
+
+
+def test_reschedule_rechecks_shared_room_until_cancelled(secure_env):
+    a, b, ha, hb, factory, _ = secure_env
+    first, second = arrange(secure_env, 0), arrange(secure_env, 1, "HR-02")
+    slot = first["slots"][0]
+    assert a.post(first["booking_url"] + "/confirm", data={"slot_id": slot["id"]}).status_code == 200
+    assert b.post(second["booking_url"] + "/confirm", data={"slot_id": second["slots"][-1]["id"]}).status_code == 200
+    with factory() as db:
+        one, two = (db.get(Interview, x["interview_id"]) for x in (first, second))
+        assert one.application.candidate.name not in b.get("/interviews").text
+    path = f"/api/interviews/{two.id}/meeting/change"
+    data = dict(action="update", revision=two.meeting_request["revision"], reason="协商改期",
+                start_at=slot["start_at"], end_at=slot["end_at"])
+    assert b.post(path, headers=hb, data=data).status_code == 409
+    post(a, ha, f"/api/interviews/{one.id}/meeting/change", action="cancel", reason="取消", revision=one.meeting_request["revision"])
+    post(b, hb, path, **data)
 
 
 def test_booking_page_excludes_elapsed_and_occupied_slots(env):

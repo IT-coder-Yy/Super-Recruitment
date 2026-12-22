@@ -80,29 +80,50 @@ def configure_interview(session: Session, interview: Interview, meeting_mode: st
     return True
 
 
-def occupied_intervals(session: Session, *, exclude_id: int | None = None) -> list[dict]:
-    rows = session.scalars(select(Interview).where(
-        Interview.id != exclude_id if exclude_id is not None else True,
+def _same_resource(interview: Interview):
+    # 旧记录未填面试官时，保留原有的同账号占用规则。
+    match = Interview.owner_user_id == interview.owner_user_id
+    names = [person["name"].strip() for person in interview.interviewers or [] if person.get("name")]
+    if names:
+        people = func.json_each(Interview.interviewers).table_valued("value")
+        name = func.trim(func.json_extract(people.c.value, "$.name")).collate("NOCASE")
+        match &= func.coalesce(func.json_array_length(Interview.interviewers), 0) == 0
+        match |= select(1).select_from(people).where(name.in_(names)).exists()
+    room = (interview.meeting_request or {}).get("location")
+    if room:
+        match |= func.trim(Interview.meeting_request["location"].as_string()).collate("NOCASE") == room.strip()
+    return match
+
+
+def occupied_intervals(session: Session, interview: Interview | None = None) -> list[dict]:
+    request = Interview.meeting_request
+    query = select(
+        Interview.confirmed_start_at, Interview.confirmed_end_at, Interview.meeting_status,
+        request["start_time"].as_string(), request["end_time"].as_string(),
+        request["change", "start_time"].as_string(), request["change", "end_time"].as_string(),
+    ).where(
         Interview.status != InterviewStatus.CANCELLED,
         (Interview.confirmed_start_at.is_not(None)) | Interview.meeting_status.in_(PENDING),
-    ))
+    )
+    if interview is not None:
+        # 同一部署内只共享相同资源的忙闲，不跨账号加载面试对象、候选人或会议内容。
+        rows = session.connection().execute(query.where(Interview.id != interview.id, _same_resource(interview)))
+    else:
+        rows = session.execute(query)
     intervals = []
-    for item in rows:
-        if item.confirmed_start_at:
-            intervals.append({"start_at": item.confirmed_start_at, "end_at": item.confirmed_end_at})
-        elif item.meeting_request:
-            intervals.append({"start_at": datetime.fromisoformat(item.meeting_request["start_time"]),
-                              "end_at": datetime.fromisoformat(item.meeting_request["end_time"])})
-        change = (item.meeting_request or {}).get("change", {})
-        if item.meeting_status in CHANGE_PENDING and change.get("action") == "update":
-            intervals.append({"start_at": datetime.fromisoformat(change["start_time"]),
-                              "end_at": datetime.fromisoformat(change["end_time"])})
+    for start, end, status, held_start, held_end, new_start, new_end in rows:
+        if start:
+            intervals.append({"start_at": start, "end_at": end})
+        elif held_start:
+            intervals.append({"start_at": datetime.fromisoformat(held_start), "end_at": datetime.fromisoformat(held_end)})
+        if status in CHANGE_PENDING and new_start:
+            intervals.append({"start_at": datetime.fromisoformat(new_start), "end_at": datetime.fromisoformat(new_end)})
     return intervals
 
 
 def available_slots(session: Session, interview: Interview) -> list[InterviewSlot]:
     """打开邀请时排除过期及已占用的时段。正式确认仍会加锁后复查。"""
-    busy = occupied_intervals(session, exclude_id=interview.id)
+    busy = occupied_intervals(session, interview)
     now = datetime.now(timezone.utc)
     return sorted((
         slot for slot in interview.slots
@@ -148,8 +169,8 @@ def create_real_booking(session: Session, interview: Interview, slot: InterviewS
     start, end = appointment_time(slot.start_at), appointment_time(slot.end_at)
     if start <= datetime.now(timezone.utc):
         raise ValueError("预约时段已过期，请重新安排")
-    if not is_slot_available(start, end, occupied_intervals(session, exclude_id=interview.id), buffer_minutes=DEFAULT_BUFFER_MINUTES):
-        raise ValueError("该时段已被占用，请重新安排")
+    if not is_slot_available(start, end, occupied_intervals(session, interview), buffer_minutes=DEFAULT_BUFFER_MINUTES):
+        raise ValueError("该时段已被占用，请重新选择")
     previous = interview.meeting_request or {}
     if previous.get("mode") == "onsite":
         interview.meeting_request = {**previous, "revision": uuid4().hex, "slot_id": slot.id}
@@ -272,7 +293,7 @@ def change_booking(session: Session, interview_id: int, *, action: str, revision
             raise ValueError("改期须为未来时段，结束时间须晚于开始时间")
         if start == appointment_time(interview.confirmed_start_at) and end == appointment_time(interview.confirmed_end_at):
             raise ValueError("新时间与原安排相同，无需改期")
-        if not is_slot_available(start, end, occupied_intervals(session, exclude_id=interview.id), buffer_minutes=DEFAULT_BUFFER_MINUTES):
+        if not is_slot_available(start, end, occupied_intervals(session, interview), buffer_minutes=DEFAULT_BUFFER_MINUTES):
             raise ValueError("新时段已被占用，请重新选择")
         change.update(start_time=start.isoformat(), end_time=end.isoformat())
     if onsite:

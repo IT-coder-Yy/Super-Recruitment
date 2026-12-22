@@ -124,10 +124,8 @@ from app.services.offers import (
 )
 from app.services.scheduling import (
     BookingTokenError,
-    DEFAULT_BUFFER_MINUTES,
     create_booking_token,
     generate_candidate_slots,
-    intervals_conflict,
     verify_booking_token,
 )
 from app.services.workflow import (
@@ -271,8 +269,9 @@ async def account_access_denied(request, exc):
 async def candidate_link_error(request: Request, exc: HTTPException):
     if request.url.path.startswith(("/schedule/", "/offer/")) and "text/html" in request.headers.get("accept", ""):
         message = "在线会议未能确认，请联系招聘负责人核实预约结果。" if exc.status_code == 503 else exc.detail
+        retry = request.url.path.startswith("/schedule/") and exc.status_code == 409
         return templates.TemplateResponse(request=request, name="public_base.html",
-            context={"error": message}, status_code=exc.status_code)
+            context={"error": message, "retry_booking": retry}, status_code=exc.status_code)
     return await http_exception_handler(request, exc)
 
 
@@ -1821,7 +1820,7 @@ def schedule_application(
             for old_slot in interview.slots:
                 old_slot.status = InterviewSlotStatus.RELEASED
             write_audit_log(session, actor="HR", action="interview.booking_reissued", entity_type="interview", entity_id=interview.id)
-    busy = meetings.occupied_intervals(session)
+    busy = meetings.occupied_intervals(session, interview)
     # 其他候选人可能已占用旧时段；检查时段时按最新忙闲重新生成。
     for old_slot in interview.slots:
         if old_slot.status == InterviewSlotStatus.AVAILABLE:
@@ -2282,7 +2281,7 @@ def confirm_booking(
     slot_id: int = Form(...),
     session: Session = Depends(get_db),
 ):
-    # 所有预约争用同一 SQLite 写锁，再重新检查全局时段占用。
+    # 先获取 SQLite 写锁，再按面试官和地点复查时段占用。
     from sqlalchemy import update
     session.execute(update(Interview).where(Interview.id == -1).values(id=Interview.id))
     try:
@@ -2306,16 +2305,6 @@ def confirm_booking(
         raise HTTPException(409, "预约时段已过期")
     if slot.status != InterviewSlotStatus.AVAILABLE:
         raise HTTPException(409, "该时段已不可用")
-    for other in meetings.occupied_intervals(session, exclude_id=interview.id):
-        if intervals_conflict(
-            slot.start_at,
-            slot.end_at,
-            other["start_at"],
-            other["end_at"],
-            buffer_minutes=DEFAULT_BUFFER_MINUTES,
-        ):
-            raise HTTPException(409, "该时段刚被占用，请重新选择")
-
     try:
         meetings.create_real_booking(session, interview, slot)
     except MeetingError as exc:

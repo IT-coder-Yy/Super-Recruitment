@@ -9,14 +9,15 @@
         <option value="tencent" {% if not meeting_configured %}disabled{% elif arrangement and not onsite %}selected{% endif %}>腾讯会议{% if not meeting_configured %}（未配置）{% endif %}</option>
       </select>
     </label>
-    <label class="field">面试官
+    <label class="field">面试官（工号或唯一姓名）
       <input name="interviewer" class="input" required maxlength="100" value="{{ arrangement.interviewers[0].name if arrangement and arrangement.interviewers else '' }}">
     </label>
   </div>
-  <label class="field" {% if not onsite %}hidden{% endif %}>面试地点
-    <input name="location" class="input" maxlength="300" placeholder="填写候选人可用的到访地址"
+  <label class="field" {% if not onsite %}hidden{% endif %}>面试地点（会议室编号或唯一地点）
+    <input name="location" class="input" maxlength="300" placeholder="请统一使用候选人可识别的地点"
       {% if onsite %}required value="{{ arrangement.meeting_request.location }}"{% else %}disabled{% endif %}>
   </label>
+  <p class="card-subtitle">同一面试官或会议室请使用一致的写法，系统会跨账号检查时段冲突。</p>
   {% if arrangement %}<p class="card-subtitle">修改后旧预约链接将失效，请将新链接发给候选人。</p>{% endif %}
   <button class="button button-primary" type="submit">{{ '保存并更新时段' if arrangement else '生成面试时段' }}</button>
 </form>

@@ -30,6 +30,7 @@ from app.services import imports, offers
 from app.services.candidates import ingest_candidate
 from app.services.evaluations import evaluate_application_record, matching_input
 from app.services.periodic import RULES, run_followups
+from app.services.scheduling import intervals_conflict
 from app.services.workflow import create_application, get_or_create_job_version
 
 
@@ -542,7 +543,7 @@ def test_schedule_fixed_clock_hours_buffer_and_confirmation_recheck(env, monkeyp
         end = main.appointment_time(datetime.fromisoformat(slot['end_at'])).astimezone(ZoneInfo('Asia/Shanghai'))
         assert start > now and start.weekday() < 5 and start.hour >= 9 and end.hour <= 18
         assert end-start == timedelta(hours=1)
-        assert not main.intervals_conflict(start, end, occupied.confirmed_start_at, occupied.confirmed_end_at, buffer_minutes=15)
+        assert not intervals_conflict(start, end, occupied.confirmed_start_at, occupied.confirmed_end_at, buffer_minutes=15)
     with factory() as session:
         slot = session.get(InterviewSlot, schedule['slots'][0]['id'])
         slot.start_at, slot.end_at = now-timedelta(hours=2), now-timedelta(hours=1)

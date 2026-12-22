@@ -102,7 +102,16 @@
 
       <section class="tab-panel is-active" data-tab-panel="terms">
         {% set candidate = selected_offer.application.candidate %}
-        {% if selected_offer.status.value in ['draft','pending_approval','approved'] or (selected_offer.status.value == 'sent' and not selected_offer.recipient_matches) %}
+        {% if offer_detail.expired_delivery %}
+        <p class="notice notice-warning">原链接已过期，候选人无法查看条款或答复。</p>
+        {% if offer_detail.replacement_id %}
+        <a class="button" href="/offers?offer_id={{ offer_detail.replacement_id }}">查看最新 Offer</a>
+        {% elif selected_offer.application.status.value in ['offer_sent','offer_pending'] %}
+        <form method="post" action="/api/applications/{{ selected_offer.application_id }}/offer">
+          <button class="button button-primary" type="submit" data-confirm="保留原件并创建新草稿？新版须重新审批后才能发放。">创建新版并重新审批</button>
+        </form>
+        {% endif %}
+        {% elif selected_offer.status.value in ['draft','pending_approval','approved'] or (selected_offer.status.value == 'sent' and not selected_offer.recipient_matches) %}
         {% if not selected_offer.recipient_matches %}
         <p class="notice notice-warning">收件人已从 {{ selected_offer.candidate_name }}（{{ selected_offer.candidate_email }}）变更为 {{ candidate.name }}（{{ candidate.email }}）。原链接已失效，请核对后重新提交审批。</p>
         {% endif %}

@@ -33,7 +33,9 @@
     </div></article>
   </section>
   <section class="metrics-grid" style="margin-top:16px" aria-label="Offer 与入职指标">
-    <article class="metric-card"><div class="metric-top"><span class="metric-label">Offer 数</span><span class="metric-state">已创建 Offer</span></div><div class="metric-value" data-metric="total_offers">{{ summary.total_offers }}</div></article>
+    <article class="metric-card"><div class="metric-top"><span class="metric-label">Offer 数</span><span class="metric-state">含草稿 · 补发 <span data-metric="offer_resends">{{ summary.offer_resends }}</span> 次</span></div><div class="metric-value" data-metric="total_offers">{{ summary.total_offers }}</div>
+      <small>Offer 转化率 <span data-metric="offer_conversion_rate">{{ summary.offer_conversion_rate }}</span>%（首次送审投递数 / 总投递数）</small>
+    </article>
     {% if recruitment_type != 'all' %}
     <article class="metric-card"><div class="metric-top"><span class="metric-label">Offer 接受率</span><span class="metric-state">接受 / 已发送</span></div><div class="metric-value"><span data-metric="offer_acceptance_rate">{{ summary.offer_acceptance_rate }}</span>%</div></article>
     <article class="metric-card"><div class="metric-top"><span class="metric-label">入职率</span><span class="metric-state">到岗 / 接受 Offer</span></div><div class="metric-value"><span data-metric="joined_rate">{{ summary.joined_rate }}</span>%</div></article>

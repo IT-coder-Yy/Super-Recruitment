@@ -217,13 +217,22 @@ def test_expired_approval_only_allows_correction(env, monkeypatch, issue):
     if issue:
         assert "已过期" in client.get(link).text
     page = client.get(f"/offers?offer_id={offer.id}").text
-    assert "已过期" in page and "更新有效期" in page and "已审批" not in page
+    assert '<span class="status status-primary">已过期</span>' in page
     assert all(f'action="{path}/{action}"' not in page for action in ("send", "share", "approve"))
     assert client.post(path + "/share", headers=headers, data={"version": 1}).status_code == 409
     terms["expires_at"] = (later + timedelta(days=1)).isoformat()
-    post(client, headers, path + "/terms", version=1, **terms)
-    post(client, headers, path + "/approve", version=2)
-    assert "生成转交链接" in client.get(f"/offers?offer_id={offer.id}").text
+    ident, version = offer.id, 1
+    if issue:
+        create = f"/api/applications/{offer.application_id}/offer"
+        assert f'action="{create}"' in page and f'action="{path}/terms"' not in page
+        ident, version = post(client, headers, create)["offer_id"], 0
+        assert ident != offer.id and "接受 Offer" not in client.get(link).text
+        path = f"/api/offers/{ident}"
+    else:
+        assert "更新有效期" in page and f'action="{path}/terms"' in page
+    post(client, headers, path + "/terms", version=version, **terms)
+    post(client, headers, path + "/approve", version=version + 1)
+    assert "生成转交链接" in client.get(f"/offers?offer_id={ident}").text
 
 
 def test_manual_screening_requires_a_confirmed_import_even_for_reused_applications(env, monkeypatch):

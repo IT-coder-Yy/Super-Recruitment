@@ -74,6 +74,8 @@ from app.models import (
     Notification,
     NotificationStatus,
     Offer,
+    OfferApproval,
+    OfferApprovalStatus,
     OfferStatus,
     OnboardingStatus,
     OnboardingTask,
@@ -104,7 +106,9 @@ from app.services.offers import (
     authorize_handover_resend,
     approve_offer,
     beijing_time,
+    expired_delivery,
     issue_offer_link,
+    offer_deadline_passed,
     offer_email_template,
     offer_expired,
     offer_reply_status,
@@ -678,10 +682,19 @@ def _dashboard_data(session: Session, recruitment_type: str = "all", *, breakdow
     funnel = dict(session.execute(select(*(func.count(reached.c.app_id.distinct()).filter(
         reached.c.state.in_(states)).label(name) for name, states in stages.items()))).mappings().one())
     funnel.update(applications=total, onboarded=statuses.get("joined", 0))
-    offer_counts = dict(session.execute(select(Offer.status, func.count()).where(Offer.application_id.in_(ids)).group_by(Offer.status)).all())
-    total_offers = sum(offer_counts.values())
-    accepted = offer_counts.get(OfferStatus.ACCEPTED, 0)
-    sent = accepted + offer_counts.get(OfferStatus.SENT, 0) + offer_counts.get(OfferStatus.DECLINED, 0)
+    # 旧版创建空草稿时也会生成待审记录，正式送审才有条款快照。
+    submitted_once = Offer.approvals.any((OfferApproval.status == OfferApprovalStatus.PENDING)
+                                         & (OfferApproval.snapshot["terms"]["revision"].as_integer() > 0))
+    total_offers, submitted, accepted, sent = session.execute(select(
+        func.count(Offer.id),
+        func.count(Offer.application_id.distinct()).filter(submitted_once),
+        func.count().filter(Offer.status == OfferStatus.ACCEPTED),
+        func.count().filter(Offer.status.in_([OfferStatus.ACCEPTED, OfferStatus.SENT, OfferStatus.DECLINED])),
+    ).where(Offer.application_id.in_(ids))).one()
+    resends = session.scalar(select(func.count(AuditLog.id) - func.count(Offer.application_id.distinct()))
+        .select_from(Offer).join(AuditLog, AuditLog.entity_id == Offer.id).where(
+            Offer.application_id.in_(ids), AuditLog.entity_type == "offer",
+            AuditLog.action.in_(["offer.sent", "offer.link_issued"])))
     latest_delivery = select(Notification.status).where(Notification.target_type == "exam_dispatch",
         Notification.target_id == ExamDispatch.id).order_by(Notification.id.desc()).limit(1).scalar_subquery()
     delivered = dict(session.execute(select(ExamDispatch.kind, func.count(ExamDispatch.application_id.distinct())).where(
@@ -706,9 +719,9 @@ def _dashboard_data(session: Session, recruitment_type: str = "all", *, breakdow
         "total_candidates": session.scalar(candidate_count), "new_today": new_today,
         "pending_schedule": statuses.get("interview_pending", 0) + statuses.get("scheduling", 0),
         "pending_feedback": statuses.get("feedback_pending", 0),
-        "total_offers": total_offers, "accepted_offers": accepted,
+        "total_offers": total_offers, "accepted_offers": accepted, "offer_resends": resends,
         "offer_acceptance_rate": round(accepted * 100 / sent, 1) if sent else 0,
-        "offer_conversion_rate": round(total_offers * 100 / total, 1) if total else 0,
+        "offer_conversion_rate": round(submitted * 100 / total, 1) if total else 0,
         "onboarding_open": session.scalar(select(func.count(OnboardingTask.id)).where(
             OnboardingTask.status == OnboardingStatus.OPEN, OnboardingTask.application_id.in_(ids))),
         "joined_rate": round(statuses.get("joined", 0) * 100 / accepted, 1) if accepted else 0,
@@ -739,12 +752,16 @@ def _offer_detail(session: Session, offer: Offer | None) -> dict[str, Any] | Non
         .limit(20)
     ).all()
     pending_terms = missing_offer_terms(offer)
+    expired = expired_delivery(session, offer)
     approval_summary = (
         f"{offer.candidate_name} 已完成面试反馈流程，拟录用岗位为 {offer.job_title}。"
         f"当前条款版本：{(offer.terms or {}).get('revision', 0)}，修改后需重新审批。"
     )
     return {
         "pending_terms": pending_terms,
+        "expired_delivery": expired,
+        "replacement_id": session.scalar(select(func.max(Offer.id)).where(
+            Offer.application_id == offer.application_id, Offer.id > offer.id)) if expired else None,
         "can_record_signature": offer.status == OfferStatus.ACCEPTED and offer.application.status in {
             ApplicationStatus.ONBOARDING, ApplicationStatus.JOINED},
         "reply_url": public_url(f"/offer/{offer.candidate_token}") if offer.candidate_token and offer_reply_status(session, offer) == OfferStatus.SENT else None,
@@ -2098,7 +2115,7 @@ def create_offer_api(
             )
         offer = create_offer(session, application_id)
         session.commit()
-        return {"ok": True, "offer_id": offer.id, "status": offer.status.value}
+        return {"ok": True, "offer_id": offer.id, "status": offer.status.value, "redirect": f"/offers?offer_id={offer.id}"}
     except ValueError as exc:
         session.rollback()
         raise HTTPException(422, str(exc)) from exc
@@ -2214,7 +2231,7 @@ def offers_api(request: Request, response: Response, filters: Annotated[OfferLis
         {
             "id": offer.id,
             "application_id": offer.application_id,
-            "status": offer.status.value,
+            "status": OfferStatus.EXPIRED.value if offer_expired(offer) else offer.status.value,
             "version": (offer.terms or {}).get("revision", 0),
             "candidate_name": offer.candidate_name,
             "candidate_email": offer.candidate_email,
@@ -2239,7 +2256,8 @@ def public_offer_page(token: str, request: Request, session: Session = Depends(g
     return templates.TemplateResponse(
         request=request,
         name="offer_public.html",
-        context={"offer": offer, "token": token, "public_status": (reply_status or offer.status).value},
+        context={"offer": offer, "token": token, "public_status": (reply_status or offer.status).value,
+                 "deadline_passed": offer_deadline_passed(offer)},
     )
 
 

@@ -95,7 +95,11 @@
       <div class="button-row">
         <button class="button button-sm" type="button" data-copy-value="{{ booking_url }}" data-copy-fallback="#booking-{{ interview.id }}">复制链接</button>
         <a class="button button-sm" href="{{ booking_url }}" target="_blank" rel="noopener">打开预约页</a>
-        <form method="post" action="/api/interviews/{{ interview.id }}/send-invite"><button class="button button-primary button-sm" type="submit" data-confirm="将向 {{ interview.application.candidate.email }} 发送预约链接，确认发送？">发送预约邮件</button></form>
+        <form method="post" action="/api/interviews/{{ interview.id }}/send-invite">
+          <input type="hidden" name="recipient" value="{{ interview.application.candidate.email or '' }}">
+          <input type="hidden" name="booking_token" value="{{ interview.booking_token }}">
+          <button class="button button-primary button-sm" type="submit" data-confirm="请核对收件人 {{ interview.application.candidate.name }}（{{ interview.application.candidate.email }}）和面试安排（{{ '线下：' ~ interview.meeting_request.location if onsite else '腾讯会议' }}）。确认发送当前预约链接？">发送预约邮件</button>
+        </form>
       </div>
       <p class="card-subtitle">生成链接不会自动发信。请复制链接或发送预约邮件，候选人确认后系统会{{ '登记线下面试' if onsite else '创建腾讯会议' }}并开放反馈入口。</p>
     </div>

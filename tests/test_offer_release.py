@@ -1,0 +1,148 @@
+"""核对页面实际确认的版本和收件人，旧链接不能再披露薪资或推进入职。"""
+from datetime import timedelta
+import re
+import smtplib
+
+import pytest
+from sqlalchemy import select
+
+from app.models import ApplicationStatus, FollowUpStatus, FollowUpTask, Notification, Offer, OfferStatus, OnboardingTask, utc_now
+from app.services.offers import scan_offer_onboarding_reminders
+from app.services.periodic import recover_inflight, run_followups
+from tests.test_demo_contracts import delivery_fields, env, post, ready_offer
+
+
+def test_expired_offer_closes_pending_reminder(env):
+    client, headers, factory = env
+    with factory() as session:
+        offer, terms = ready_offer(session)
+    post(client, headers, f"/api/offers/{offer.id}/terms", version=1, **terms)
+    with factory.begin() as session:
+        scan_offer_onboarding_reminders(session)
+        expiry = utc_now()
+        current = session.get(Offer, offer.id)
+        current.expires_at = expiry
+        current.updated_at = current.application.status_changed_at = expiry - timedelta(hours=25)
+    assert run_followups(factory, now=expiry - timedelta(seconds=1)) == 1
+    assert run_followups(factory, now=expiry) == 0
+    with factory.begin() as session:
+        tasks = session.scalars(select(FollowUpTask)).all()
+        assert {task.target_type for task in tasks} == {"application", "offer"}
+        assert all(task.status == FollowUpStatus.RESOLVED for task in tasks)
+        session.get(Offer, offer.id).status = OfferStatus.EXPIRED
+    assert run_followups(factory, now=expiry + timedelta(days=1)) == 0
+
+
+def test_review_warns_when_wecom_fails_without_undoing_decision(env, monkeypatch):
+    client, headers, factory = env
+    with factory() as session:
+        offer, terms = ready_offer(session)
+    monkeypatch.setattr("app.services.offers.send_wecom_notification", lambda _: {"ok": False})
+    path = f"/api/offers/{offer.id}"
+    submitted = post(client, headers, path + "/terms", version=1, **terms)
+    returned = post(client, headers, path + "/return", version=2, reason="调整薪资")
+    for result, action in [(submitted, "已提交审批"), (returned, "已退回修改")]:
+        assert result["ok"] and result["warning"] and action in result["message"]
+        assert "企业微信提醒发送失败" in result["message"]
+    with factory() as session:
+        assert session.get(Offer, offer.id).status == OfferStatus.DRAFT
+
+
+def test_returned_version_and_stale_send_forms_cannot_release(env, monkeypatch):
+    client, headers, factory = env
+    with factory() as session:
+        offer, terms = ready_offer(session)
+    path = f"/api/offers/{offer.id}"
+    page = client.get(f"/offers?offer_id={offer.id}").text
+    forms = re.findall(rf'<form [^>]*action="{path}/send"[^>]*>(.*?)</form>', page, re.S)
+    assert len(forms) == 2
+    stale = {"version": "1", "recipient": offer.candidate_email}
+    for form in forms:
+        assert dict(re.findall(r'name="(\w+)" value="([^"]+)"', form)) == stale
+        confirm = re.search(r'data-confirm="([^"]+)"', form)[1]
+        assert all(x in confirm for x in (offer.candidate_name, offer.candidate_email, terms["salary"]))
+    post(client, headers, path + "/terms", version=1, **dict(terms, salary="500 元/天"))
+    post(client, headers, path + "/return", version=2, reason="复核")
+    assert not run_followups(factory, now=utc_now() + timedelta(days=2))
+    for action in ("approve", "share"):
+        blocked = client.post(f"{path}/{action}", headers=headers, data={"version": 2})
+        assert blocked.status_code in {409, 422}
+    post(client, headers, path + "/terms", version=2, **dict(terms, salary="500 元/天"))
+    post(client, headers, path + "/approve", version=3)
+    sent = []
+    monkeypatch.setattr(smtplib.SMTP_SSL, "send_message", lambda _, mail: sent.append(mail))
+    for payload in ({}, stale, {"version": 3, "recipient": "other@example.test"}):
+        assert client.post(path + "/send", headers=headers, data=payload).status_code == 422
+    assert not sent
+    for _ in range(2):
+        assert post(client, headers, path + "/send", version=3, recipient=offer.candidate_email)["ok"]
+    assert len(sent) == 1 and "500 元/天" in sent[0].get_content()
+
+
+@pytest.mark.parametrize("original,channel", [("share", "share"), ("send", "send"), ("send", "share")])
+def test_corrected_recipient_requires_new_review_and_new_link(env, original, channel):
+    client, headers, factory = env
+    with factory() as session:
+        offer, terms = ready_offer(session)
+        candidate_id = offer.application.candidate_id
+    path = f"/api/offers/{offer.id}"
+    page = client.get(f"/offers?offer_id={offer.id}").text
+    form = page.split(f'action="{path}/terms"', 1)[1].split("</form>", 1)[0]
+    previous = dict(re.findall(r'name="(\w+)"[^>]*value="([^"]*)"', form))
+    first = post(client, headers, f"{path}/{original}", **delivery_fields(offer))
+    old = first["offer_url"]
+    assert terms["salary"] in client.get(old).text
+    profile = f"/api/candidates/{candidate_id}/profile"
+    changed = post(client, headers, profile, version=1, email="fixed@example.test")
+    assert "撤销" in changed["message"]
+    assert client.get(old).status_code == 404
+    assert client.post(old + "/respond", data={"accepted": "true"}).status_code == 422
+    assert client.post(path + "/share", headers=headers, data={"version": 1}).status_code == 409
+    stale = client.post(path + "/terms", headers=headers, data=previous)
+    assert stale.status_code == 409 and "刷新" in stale.text
+    for partial in ({}, {"candidate_name": offer.candidate_name}, {"candidate_email": "fixed@example.test"}):
+        missing = client.post(path + "/terms", headers=headers, data={**terms, **partial, "version": 1})
+        assert missing.status_code == 409 and "核对收件人" in missing.text
+    with factory() as session:
+        draft = session.get(Offer, offer.id)
+        assert draft.status == OfferStatus.DRAFT and draft.application.status == ApplicationStatus.OFFER_PENDING
+        assert not session.scalar(select(OnboardingTask.id))
+    post(client, headers, profile, version=2, name="更正后的姓名")
+    post(client, headers, path + "/terms", version=1, candidate_name="更正后的姓名", candidate_email="fixed@example.test", **terms)
+    post(client, headers, path + "/approve", version=2)
+    with factory.begin() as session:
+        recover_inflight(session)
+        current = session.get(Offer, offer.id)
+        assert current.status == OfferStatus.APPROVED and not current.candidate_token
+        assert current.approvals[-1].snapshot["candidate_name"] == "更正后的姓名"
+        assert current.approvals[1].snapshot["candidate_email"] == offer.candidate_email
+    second = post(client, headers, f"{path}/{channel}", version=2, recipient="fixed@example.test")
+    if channel == "send":
+        with factory() as session:
+            assert session.get(Notification, first["notification_id"]).recipient == offer.candidate_email
+            mail = session.get(Notification, second["notification_id"])
+            assert mail.recipient == "fixed@example.test" and "更正后的姓名" in mail.content
+    new = second["offer_url"]
+    assert client.get(old).status_code == 404 and "更正后的姓名" in client.get(new).text
+    assert client.post(new + "/respond", data={"accepted": "true"}, follow_redirects=False).status_code == 303
+    if channel == "share":
+        late = client.post(path + "/send", headers=headers, data={"version": 2, "recipient": "fixed@example.test"})
+        assert late.status_code == 422 and "未发送" in late.text
+
+
+def test_recipient_changed_during_delivery_cannot_restore_link(env, monkeypatch):
+    client, headers, factory = env
+    with factory() as session:
+        offer, _ = ready_offer(session)
+        candidate_id = offer.application.candidate_id
+    path = f"/api/offers/{offer.id}"
+    old = post(client, headers, path + "/share", version=1)["offer_url"]
+
+    def deliver(self, message):
+        post(client, headers, f"/api/candidates/{candidate_id}/profile", version=1, email="new@example.test")
+        return {}
+
+    monkeypatch.setattr(smtplib.SMTP_SSL, "send_message", deliver)
+    sent = client.post(path + "/send", headers=headers, data=delivery_fields(offer))
+    assert sent.status_code == 409 and "核实" in sent.text
+    assert client.get(old).status_code == 404

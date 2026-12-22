@@ -458,6 +458,7 @@ def test_offer_and_onboarding_full_loop(
     invite = authenticated_client.post(
         f"/api/interviews/{interview_id}/send-invite",
         headers=_csrf_headers(authenticated_client),
+        data={"recipient": "offer-candidate@example.test", "booking_token": token},
     )
     assert invite.status_code == 200
     assert invite.json()["status"] == "sent"
@@ -484,7 +485,7 @@ def test_offer_and_onboarding_full_loop(
     offers = authenticated_client.get("/api/offers")
     assert offers.status_code == 200
     offer = next(item for item in offers.json() if item["application_id"] == application_id)
-    assert offer["status"] == "pending_approval"
+    assert offer["status"] == "draft"
 
     draft = authenticated_client.post(
         f"/api/offers/{offer['id']}/generate-draft",
@@ -511,6 +512,7 @@ def test_offer_and_onboarding_full_loop(
     sent = authenticated_client.post(
         f"/api/offers/{offer['id']}/send",
         headers=_csrf_headers(authenticated_client),
+        data={"version": saved.json()["revision"], "recipient": offer["candidate_email"]},
     )
     assert sent.status_code == 200
     sent_payload = sent.json()
@@ -786,6 +788,7 @@ def test_two_hr_smtp_isolation_sending_and_retry(authenticated_client, smtp_runt
         from app.ownership import account_scope
         from tests.test_demo_contracts import application as make_application
         ids = []
+        invites = {}
         for index, owner_id in enumerate([user_a, user_b, user_b, user_a]):
             with account_scope(owner_id), app_db.SessionLocal() as session:
                 application = make_application(session)
@@ -794,9 +797,10 @@ def test_two_hr_smtp_isolation_sending_and_retry(authenticated_client, smtp_runt
                 session.add(interview)
                 session.flush()
                 ids.append(interview.id)
+                invites[interview.id] = {"recipient": application.candidate.email, "booking_token": interview.booking_token}
                 session.commit()
         for active_client, headers, interview_id in [(authenticated_client, headers_a, ids[0]), (client_b, headers_b, ids[1])]:
-            response = active_client.post(f"/api/interviews/{interview_id}/send-invite", headers=headers)
+            response = active_client.post(f"/api/interviews/{interview_id}/send-invite", headers=headers, data=invites[interview_id])
             assert response.status_code == 200 and response.json()["status"] == "sent", response.text
         assert sent == [("smtp.example.test", "hr-a@example.test"), ("smtp.example.test", "hr-b@example.test")]
         assert calls == [("hr-a@example.test", "synthetic-a"), ("hr-b@example.test", "synthetic-b")]
@@ -805,17 +809,17 @@ def test_two_hr_smtp_isolation_sending_and_retry(authenticated_client, smtp_runt
         assert client_b.post("/api/settings/smtp/reset", headers=headers_b, data={"user_id": user_a}).status_code == 200
         assert not app_config.user_smtp_file(user_b).exists()
         assert app_config.user_smtp_file(user_a).read_bytes() == saved_a
-        assert client_b.post(f"/api/interviews/{ids[2]}/send-invite", headers=headers_b).json()["status"] == "sent"
+        assert client_b.post(f"/api/interviews/{ids[2]}/send-invite", headers=headers_b, data=invites[ids[2]]).json()["status"] == "sent"
         assert sent[-1] == ("smtp.default.test", "default@example.test")
         # 个人认证失败不回退；其他 HR 不能借失败重试使用 A 的授权码。
         fail_users.add("hr-a@example.test")
-        assert authenticated_client.post(f"/api/interviews/{ids[3]}/send-invite", headers=headers_a).json()["status"] == "failed"
+        assert authenticated_client.post(f"/api/interviews/{ids[3]}/send-invite", headers=headers_a, data=invites[ids[3]]).json()["status"] == "failed"
         before_retry = len(calls)
         blocked = client_b.post(f"/api/interviews/{ids[3]}/send-invite", headers=headers_b)
         assert blocked.status_code == 403 and "其他账号" in blocked.json()["detail"]
         assert len(calls) == before_retry and len(sent) == 3
         fail_users.clear()
-        assert authenticated_client.post(f"/api/interviews/{ids[3]}/send-invite", headers=headers_a).json()["status"] == "sent"
+        assert authenticated_client.post(f"/api/interviews/{ids[3]}/send-invite", headers=headers_a, data=invites[ids[3]]).json()["status"] == "sent"
         assert sent[-1] == ("smtp.example.test", "hr-a@example.test")
 
 

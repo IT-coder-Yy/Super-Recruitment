@@ -12,6 +12,10 @@ from app.services.imports import build_rule_parse
 from app.services.workflow import create_evaluation, lock_record, transition_application, write_audit_log
 
 
+def _scoring_facts(snapshot: dict) -> dict:
+    return {key: value for key, value in snapshot["candidate"].items() if key not in {"name", "phone", "email"}}
+
+
 def _application_sources(application: Application):
     sources = [link.source for link in application.source_links]
     if not sources and application.source:
@@ -37,8 +41,8 @@ def matching_input(application: Application) -> dict:
         f"source:{s.id}:line:{n}": line for s in sources
         for n, line in enumerate((s.raw_resume or "").splitlines(), 1) if line.strip()
     }
-    for key, value in structured["candidate"].items():
-        if key not in {"name", "phone", "email"} and value:
+    for key, value in _scoring_facts(structured).items():
+        if value:
             structured["evidence_catalog"][f"facts:{structured.get('revision', 0)}:{key}"] = json.dumps(value, ensure_ascii=False)
     if structured["chat"]["summary"] or structured["chat"]["messages"]:
         structured["evidence_catalog"][f"application:{application.id}:chat"] = json.dumps(structured["chat"], ensure_ascii=False)
@@ -83,11 +87,14 @@ def evaluate_application_record(session: Session, application: Application) -> d
             "missing_information": result.get("missing_information", []),
         })
         evaluation.input_snapshot = snapshot
-        # 模型调用期间若 HR 修改资料，新结果也必须标记过期。
+        # 备注也会改变档案版本和证据编号，评分只比较实际内容和 JD 版本。
         session.refresh(application.candidate)
         session.refresh(application)
         latest_jd = session.scalar(select(JobVersion).where(JobVersion.job_id == application.job_id, JobVersion.is_current.is_(True)))
-        evaluation.is_stale = matching_input(application) != snapshot or bool(latest_jd and latest_jd.id != snapshot["input_version"]["job_version_id"])
+        latest = matching_input(application)
+        changed = _scoring_facts(latest) != _scoring_facts(snapshot) or any(
+            latest[key] != snapshot[key] for key in ("job", "chat", "source_documents"))
+        evaluation.is_stale = changed or bool(latest_jd and latest_jd.id != snapshot["input_version"]["job_version_id"])
         attempt.status, attempt.evaluation_id = "succeeded", evaluation.id
         sequence = [ApplicationStatus.CAPTURED, ApplicationStatus.PARSING, ApplicationStatus.NEEDS_REVIEW,
                     ApplicationStatus.PARSED, ApplicationStatus.DEDUPLICATED, ApplicationStatus.EVALUATING, ApplicationStatus.EVALUATION_REVIEW]

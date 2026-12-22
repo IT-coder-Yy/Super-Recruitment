@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from app.models import Application, ApplicationStatus, AuditLog, OnboardingTask
 from app.services import offers, onboarding
-from tests.test_demo_contracts import env, ready_offer, post
+from tests.test_demo_contracts import delivery_fields, env, ready_offer, post
 
 
 @pytest.mark.parametrize("clock", ["00:00", "01:00", "07:59", "08:00", "23:59"])
@@ -15,7 +15,7 @@ def test_onboarding_date_regressions_uses_beijing_day(env, monkeypatch, clock):
     client, headers, factory = env
     with factory() as session:
         offer, _ = ready_offer(session)
-        offers.send_offer(session, offer.id)
+        offers.send_offer(session, offer.id, **delivery_fields(offer))
         session.commit()
         offers.respond_offer(session, offer.candidate_token, accepted=True)
         session.commit()

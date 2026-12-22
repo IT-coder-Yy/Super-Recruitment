@@ -240,11 +240,11 @@
         }
 
         if (data.ok && pendingEdits.get(form) === submittedRevision) pendingEdits.delete(form);
-        window.AdminUI.showToast(
-          "操作成功",
-          data.message || data.detail || "操作已完成。",
-          "success"
-        );
+        if (data.warning) {
+          window.alert(data.message);
+        } else {
+          window.AdminUI.showToast("操作成功", data.message || data.detail || "操作已完成。", "success");
+        }
         window.setTimeout(() => {
           if (data.redirect) {
             const target = new URL(data.redirect, window.location.href);

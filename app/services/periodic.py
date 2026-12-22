@@ -2,17 +2,20 @@
 from datetime import timedelta, timezone
 
 from sqlalchemy import select, update
+from sqlalchemy.orm import load_only
 
 from app.models import Application, ApplicationStatus, Candidate, EvaluationAttempt, FollowUpStatus, FollowUpTask, Notification, NotificationStatus, Offer, OfferStatus, OnboardingTask, OnboardingStatus, InterviewStatus, utc_now
 from app.services.followups import DEFAULT_FOLLOWUP_RULES, FollowUpRule, scan_followups
-from app.services.offers import notify_internal, record_offer_delivery
+from app.services.meetings import renew_invitations
+from app.services.offers import notify_internal, offer_expired, record_offer_delivery
 from app.services.workflow import get_or_create_follow_up, write_audit_log
+from app.workbench import appointment_time, latest_application_record_id
 
 RULES = DEFAULT_FOLLOWUP_RULES + (
     FollowUpRule("exam_pending", ("assessment_pending", "written_pending"), ("status_changed_at",), timedelta(hours=48),
                  "测评或笔试待跟进", "核实发放及 HR 结论", "{candidate_name} 的考试阶段需要 HR 核实"),
-    FollowUpRule("offer_approval_pending", ("offer_pending",), ("status_changed_at",), timedelta(hours=24),
-                 "Offer 待办理", "完善条款并审批", "{candidate_name} 的 Offer 待办理"),
+    FollowUpRule("offer_approval_pending", ("offer_pending",), ("offer_updated_at", "status_changed_at"), timedelta(hours=24),
+                 "Offer 待审批", "请审批人核对已提交的条款", "有 Offer 等待审批超过 24 小时，请登录查看。"),
     FollowUpRule("offer_release_pending", ("offer_approved",), ("offer_updated_at",), timedelta(hours=48),
                  "已审批 Offer 待跟进", "核对有效期和转交情况，跟进候选人答复", "{candidate_name} 的 Offer 已审批，请核对发放和答复情况"),
     FollowUpRule("onboarding_pending", ("onboarding",), ("status_changed_at",), timedelta(days=2),
@@ -39,6 +42,7 @@ def run_account_followups(session_factory, *, now=None):
 
 def recover_inflight(session):
     from app.models import Interview
+    renew_invitations(session)
     for item in session.scalars(select(Interview).where(Interview.meeting_status == "real_creating")):
         item.meeting_status = "real_unknown"
         write_audit_log(session, actor="系统恢复", action="interview.meeting_interrupted", entity_type="interview", entity_id=item.id)
@@ -50,7 +54,8 @@ def recover_inflight(session):
         write_audit_log(session, actor="系统恢复", action="notification.interrupted", entity_type="notification", entity_id=item.id)
     receipts = select(Notification).join(Offer, Notification.target_id == Offer.id).where(
         Notification.channel == "email", Notification.target_type == "offer", Notification.status == NotificationStatus.SENT,
-        Offer.sent_at.is_(None),
+        Offer.sent_at.is_(None), Offer.candidate_token.is_not(None),
+        Notification.template == "offer_email_v" + Offer.terms["revision"].as_string(),
         Offer.status.in_((OfferStatus.APPROVED, OfferStatus.ACCEPTED, OfferStatus.DECLINED, OfferStatus.EXPIRED)),
     ).order_by(Notification.created_at, Notification.id)
     for mail in session.scalars(receipts):
@@ -63,24 +68,30 @@ def run_followups(session_factory, *, now=None):
     with session_factory() as session:
         rows = []
         sources = {}
-        # 手动签发不会产生邮件送达时间，也不应再催审批。
-        approved = dict(session.execute(select(Offer.application_id, Offer.updated_at).where(
-            Offer.status == OfferStatus.APPROVED)).all())
-        for application, name in session.execute(select(Application, Candidate.name).join(Application.candidate)):
+        # 保留已结束的最新单据，避免过期后退回到仅按投递时间催审批。
+        latest_offer = latest_application_record_id(Offer, Offer.created_at.desc(), Offer.id.desc())
+        query = select(Application, Candidate.name, Offer).join(Application.candidate).outerjoin(
+            Offer, Offer.id == latest_offer).options(load_only(Offer.status, Offer.updated_at, Offer.expires_at))
+        for application, name, offer in session.execute(query):
             extra = (application.extra_data or {}).get("onboarding", {})
             latest = max(application.interviews, key=lambda i: i.round) if application.interviews else None
             interview_end = None
             status = application.status.value
-            if application.status == ApplicationStatus.OFFER_PENDING and application.id in approved:
-                status = "offer_approved"
+            if (offer and application.status in {ApplicationStatus.OFFER_PENDING, ApplicationStatus.OFFER_SENT}
+                    and offer_expired(offer, now=now)):
+                continue
+            if application.status == ApplicationStatus.OFFER_PENDING and offer:
+                if offer.status not in {OfferStatus.PENDING_APPROVAL, OfferStatus.APPROVED}:
+                    continue
+                if offer.status == OfferStatus.APPROVED:
+                    status = "offer_approved"
             if latest and latest.status == InterviewStatus.CONFIRMED and latest.confirmed_end_at and not latest.feedback:
-                from app.workbench import appointment_time
                 interview_end = appointment_time(latest.confirmed_end_at)
                 if interview_end <= now:
                     status = "feedback_pending"
             sources[application.id] = (application.created_at, application.updated_at, application.candidate_id, name)
             rows.append({"id": application.id, "status": status, "candidate_name": name,
-                         "offer_updated_at": _utc(approved.get(application.id)),
+                         "offer_updated_at": _utc(offer.updated_at) if offer else None,
                          "owner": application.owner, "created_at": _utc(application.created_at), "applied_at": _utc(application.applied_at),
                          "status_changed_at": _utc(application.status_changed_at), "onboarding_date": extra.get("expected_date"), "interview_end_at": interview_end})
         close_legacy_followups(session, now=now)
@@ -124,7 +135,8 @@ def close_legacy_followups(session, *, now=None):
     for task in session.scalars(select(FollowUpTask).where(FollowUpTask.status == FollowUpStatus.OPEN, FollowUpTask.target_type.in_(["offer", "onboarding"]))):
         if task.target_type == "offer":
             offer = session.get(Offer, task.target_id)
-            closed = not offer or offer.status not in {OfferStatus.PENDING_APPROVAL, OfferStatus.SENT}
+            closed = (not offer or offer.status not in {OfferStatus.PENDING_APPROVAL, OfferStatus.SENT}
+                      or offer_expired(offer, now=now))
         else:
             preparation = session.get(OnboardingTask, task.target_id)
             closed = not preparation or preparation.status != OnboardingStatus.OPEN or preparation.offer.application.status != ApplicationStatus.ONBOARDING

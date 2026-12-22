@@ -10,6 +10,7 @@ ensure_runtime_dirs()
 reload_env()
 
 from sqlalchemy import delete, insert, select, update
+from sqlalchemy.orm import load_only
 from app.db import Base, SessionLocal, engine, init_db
 from app.migrations import backup_database
 from app.models import AuditLog, LoginSession, Notification, NotificationStatus, User
@@ -103,6 +104,9 @@ def main() -> None:
     change.add_argument("username")
     for flag in ("active", "admin", "approve-offers"):
         change.add_argument("--" + flag, choices=["yes", "no"])
+    approval = change.add_mutually_exclusive_group()
+    approval.add_argument("--offer-approver", metavar="主管账号", help="指定该经办人的 Offer 审批人")
+    approval.add_argument("--clear-offer-approver", action="store_true", help="解除该经办人的指定审批人")
     reset = commands.add_parser("reset-password", help="重置密码并启用账号")
     reset.add_argument("username")
     commands.add_parser("logout-all", help="撤销指定账号在所有设备的登录").add_argument("username")
@@ -126,7 +130,10 @@ def main() -> None:
         elif args.command == "reset-password":
             reset_password(session, args.username, password)
         else:
-            user = session.scalar(select(User).where(User.normalized_username == normalize_username(args.username)))
+            query = select(User).where(User.normalized_username == normalize_username(args.username))
+            if args.command == "logout-all":  # 强制退出可在业务库升级前执行。
+                query = query.options(load_only(User.id))
+            user = session.scalar(query)
             if user is None:
                 raise ValueError("指定账号不存在")
             if args.command in {"assign-legacy", "transfer"}:
@@ -144,6 +151,15 @@ def main() -> None:
             else:
                 changes = {key: value == "yes" for key, value in {"is_active": args.active, "is_admin": args.admin,
                            "can_approve_offers": args.approve_offers}.items() if value is not None}
+                if args.offer_approver is not None:
+                    approver_id = session.scalar(select(User.id).where(
+                        User.normalized_username == normalize_username(args.offer_approver),
+                        User.id != user.id, User.is_active, User.is_admin | User.can_approve_offers))
+                    if approver_id is None:
+                        raise ValueError("请指定其他已启用且有 Offer 审批权的账号")
+                    changes["offer_approver_id"] = approver_id
+                elif args.clear_offer_approver:
+                    changes["offer_approver_id"] = None
                 before = {key: getattr(user, key) for key in changes}
                 for key, value in changes.items():
                     setattr(user, key, value)

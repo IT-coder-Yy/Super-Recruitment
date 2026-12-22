@@ -13,6 +13,7 @@ from app.models import (
     Application, Candidate, FollowUpStatus, FollowUpTask, Interview, InterviewStatus, Job,
     Offer, OfferStatus, OnboardingStatus, OnboardingTask,
 )
+from app.services.offers import offer_expired
 from app.services.scheduling import DEFAULT_TIMEZONE
 
 
@@ -79,6 +80,7 @@ def build_workbench_context(
         Offer, Offer.created_at.desc(), Offer.id.desc())).where(Application.id.in_(application_ids))
     scope = select(Application.id).join(Job).where(Job.recruitment_type == recruitment_type)
     pending_offers = session.scalar(select(func.count(Offer.id)).where(Offer.status == OfferStatus.PENDING_APPROVAL,
+        Offer.expires_at.is_(None) | (Offer.expires_at > now),
         True if recruitment_type == "all" else Offer.application_id.in_(scope)))
     latest_offers = {offer.application_id: offer for offer in session.scalars(offers)}
     onboarding = dict(session.execute(select(OnboardingTask.application_id, func.count()).where(
@@ -156,6 +158,10 @@ def build_workbench_context(
                     card["action_href"] = f"/offers?recruitment_type={row.get('recruitment_type', 'autumn')}&offer_id={offer.id}"
                     card["facts"].append(("预计报到", offer.report_time or "待确认"))
                     card["note"] = "方案经人工审批后发放。" if offer.status in {OfferStatus.DRAFT, OfferStatus.PENDING_APPROVAL} else "查看 Offer 内容与候选人回复。"
+                    if offer_expired(offer, now=now):
+                        card["status_label"] = OFFER_LABELS["expired"]
+                        if offer.status not in {OfferStatus.SENT, OfferStatus.EXPIRED}:
+                            card["note"] = "更新有效期后重新提交审批。"
                 else:
                     card["note"] = "待准备 Offer 方案，可查看候选人的面试结论。"
                 card["action"] = "查看方案" if offer else "查看候选人"
@@ -239,6 +245,6 @@ def build_workbench_context(
         "reminders": [
             {"label": "待复核", "description": "查看资料与评估证据", "count": summary.get("pending_review", 0), "href": "/candidates", "icon": "file"},
             {"label": "待反馈", "description": "补充面试结论", "count": summary.get("pending_feedback", 0), "href": "/interviews", "icon": "calendar"},
-            {"label": "待审批", "description": "查看 Offer 方案", "count": pending_offers, "href": "/offers", "icon": "audit"},
+            {"label": "待审批", "description": "查看 Offer 方案", "count": pending_offers + summary.get("team_pending", 0), "href": "/offers", "icon": "audit"},
         ],
     }}

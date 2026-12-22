@@ -37,9 +37,20 @@
             <div class="field"><label for="supplement-email">邮箱</label><input class="input" type="email" id="supplement-email" name="email" value="{{ candidate.email or '' }}" placeholder="待补充邮箱"></div>
             <div class="field"><label for="supplement-skills">技能</label><input class="input" id="supplement-skills" name="skills" value="{{ profile.skills|join('；') if profile.skills else '' }}" placeholder="Python；FastAPI；SQL"></div>
           </div>
-          <div class="field"><label for="supplement-experience">经历</label><textarea class="textarea" id="supplement-experience" name="experience" placeholder="每行一条项目、实习或工作经历">{% for item in profile.projects %}{{ item.description }}{{ "\n" if not loop.last else "" }}{% endfor %}</textarea></div>
+          {% if profile.separate_projects %}
+          <small class="muted">每项可写多行。清空某项的描述并保存，即可删除该项。</small>
+          {% for item in profile.projects %}
+          <div class="field">
+            <label for="experience-{{ loop.index }}">经历 {{ loop.index }} · {{ item.title }}</label>
+            {% if item.evidence and item.evidence != item.description %}<small class="muted">原文证据：{{ item.evidence }}</small>{% endif %}
+            <textarea class="textarea" id="experience-{{ loop.index }}" name="experience_items">{{ "\n" }}{{ item.description }}</textarea>
+          </div>
+          {% endfor %}
+          {% endif %}
+          <div class="field"><label for="supplement-experience">{{ "新增经历" if profile.separate_projects else "经历" }}</label><textarea class="textarea" id="supplement-experience" name="experience" placeholder="每行一条项目、实习或工作经历">{% if not profile.separate_projects %}{{ profile.projects|map(attribute="description")|join("\n") }}{% endif %}</textarea></div>
           <div class="field"><label for="supplement-chat">聊天摘要</label><textarea class="textarea" id="supplement-chat" name="chat_summary" placeholder="补充初步沟通、到岗时间、意向城市等">{{ profile.chat_summary if profile.chat_summary != '暂无聊天记录，本地上传任务可后续补充。' else '' }}</textarea></div>
           <div class="field"><label for="supplement-note">备注</label><textarea class="textarea" id="supplement-note" name="note" placeholder="仅内部可见的补充备注">{{ profile.note if profile.note is defined else '' }}</textarea></div>
+          <small class="muted">更正姓名或邮箱会撤销原待预约链接和 Offer 链接。请重新核对收件人，未答复的 Offer 需重新审批。</small>
           <div class="form-actions"><button class="button button-primary" type="submit">保存补充资料</button></div>
         </form>
       </div>

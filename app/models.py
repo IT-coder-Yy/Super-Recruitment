@@ -195,6 +195,7 @@ class User(TimestampMixin, Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1", nullable=False)
     is_admin: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
     can_approve_offers: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
+    offer_approver_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
 
 
 class PendingUploadRemoval(Base):
@@ -675,6 +676,11 @@ class Offer(AccountOwned, TimestampMixin, Base):
     onboarding_tasks: Mapped[list[OnboardingTask]] = relationship(
         back_populates="offer", cascade="all, delete-orphan"
     )
+
+    @property
+    def recipient_matches(self) -> bool:
+        candidate = self.application.candidate
+        return (self.candidate_name, self.candidate_email) == (candidate.name, candidate.email)
 
 
 class OfferApproval(AccountOwned, TimestampMixin, Base):

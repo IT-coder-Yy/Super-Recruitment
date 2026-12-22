@@ -4,12 +4,15 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.adapters.tencent_meeting import MeetingError, MeetingQuotaError, TencentMeetingAdapter, verified_meeting
-from app.models import ApplicationStatus, Interview, InterviewSlot, InterviewSlotStatus, InterviewStatus
-from app.services.scheduling import DEFAULT_BUFFER_MINUTES, is_slot_available
+from app.config import session_secret
+from app.models import (Application, ApplicationStatus, Candidate, Interview, InterviewSlot, InterviewSlotStatus,
+                        InterviewStatus, Notification, NotificationStatus)
+from app.services.scheduling import (DEFAULT_BUFFER_MINUTES, BookingTokenError, create_booking_token, is_slot_available,
+                                     verify_booking_token)
 from app.services.workflow import add_interview_slot, lock_record, transition_application, write_audit_log
 from app.workbench import appointment_time
 
@@ -17,6 +20,39 @@ from app.workbench import appointment_time
 CREATION_PENDING = {"real_creating", "real_unknown"}
 CHANGE_PENDING = {"real_updating", "real_update_unknown", "real_cancelling", "real_cancel_unknown"}
 PENDING = CREATION_PENDING | CHANGE_PENDING
+
+
+def replace_invitation(session: Session, interview: Interview, *, actor: str = "HR") -> None:
+    interview.booking_token = create_booking_token({"application_id": interview.application_id}, session_secret())
+    write_audit_log(session, actor=actor, action="interview.booking_reissued", entity_type="interview",
+                    entity_id=interview.id, details={"reason": "收件人或预约内容变化"})
+
+
+def renew_invitations(session: Session, candidate_id: int | None = None) -> bool:
+    # 只换链接，保留原截止时间、时段和待核实的建会请求。
+    pending = select(Interview).join(Interview.application).where(
+        Application.status == ApplicationStatus.SCHEDULING,
+        Interview.status.in_([InterviewStatus.DRAFT, InterviewStatus.INVITED]),
+        Interview.confirmed_start_at.is_(None), Interview.booking_token.is_not(None),
+        Interview.booking_token_expires_at > datetime.now(timezone.utc))
+    if candidate_id is not None:
+        pending = pending.where(Application.candidate_id == candidate_id)
+    else:
+        # 升级前可能已更正邮箱。只核对当前链接的实际邮件，忽略此前轮次。
+        pending = pending.join(Application.candidate).where(select(Notification.id).where(
+            Notification.target_type == "interview", Notification.target_id == Interview.id,
+            Notification.channel == "email", Notification.status != NotificationStatus.MOCKED,
+            Notification.template == "interview_invite_" + func.substr(Interview.booking_token, -24),
+            Notification.recipient.is_distinct_from(Candidate.email)).exists())
+    renewed = False
+    for interview in session.scalars(pending):
+        try:
+            verify_booking_token(interview.booking_token, session_secret())
+        except BookingTokenError:
+            continue
+        replace_invitation(session, interview, actor="HR" if candidate_id is not None else "系统恢复")
+        renewed = True
+    return renewed
 
 
 def configure_interview(session: Session, interview: Interview, meeting_mode: str, location: str, interviewer: str) -> bool:

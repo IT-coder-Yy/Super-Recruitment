@@ -9,7 +9,7 @@ from sqlalchemy import select, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import AuditLog, Candidate, CandidateSource, DedupStatus, Evaluation
+from app.models import Application, AuditLog, Candidate, CandidateSource, DedupStatus
 from app.services.auth import current_actor
 from copy import deepcopy
 from app.schemas import CandidateCreate, CandidateSourceCreate
@@ -307,7 +307,69 @@ def candidate_facts(candidate: Candidate, *, sources: list[CandidateSource] | No
     return structured, migrated
 
 
-def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, Any], *, version: int, application_id: int | None = None) -> None:
+def candidate_for_edit(candidate: Candidate) -> tuple[dict, set[str]]:
+    """编辑和保存共用回填值，旧摘要只补缺失字段，不能覆盖主动清空的列表。"""
+    stored = candidate.structured_data or {}
+    structured, migrated = candidate_facts(candidate)
+    facts = structured["candidate"]
+    summary = stored.get("human_summary") or {}
+    if not stored.get("candidate") and not stored.get("manual_supplement"):
+        for key in ("skills", "project_experience"):
+            if key in stored:
+                facts[key] = stored[key]
+            elif not facts.get(key):
+                facts.pop(key, None)
+    facts.setdefault("skills", summary.get("skills") or [])
+    if "project_experience" not in facts:
+        facts["project_experience"] = [
+            {**item, "name": item.get("name") or item.get("title")} for item in summary.get("projects") or [] if isinstance(item, dict)]
+    facts.setdefault("note", summary.get("note", stored.get("note", "")))
+    return structured, migrated
+
+
+def application_chat(application: Application) -> str:
+    manual = (application.extra_data or {}).get("manual_chat")
+    if manual is not None:
+        return manual
+    return "\n".join(str(m.get("content", "")) for link in application.source_links for m in (link.source.raw_chat or []))
+
+
+def experience_text(item: dict) -> str:
+    return item.get("description") or item.get("evidence") or "待补充描述"
+
+
+def separate_experiences(descriptions: list[str]) -> bool:
+    return (any(len(text.splitlines()) != 1 for text in descriptions)
+            or len({text.strip() for text in descriptions}) != len(descriptions))
+
+
+def _edited_projects(projects: list[dict], text: str, items: list[str] | None) -> list[dict]:
+    descriptions = [experience_text(project) for project in projects]
+    result = []
+    saved = {}
+    if items is not None:
+        # 版本已核对。每项与原项目位置对应，空项只删除该项目。
+        if len(items) != len(projects):
+            raise ValueError("经历条数不符，请刷新后重新核对")
+        for project, original, value in zip(projects, descriptions, items):
+            if value.splitlines() == original.splitlines():
+                result.append(project)
+            elif value.strip():
+                result.append({**project, "description": value.strip().replace("\r\n", "\n")})
+    elif text.splitlines() == "\n".join(descriptions).splitlines():
+        return projects
+    elif separate_experiences(descriptions):
+        raise ValueError("存在多行或重复描述的经历，请刷新后分项编辑")
+    else:
+        saved = {desc.strip(): project for desc, project in zip(descriptions, projects)}
+    for line in text.splitlines():
+        line = line.strip()
+        if line:
+            result.append(saved.pop(line, None) or {"name": "人工确认经历", "description": line, "evidence": line})
+    return result
+
+
+def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, Any], *, version: int, application_id: int | None = None) -> set[str]:
     from app.services.workflow import write_audit_log
     from app.services.imports import build_human_summary
 
@@ -323,40 +385,61 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
     duplicate = find_duplicate_candidate(session, name=identity["name"], phone=identity["phone"])
     if duplicate and duplicate.id != candidate.id:
         raise ValueError("姓名与手机号已属于其他候选人，请人工核对，未自动合并")
-    structured, migrated = candidate_facts(candidate)
-    facts = structured.setdefault("candidate", {})
+    structured, migrated = candidate_for_edit(candidate)
+    facts = structured["candidate"]
+    changed = migrated | {key for key, value in identity.items() if value != getattr(candidate, key)}
     facts.update(identity)
-    if "skills" in changes:
-        facts["skills"] = [x.strip() for x in re.split(r"[\n,，;；]", changes["skills"] or "") if x.strip()]
-    if "experience" in changes:
-        facts["project_experience"] = [{"name": "人工确认经历", "description": x.strip(), "evidence": x.strip()}
-                                       for x in (changes["experience"] or "").splitlines() if x.strip()]
+    old_skills = facts.get("skills") or []
+    if isinstance(old_skills, str):
+        old_skills = [old_skills]
+    if "skills" in changes and changes["skills"] != "；".join(old_skills):
+        skills = [x.strip() for x in re.split(r"[\n,，;；]", changes["skills"] or "") if x.strip()]
+        if skills != old_skills:
+            facts["skills"] = skills
+            changed.add("skills")
+    if "experience" in changes or "experience_items" in changes:
+        original = [item for item in facts.get("project_experience") or [] if isinstance(item, dict)]
+        projects = _edited_projects(original, changes.get("experience") or "", changes.get("experience_items"))
+        if projects != original:
+            facts["project_experience"] = projects
+            changed.add("experience")
+    affected = []
     if "chat_summary" in changes:
         applications = [a for a in candidate.applications if application_id is None or a.id == application_id]
         if len(applications) != 1:
             raise ValueError("沟通记录需要指定本次投递，避免混入其他岗位")
         application = applications[0]
-        application.extra_data = {**(application.extra_data or {}), "manual_chat": changes["chat_summary"]}
-        write_audit_log(session, actor="HR", action="application.chat_revised", entity_type="application", entity_id=application.id,
-                        after_data={"manual_chat": changes["chat_summary"], "revision": revision + 1})
-    if "note" in changes:
+        if changes["chat_summary"].splitlines() != application_chat(application).splitlines():
+            application.extra_data = {**(application.extra_data or {}), "manual_chat": changes["chat_summary"]}
+            write_audit_log(session, actor="HR", action="application.chat_revised", entity_type="application", entity_id=application.id,
+                            after_data={"manual_chat": changes["chat_summary"], "revision": revision + 1})
+            changed.add("chat_summary")
+            affected = [application]
+    if "note" in changes and changes["note"] != facts.get("note", ""):
         facts["note"] = changes["note"]
-    structured["revision"] = revision + 1
-    structured["manual_fields"] = sorted(set(structured.get("manual_fields", [])) | set(changes))
-    structured["human_summary"] = build_human_summary(structured)
+        changed.add("note")
+    original_facts = before.get("candidate") or {}
+    if not {"skills", "project_experience"}.issubset(original_facts) and not migrated and not changed & {"skills", "experience"}:
+        # 未确认的原文解析结果不能因改备注、联系方式而写成所有投递的共同事实。
+        structured = {**before, "human_summary": dict(before.get("human_summary") or build_human_summary(structured))}
+        if original_facts:
+            structured["candidate"] = {**original_facts, **identity, "note": facts["note"]}
+    else:
+        structured["human_summary"] = build_human_summary(structured)
     structured["human_summary"]["note"] = facts.get("note", "")
+    structured["revision"] = revision + 1
+    structured["manual_fields"] = sorted(set(structured.get("manual_fields", [])) | changed)
     for key, value in identity.items():
         setattr(candidate, key, value)
     candidate.normalized_name = normalize_name(candidate.name)
     candidate.normalized_phone = normalize_phone(candidate.phone)
     candidate.structured_data = structured
-    changed_fields = set(changes) | migrated
-    if changed_fields & {"skills", "experience", "chat_summary"}:
-        for application in candidate.applications:
-            if changed_fields == {"chat_summary"} and application_id and application.id != application_id:
-                continue
-            for evaluation in application.evaluations:
-                evaluation.is_stale = True
+    if changed & {"skills", "experience"}:
+        affected = candidate.applications
+    for application in affected:
+        for evaluation in application.evaluations:
+            evaluation.is_stale = True
     write_audit_log(session, actor="HR", action="candidate.supplemented", entity_type="candidate", entity_id=candidate.id,
                     before_data=before, after_data=structured, details={"revision": revision + 1})
     session.flush()
+    return changed

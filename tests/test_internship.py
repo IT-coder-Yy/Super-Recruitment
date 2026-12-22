@@ -179,21 +179,23 @@ def test_internship_two_interviews_offer_approval_and_onboarding(env):
         assert [skips[kind]["result"] for kind in ("assessment", "written")] == ["skipped", "skipped"]
     for action in ("next_round", "offer"):
         booking = post(client, headers, f"/api/applications/{app_id}/schedule")
-        assert post(client, headers, f"/api/interviews/{booking['interview_id']}/send-invite")["status"] == "sent"
+        assert post(client, headers, f"/api/interviews/{booking['interview_id']}/send-invite",
+                    recipient="flow@example.test", booking_token=booking["booking_url"].rsplit("/", 1)[-1])["status"] == "sent"
         confirmed = client.post(booking["booking_url"] + "/confirm", data={"slot_id": booking["slots"][0]["id"]})
         assert confirmed.status_code == 200 and "打开腾讯会议" in confirmed.text
         post(client, headers, f"/api/interviews/{booking['interview_id']}/feedback", next_action=action, result="通过", comment="虚构面试证据")
     with factory() as session:
         assert session.scalars(select(Interview.round).where(Interview.application_id == app_id).order_by(Interview.round)).all() == [1, 2]
         offer = session.scalar(select(Offer).where(Offer.application_id == app_id))
-        assert offer.status == OfferStatus.PENDING_APPROVAL
+        assert offer.status == OfferStatus.DRAFT
         offer_id = offer.id
-    assert client.post(f"/api/offers/{offer_id}/send", headers=headers).status_code == 422
+    assert client.post(f"/api/offers/{offer_id}/send", headers=headers,
+                       data={"version": 0, "recipient": offer.candidate_email}).status_code == 422
     post(client, headers, f"/api/offers/{offer_id}/terms", version=0, company_name="虚构公司", job_title="虚构实习工程师",
         salary="300 元/天", subsidy="无", office_location="虚构办公区", report_location="虚构前台",
         report_time=utc_now().astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat(), expires_at=(utc_now() + timedelta(days=3)).isoformat())
     post(client, headers, f"/api/offers/{offer_id}/approve", version=1)
-    post(client, headers, f"/api/offers/{offer_id}/send")
+    post(client, headers, f"/api/offers/{offer_id}/send", version=1, recipient=offer.candidate_email)
     with factory() as session:
         token = session.get(Offer, offer_id).candidate_token
     assert client.post(f"/offer/{token}/respond", data={"accepted": "true"}).status_code == 200

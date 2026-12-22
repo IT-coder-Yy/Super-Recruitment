@@ -28,7 +28,7 @@ ADDED_COLUMNS = {
     "import_files": {"file_identity": "VARCHAR", "file_key": "VARCHAR"},
     "candidates": {"archived": "BOOLEAN NOT NULL DEFAULT 0"},
     "users": {"is_active": "BOOLEAN NOT NULL DEFAULT 1", "is_admin": "BOOLEAN NOT NULL DEFAULT 0",
-              "can_approve_offers": "BOOLEAN NOT NULL DEFAULT 0"},
+              "can_approve_offers": "BOOLEAN NOT NULL DEFAULT 0", "offer_approver_id": "INTEGER REFERENCES users(id)"},
     "interviews": {"meeting_id": "VARCHAR(32)", "meeting_request": "JSON"},
     "jobs": {"recruitment_type": "VARCHAR(20) NOT NULL DEFAULT 'autumn'"},
     "exam_resources": {"job_id": "INTEGER REFERENCES jobs(id)", "request_key": "VARCHAR(64)",
@@ -231,7 +231,7 @@ def prepare_upgrade(engine: Engine) -> Path | None:
     backup = None
     with engine.connect() as connection:
         version_pending = ("app_schema_versions" not in tables or
-                           connection.scalar(text("SELECT COUNT(*) FROM app_schema_versions WHERE version BETWEEN 1 AND 11")) != 11)
+                           connection.scalar(text("SELECT COUNT(*) FROM app_schema_versions WHERE version BETWEEN 1 AND 12")) != 12)
     if (pending or version_pending) and engine.dialect.name == "sqlite" and engine.url.database not in (None, ":memory:"):
         backup = backup_database(engine)
     with engine.begin() as connection:
@@ -536,6 +536,13 @@ def finish_upgrade(engine: Engine) -> list[dict]:
                         "(SELECT max(entity_id) FROM audit_logs WHERE entity_type=:kind), 0)) WHERE name=:table"),
                         {"table": table.name, "kind": table.name.removesuffix("s")})
             connection.execute(text("INSERT INTO app_schema_versions(version) VALUES (11)"))
+        if not connection.scalar(text("SELECT 1 FROM app_schema_versions WHERE version=12")):
+            # 旧版创建空单即待审。只恢复未填条款、未签发的草稿，保留审批历史。
+            offers = Base.metadata.tables["offers"]
+            connection.execute(offers.update().where(
+                offers.c.status == "pending_approval", offers.c.candidate_token.is_(None),
+                or_(offers.c.terms.is_(None), offers.c.terms == JSON.NULL)).values(status="draft"))
+            connection.execute(text("INSERT INTO app_schema_versions(version) VALUES (12)"))
         if engine.dialect.name == "sqlite" and connection.exec_driver_sql("PRAGMA foreign_key_check").fetchone():
             raise ValueError("迁移后的外键检查未通过，请保留失败副本并从备份恢复")
     return duplicates

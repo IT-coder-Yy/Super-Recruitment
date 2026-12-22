@@ -10,6 +10,7 @@ from app.main import app
 from app.models import Application, ApplicationStatus, AuditLog, Interview, InterviewSlot, InterviewSlotStatus, Notification
 from app.services import meetings
 from tests.test_demo_contracts import application, env, post
+from tests.test_interview_invite_notifications import invite_form
 
 
 ONSITE = {"meeting_mode": "onsite", "location": "测试园区 2 楼 <大厅>", "interviewer": "林老师"}
@@ -28,7 +29,8 @@ def test_onsite_booking_without_meeting_service(env, monkeypatch):
     monkeypatch.setenv("TENCENT_MEETING_TOKEN", "")
     booking = schedule(env, **ONSITE)
     url, ident = booking["booking_url"], booking["interview_id"]
-    invite = post(client, headers, f"/api/interviews/{ident}/send-invite")
+    path = f"/api/interviews/{ident}/send-invite"
+    invite = post(client, headers, path, **invite_form(client, path))
     assert invite["status"] == "sent"
     with factory() as session:
         mail = session.get(Notification, invite["notification_id"])

@@ -16,7 +16,7 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import delete, desc, func, or_, select, tuple_
+from sqlalchemy import delete, desc, func, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, defer, joinedload, load_only
 from starlette.middleware.sessions import SessionMiddleware
@@ -84,7 +84,8 @@ from app.workbench import STAGES, appointment_time, build_workbench_context, lat
 from app.interview_calendar import build_interview_calendar
 from app.services.auth import current_actor, current_user_id, normalize_username, verify_password
 from app.ownership import AccountAccessDenied, account_scope
-from app.services.candidates import normalize_name, normalize_phone, revise_candidate
+from app.services.candidates import (application_chat, candidate_for_edit, experience_text, normalize_name, normalize_phone,
+                                     revise_candidate, separate_experiences)
 from app.services.exporter import export_recruitment_csv, export_recruitment_xlsx
 from app.services.imports import (
     confirm_import_task,
@@ -98,17 +99,21 @@ from app.services.imports import (
     build_rule_parse,
 )
 from app.services.offers import (
+    OFFER_REAPPROVAL_STATUSES,
     authorize_handover_resend,
     approve_offer,
     beijing_time,
     issue_offer_link,
+    offer_email_template,
     offer_expired,
     offer_reply_status,
     save_offer_terms,
     return_offer,
+    revoke_offer_recipient,
     missing_offer_terms,
     create_offer,
     notify_internal,
+    notify_offer_review,
     record_export_run,
     respond_offer,
     record_offer_delivery,
@@ -287,6 +292,9 @@ def _foreign_resource(request: Request, user_id: int) -> bool:
               "notifications": Notification, "import/tasks": ImportTask, "exams/resources": ExamResource}
     match = re.match(r"^/(?:api/)?(" + "|".join(models) + r")/(\d+)(?:/|$)", request.url.path)
     targets = [(models[match[1]], int(match[2]))] if match else []
+    # 仅这两个操作允许指定主管代审，由 require_offer_approval 在写事务中校验归属。
+    if request.method == "POST" and re.fullmatch(r"/api/offers/\d+/(approve|return)", request.url.path):
+        targets = []
     for name, model in (("offer_id", Offer), ("application_id", Application), ("job_id", Job), ("resource_id", ExamResource)):
         value = request.query_params.get(name)
         if value and value.isdecimal():
@@ -351,6 +359,7 @@ async def require_authentication(request: Request, call_next):
         "username": user.username,
         "is_admin": user.is_admin,
         "can_approve_offers": user.is_admin or user.can_approve_offers,
+        "offer_approver_id": user.offer_approver_id,
     }
     admin_action = (path.startswith("/api/settings/llm") or path.startswith("/settings/llm")
                     or path == "/settings/wecom" or path == "/settings" and request.method == "POST")
@@ -519,10 +528,10 @@ def _candidate_page(session: Session, kind: str, params: CandidateListParams, *,
 def _candidate_profile(candidate: Candidate) -> dict[str, Any]:
     structured = candidate.structured_data or {}
     human_summary = structured.get("human_summary") if isinstance(structured, dict) else None
-    nested_candidate = structured.get("candidate") if isinstance(structured, dict) else None
-    data = nested_candidate if isinstance(nested_candidate, dict) else structured
-    if not isinstance(data, dict):
-        data = {}
+    editable = candidate_for_edit(candidate)[0]["candidate"] if isinstance(structured, dict) else {}
+    skills = editable.get("skills") or []
+    # 编辑框必须使用完整经历，摘要最多只有六条。
+    projects = _profile_experiences(editable.get("project_experience"))
 
     raw_chat_lines: list[str] = []
     for source in candidate.sources:
@@ -533,21 +542,18 @@ def _candidate_profile(candidate: Candidate) -> dict[str, Any]:
 
     if isinstance(human_summary, dict):
         headline = human_summary.get("headline")
-        skills = human_summary.get("skills") or []
         education = human_summary.get("education") or []
-        projects = human_summary.get("projects") or []
         internships = human_summary.get("internships") or []
         work_experience = human_summary.get("work_experience") or []
         chat_summary = human_summary.get("chat_summary")
         availability = human_summary.get("availability")
         missing_fields = human_summary.get("missing_fields") or []
         warnings = human_summary.get("warnings") or []
-        note = human_summary.get("note")
     else:
+        data = (structured.get("candidate") or structured) if isinstance(structured, dict) else {}
         headline = data.get("summary")
-        skills = data.get("skills") or []
         education = _profile_list(data.get("education"))
-        projects = _profile_experiences(data.get("project_experience")) or _profile_list(data.get("projects"))
+        projects = projects or _profile_list(data.get("projects"))
         internships = _profile_experiences(data.get("internship_experience"))
         work_experience = _profile_experiences(data.get("work_experience"))
         chat = structured.get("chat") if isinstance(structured, dict) else {}
@@ -556,7 +562,6 @@ def _candidate_profile(candidate: Candidate) -> dict[str, Any]:
         quality = structured.get("quality") if isinstance(structured, dict) else {}
         missing_fields = quality.get("missing_fields") if isinstance(quality, dict) else []
         warnings = quality.get("warnings") if isinstance(quality, dict) else []
-        note = data.get("note")
 
     if isinstance(skills, str):
         skills = [skills]
@@ -571,6 +576,7 @@ def _candidate_profile(candidate: Candidate) -> dict[str, Any]:
         "skills": skills,
         "education": education,
         "projects": projects,
+        "separate_projects": separate_experiences([experience_text(item) for item in projects if isinstance(item, dict)]),
         "internships": internships,
         "work_experience": work_experience,
         "chat_summary": chat_summary,
@@ -578,7 +584,7 @@ def _candidate_profile(candidate: Candidate) -> dict[str, Any]:
         "missing_fields": [{"candidate.name": "姓名", "candidate.phone": "手机", "candidate.email": "邮箱",
                             "candidate.skills": "技能", "job.title": "岗位名称"}.get(key, key) for key in missing_fields or []],
         "warnings": warnings or [],
-        "note": note or "",
+        "note": editable.get("note") or "",
     }
 
 
@@ -628,7 +634,7 @@ def _profile_experiences(value: Any) -> list[dict[str, str]]:
         result.append(
             {
                 "title": title,
-                "description": item.get("description") or item.get("evidence") or "待补充描述",
+                "description": experience_text(item),
                 "evidence": item.get("evidence") or item.get("description") or "",
             }
         )
@@ -934,6 +940,7 @@ def health() -> dict[str, str]:
 def workbench(request: Request, filters: Annotated[CandidateListParams, Query()], session: Session = Depends(get_db)):
     recruitment_type = _recruitment_type(request)
     summary = _dashboard_data(session, recruitment_type, breakdown=False)
+    summary["team_pending"] = _team_offers(session, request, count=True)
     pager = _candidate_page(session, recruitment_type, filters, board=True)
     rows = pager["rows"]
     return _render(
@@ -1012,7 +1019,7 @@ def candidate_detail(
     exam_receipt = _saved_exam_receipt(session, selected, kind) if selected and kind in exams.KINDS else None
     selected = selected or next(iter(candidate.applications), None)
     if selected:
-        profile["chat_summary"] = (selected.extra_data or {}).get("manual_chat", "\n".join(str(m.get("content", "")) for link in selected.source_links for m in (link.source.raw_chat or [])))
+        profile["chat_summary"] = application_chat(selected)
     audits = session.scalars(
         select(AuditLog)
         .where(
@@ -1046,6 +1053,7 @@ def supplement_candidate_api(
     email: str | None = Form(None),
     skills: str | None = Form(None),
     experience: str | None = Form(None),
+    experience_items: list[str] | None = Form(None),
     chat_summary: str | None = Form(None),
     note: str | None = Form(None),
     version: int = Form(...),
@@ -1057,15 +1065,26 @@ def supplement_candidate_api(
         raise HTTPException(404, "候选人不存在")
     changes = {key: value for key, value in {
         "name": name, "phone": phone, "email": email, "skills": skills,
-        "experience": experience, "chat_summary": chat_summary, "note": note,
+        "experience": experience, "experience_items": experience_items, "chat_summary": chat_summary, "note": note,
     }.items() if value is not None}
     try:
-        revise_candidate(session, candidate, changes, version=version, application_id=application_id)
+        changed = revise_candidate(session, candidate, changes, version=version, application_id=application_id)
+        message = "资料已保存"
+        if changed & {"name", "email"}:
+            if meetings.renew_invitations(session, candidate.id):
+                message += "。原待预约链接已作废，请核对新收件人后再发邀请"
+            offers = session.scalars(select(Offer).join(Offer.application).where(
+                Application.candidate_id == candidate.id, or_(Offer.candidate_token.is_not(None),
+                    Offer.status.in_(OFFER_REAPPROVAL_STATUSES)))).all()
+            for offer in offers:
+                revoke_offer_recipient(session, offer)
+            if offers:
+                message += "。原 Offer 链接已撤销，待答复的 Offer 需重新提交审批"
         session.commit()
     except ValueError as exc:
         session.rollback()
         raise HTTPException(409, str(exc)) from exc
-    return {"ok": True, "message": "资料已保存；受影响的旧评估已标记过期", "revision": candidate.structured_data["revision"]}
+    return {"ok": True, "message": message, "revision": candidate.structured_data["revision"]}
 
 
 @app.post("/api/candidates/{candidate_id}/archive")
@@ -1176,6 +1195,30 @@ def interviews_page(request: Request, session: Session = Depends(get_db)):
     )
 
 
+def _active_reviewer_id(user_id: int):
+    # 读取待审列表和写入审批决定时，都用当前权限，避免请求途中被撤权。
+    return select(User.id).where(User.id == user_id, User.is_active,
+                                 User.is_admin | User.can_approve_offers).correlate(None).scalar_subquery()
+
+
+def _team_offers(session: Session, request: Request, *, count: bool = False):
+    """跨账号只投影指定经办人已提交的审批材料，不加载候选人档案和发放凭证。"""
+    user = request.state.current_user
+    if not user["can_approve_offers"]:
+        return 0 if count else []
+    query = select(Offer.id, User.username, Offer.candidate_name, Offer.candidate_email, Offer.terms, Offer.content).join(
+        User, User.id == Offer.owner_user_id).join(Offer.application).join(Application.job).where(
+        User.offer_approver_id == _active_reviewer_id(user["id"]), User.is_active,
+        Application.status == ApplicationStatus.OFFER_PENDING, Offer.status == OfferStatus.PENDING_APPROVAL,
+        Offer.terms["revision"].as_integer() > 0, Offer.expires_at > datetime.now(timezone.utc))
+    kind = _recruitment_type(request)
+    if kind != "all":
+        query = query.where(Job.recruitment_type == kind)
+    if count:
+        return session.connection().scalar(query.with_only_columns(func.count(Offer.id)))
+    return session.connection().execute(query.order_by(Offer.updated_at)).all()
+
+
 @app.get("/offers")
 def offers_page(
     request: Request,
@@ -1191,6 +1234,7 @@ def offers_page(
         "offers.html",
         "offers",
         offers=offers,
+        team_offers=_team_offers(session, request),
         expired_offer_ids={item.id for item in [*offers, selected_offer] if item and offer_expired(item)},
         selected_offer=selected_offer,
         offer_detail=_offer_detail(session, selected_offer) if selected_offer else None,
@@ -1890,7 +1934,8 @@ def change_interview_meeting(interview_id: int, action: str = Form(...), revisio
 @app.post("/api/interviews/{interview_id}/send-invite")
 def send_interview_invite_api(
     interview_id: int,
-    request: Request,
+    recipient: str = Form(""),
+    booking_token: str = Form(""),
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
@@ -1907,6 +1952,12 @@ def send_interview_invite_api(
     if not candidate.email:
         raise HTTPException(422, "候选人邮箱缺失，请先在候选人详情补充邮箱")
     token = interview.booking_token
+    if recipient != candidate.email or booking_token != token:
+        raise HTTPException(409, "请刷新页面，重新确认收件人和预约安排后再发送")
+    mail = select(Notification).where(
+        Notification.target_type == "interview", Notification.target_id == interview.id,
+        Notification.channel == "email", Notification.status != NotificationStatus.MOCKED,
+    )
     booking_url = public_url(f"/schedule/{token}")
     try:
         booking = interview.meeting_request or {}
@@ -1915,39 +1966,45 @@ def send_interview_invite_api(
         else:
             TencentMeetingAdapter()  # 在发出预约链接前校验建会配置。
             instructions = "确认后请按预约结果页显示的会议信息参加面试。"
-        result = send_email_notification(
-            session,
-            recipient=candidate.email,
-            subject=f"{interview.application.job.title} 面试时间确认",
-            content=(
-                f"{candidate.name or '同学'}，你好。\n\n"
-                f"请打开以下链接选择一个面试时间。{instructions}\n\n"
-                f"{booking_url}\n\n"
-                "如时间不合适，请联系招聘负责人。"
-            ),
-            target_type="interview",
-            target_id=interview.id,
-            template="interview_invite_" + token[-24:],
+        subject = f"{interview.application.job.title} 面试时间确认"
+        content = (
+            f"{candidate.name or '同学'}，你好。\n\n"
+            f"请打开以下链接选择一个面试时间。{instructions}\n\n"
+            f"{booking_url}\n\n"
+            "如时间不合适，请联系招聘负责人。"
+        )
+        template = "interview_invite_" + token[-24:]
+        previous = session.scalar(mail.where(Notification.template == template).order_by(Notification.id.desc()).limit(1))
+        # 兼容升级前已更正邮箱、旧链接仍在使用的邀请，不能重放旧邮件。
+        if previous and (previous.recipient, previous.subject, previous.content) != (recipient, subject, content):
+            meetings.replace_invitation(session, interview)
+            session.commit()
+            raise HTTPException(409, "旧预约链接已作废，请刷新后重新确认收件人和预约安排")
+        unsettled = mail.where(Notification.status.in_([NotificationStatus.SENDING, NotificationStatus.UNKNOWN]))
+        if session.scalar(select(unsettled.exists())):
+            raise HTTPException(409, "本次面试仍有邮件发送中或结果未知，请先在通知中心核实")
+        result = previous if previous and previous.status == NotificationStatus.SENT else send_email_notification(
+            session, recipient=recipient, subject=subject, content=content,
+            target_type="interview", target_id=interview.id, template=template,
         )
         # 发信会提交事务。登记群通知和审计前，再次核对面试及预约链接。
         if lock_record(session, Interview, interview_id).booking_token != token:
-            raise ValueError("预约链接已变更，请刷新后重试")
+            raise ValueError("预约链接已变更，请先在通知中心核对发送结果，再刷新页面")
     except ValueError as exc:
         session.rollback()
         raise HTTPException(409, str(exc)) from exc
-    write_audit_log(
-        session,
-        actor="排期Agent",
-        action="interview.invite_sent" if result.status == NotificationStatus.SENT else "interview.invite_attempted",
-        entity_type="interview",
-        entity_id=interview.id,
-        after_data={
-            "email": _mask_email(candidate.email),
-            "notification_status": result.status.value,
-            "booking_url": booking_url,
-        },
-    )
-    if result.status == NotificationStatus.SENT:
+    sent = result.status == NotificationStatus.SENT
+    # 邮件可能已落库，但进程在登记审计和群提醒前中断。旧审计只记了链接。
+    mail_id = AuditLog.after_data["notification_id"].as_integer()
+    receipt = select(AuditLog.id).filter_by(
+        action="interview.invite_sent", entity_type="interview", entity_id=interview.id,
+    ).where((mail_id == result.id) | (mail_id.is_(None) & (AuditLog.after_data["booking_url"].as_string() == booking_url)))
+    if not sent or session.scalar(receipt) is None:
+        write_audit_log(session, actor="排期Agent", action="interview.invite_sent" if sent else "interview.invite_attempted",
+                        entity_type="interview", entity_id=interview.id,
+                        after_data={"email": _mask_email(result.recipient), "notification_id": result.id,
+                                    "notification_status": result.status.value, "booking_url": booking_url})
+    if sent:
         notify_internal(
             session,
             title="面试预约链接已生成",
@@ -1988,21 +2045,35 @@ def create_offer_api(
         raise HTTPException(422, str(exc)) from exc
 
 
-def require_offer_approval(request: Request) -> None:
-    if not request.state.current_user["can_approve_offers"]:
+def require_offer_approval(offer_id: int, request: Request, session: Session = Depends(get_db)) -> int:
+    user = request.state.current_user
+    if not user["can_approve_offers"]:
         raise HTTPException(403, "当前账号没有此操作权限")
+    # 与审批写入共用事务。指定主管后，即使经办人另有审批权也不能自批。
+    owners = select(User.id).where(User.is_active,
+        func.coalesce(User.offer_approver_id, User.id) == _active_reviewer_id(user["id"]))
+    owner_id = session.connection().scalar(update(Offer).where(
+        Offer.id == offer_id, Offer.owner_user_id.in_(owners),
+        or_(Offer.owner_user_id == user["id"], (Offer.status == OfferStatus.PENDING_APPROVAL)
+            & (Offer.terms["revision"].as_integer() > 0)),
+    ).values(updated_at=Offer.updated_at).returning(Offer.owner_user_id))
+    if owner_id is None:
+        raise HTTPException(403, "当前账号无权审批或该版本已不在待审列表，请刷新后核对")
+    return owner_id
 
 
-@app.post("/api/offers/{offer_id}/approve", dependencies=[Depends(require_offer_approval)])
+@app.post("/api/offers/{offer_id}/approve")
 def approve_offer_api(
     offer_id: int,
     reason: str = Form("单级审批通过"),
     version: int = Form(...),
+    owner_id: int = Depends(require_offer_approval),
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
-        offer = approve_offer(session, offer_id, reason=reason, version=version)
-        session.commit()
+        with account_scope(owner_id):
+            offer = approve_offer(session, offer_id, reason=reason, version=version)
+            session.commit()
         return {"ok": True, "offer_id": offer.id, "status": offer.status.value}
     except ValueError as exc:
         session.rollback()
@@ -2052,13 +2123,21 @@ def share_offer(offer_id: int, version: int = Form(...), session: Session = Depe
 
 @app.post("/api/offers/{offer_id}/send")
 def send_offer_api(
-    offer_id: int, session: Session = Depends(get_db)
+    offer_id: int, version: int = Form(...), recipient: str = Form(...), session: Session = Depends(get_db)
 ) -> dict[str, Any]:
     try:
-        offer = send_offer(session, offer_id)
+        offer = send_offer(session, offer_id, version=version, recipient=recipient)
+        if not offer.candidate_token or offer.terms.get("revision") != version:
+            session.rollback()
+            raise HTTPException(409, "发信期间原链接已撤销，请在通知中心核实邮件结果并重新审批")
+        notification = session.scalar(select(Notification).where(
+            Notification.target_type == "offer", Notification.target_id == offer.id, Notification.channel == "email",
+            Notification.template == offer_email_template(offer), Notification.recipient == recipient,
+            Notification.status != NotificationStatus.MOCKED).order_by(Notification.id.desc()).limit(1))
+        if not notification:
+            raise ValueError("本版 Offer 已结束，未发送邮件，请刷新后核对")
         session.commit()
-        notification = session.scalar(select(Notification).where(Notification.target_type == "offer", Notification.target_id == offer.id, Notification.channel == "email").order_by(Notification.id.desc()))
-        return {**(notification_result(notification) if notification else {"ok": True}),
+        return {**notification_result(notification),
                 "offer_id": offer.id, "status": offer.status.value, "candidate_email": offer.candidate_email,
                 "offer_url": public_url(f"/offer/{offer.candidate_token}")}
     except ValueError as exc:
@@ -2075,6 +2154,7 @@ def offers_api(request: Request, session: Session = Depends(get_db)) -> list[dic
             "id": offer.id,
             "application_id": offer.application_id,
             "status": offer.status.value,
+            "version": (offer.terms or {}).get("revision", 0),
             "candidate_name": offer.candidate_name,
             "candidate_email": offer.candidate_email,
             "job_title": offer.job_title,
@@ -2090,7 +2170,7 @@ def offers_api(request: Request, session: Session = Depends(get_db)) -> list[dic
 @app.get("/offer/{token}")
 def public_offer_page(token: str, request: Request, session: Session = Depends(get_db)):
     offer = session.scalar(select(Offer).where(Offer.candidate_token == token))
-    if offer is None:
+    if offer is None or not offer.recipient_matches:
         raise HTTPException(404, "Offer 链接不存在")
     reply_status = offer_reply_status(session, offer)
     if not reply_status and offer.status in {OfferStatus.DRAFT, OfferStatus.PENDING_APPROVAL, OfferStatus.APPROVED}:
@@ -2515,24 +2595,31 @@ def notification_result(notification: Notification) -> dict:
                         "sending": "发送处理中，请勿重复提交", "unknown": "送达结果未知，请先在通知中心核实"}.get(notification.status.value, notification.status.value)}
 
 
+async def _offer_terms_form(request: Request):
+    return dict(await request.form())
+
+
 @app.post("/api/offers/{offer_id}/terms")
-async def edit_offer_terms_api(offer_id: int, request: Request, session: Session = Depends(get_db)):
+def edit_offer_terms_api(offer_id: int, form: dict = Depends(_offer_terms_form), session: Session = Depends(get_db)):
     try:
-        form = dict(await request.form())
         offer = save_offer_terms(session, offer_id, form, version=int(form.pop("version")))
+        notice = notify_offer_review(session, offer)
         session.commit()
-        return {"ok": True, "message": "条款已保存，需要重新审批", "revision": offer.terms["revision"]}
+        return {"ok": True, **notice, "revision": offer.terms["revision"]}
     except (ValueError, KeyError) as exc:
         session.rollback()
         raise HTTPException(409, str(exc)) from exc
 
 
-@app.post("/api/offers/{offer_id}/return", dependencies=[Depends(require_offer_approval)])
-def return_offer_api(offer_id: int, version: int = Form(...), reason: str = Form(...), session: Session = Depends(get_db)):
+@app.post("/api/offers/{offer_id}/return")
+def return_offer_api(offer_id: int, version: int = Form(...), reason: str = Form(...),
+                     owner_id: int = Depends(require_offer_approval), session: Session = Depends(get_db)):
     try:
-        return_offer(session, offer_id, version=version, reason=reason)
-        session.commit()
-        return {"ok": True, "message": "已退回修改"}
+        with account_scope(owner_id):
+            offer = return_offer(session, offer_id, version=version, reason=reason)
+            notice = notify_offer_review(session, offer)
+            session.commit()
+        return {"ok": True, **notice}
     except ValueError as exc:
         session.rollback()
         raise HTTPException(409, str(exc)) from exc

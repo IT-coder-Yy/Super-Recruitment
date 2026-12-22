@@ -504,7 +504,7 @@ def _application_rows(session: Session, recruitment_type: str = "all", *, ids=No
     return [_summary_row(*row) for row in session.execute(query)]
 
 
-def _candidate_page(session: Session, kind: str, params: CandidateListParams, *, board: bool = False):
+def _candidate_query(kind: str, params: CandidateListParams, *, board: bool = False):
     query = select(Application.id).select_from(Application).join(Application.job).join(Application.candidate).where(
         Candidate.archived.is_(False if board else params.archived))
     if kind != "all":
@@ -522,6 +522,11 @@ def _candidate_page(session: Session, kind: str, params: CandidateListParams, *,
     if keyword:
         query = query.where(or_(*(column.icontains(keyword, autoescape=True)
                                   for column in (Candidate.name, Candidate.phone, Job.title, Application.owner))))
+    return query, jobs
+
+
+def _candidate_page(session: Session, kind: str, params: CandidateListParams, *, board: bool = False):
+    query, jobs = _candidate_query(kind, params, board=board)
     counts = dict(session.execute(query.with_only_columns(Application.status, func.count()).group_by(Application.status)).all())
     total = sum(counts.values())
     ids = query.order_by(Application.updated_at.desc(), Application.id.desc()).offset((params.page - 1) * params.limit).limit(params.limit)
@@ -647,7 +652,8 @@ def _profile_experiences(value: Any) -> list[dict[str, str]]:
 
 def _navigation_counts(session: Session, recruitment_type: str) -> dict[str, int]:
     ids = _application_ids(recruitment_type)
-    pending = select(func.count(Application.id)).where(Application.id.in_(ids),
+    pending = select(func.count(Application.id)).join(Application.candidate).where(
+        Candidate.archived.is_(False), Application.id.in_(ids),
         Application.status.in_([ApplicationStatus.CAPTURED, ApplicationStatus.NEEDS_REVIEW, ApplicationStatus.EVALUATION_REVIEW]))
     overdue = select(func.count(FollowUpTask.id)).where(FollowUpTask.status == FollowUpStatus.OPEN,
         FollowUpTask.due_at <= datetime.now(timezone.utc))
@@ -1184,9 +1190,10 @@ def import_page(request: Request, job_id: int | None = None, page: int = Query(1
 
 @app.get("/evaluations")
 def evaluations_page(request: Request, session: Session = Depends(get_db)):
+    ids, _ = _candidate_query(_recruitment_type(request), CandidateListParams())
     rows = [
         row
-        for row in _application_rows(session, _recruitment_type(request))
+        for row in _application_rows(session, ids=ids)
         if row["evaluation_id"] or row["status"] in {"captured", "parsed", "deduplicated", "evaluation_review", "on_hold"}
     ]
     return _render(request, session, "evaluations.html", "evaluations", rows=rows)
@@ -2423,9 +2430,10 @@ def resolve_followup(task_id: int, session: Session = Depends(get_db)) -> dict[s
     return {"ok": True, "id": task.id, "status": task.status.value}
 
 
-def _export_rows(session: Session, recruitment_type: str = "all") -> list[dict[str, Any]]:
+def _export_rows(session: Session, recruitment_type: str, filters: CandidateListParams) -> list[dict[str, Any]]:
+    ids, _ = _candidate_query(recruitment_type, filters)
     records = []
-    for application, evaluation, attempt, interview in session.execute(_applications_query(_application_ids(recruitment_type))):
+    for application, evaluation, attempt, interview in session.execute(_applications_query(ids)):
         row = _summary_row(application, evaluation, attempt, interview)
         records.append({
             "candidate_name": row["candidate_name"],
@@ -2445,8 +2453,8 @@ def _export_rows(session: Session, recruitment_type: str = "all") -> list[dict[s
 
 
 @app.get("/api/exports/recruitment.xlsx")
-def export_xlsx_api(request: Request, session: Session = Depends(get_db)) -> Response:
-    rows = _export_rows(session, _recruitment_type(request))
+def export_xlsx_api(request: Request, filters: Annotated[CandidateListParams, Query()], session: Session = Depends(get_db)) -> Response:
+    rows = _export_rows(session, _recruitment_type(request), filters)
     content = export_recruitment_xlsx(rows)
     record_export_run(
         session,
@@ -2465,8 +2473,8 @@ def export_xlsx_api(request: Request, session: Session = Depends(get_db)) -> Res
 
 
 @app.get("/api/exports/recruitment.csv")
-def export_csv_api(request: Request, session: Session = Depends(get_db)) -> Response:
-    rows = _export_rows(session, _recruitment_type(request))
+def export_csv_api(request: Request, filters: Annotated[CandidateListParams, Query()], session: Session = Depends(get_db)) -> Response:
+    rows = _export_rows(session, _recruitment_type(request), filters)
     content = export_recruitment_csv(rows)
     record_export_run(
         session,

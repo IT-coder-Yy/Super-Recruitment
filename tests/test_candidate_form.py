@@ -8,7 +8,7 @@ import pytest
 import app.accounts  # 先加载账号配置，避免首次建测试账号时覆盖模型替身设置。
 from app.ai.service import AIService
 from app.models import Application, Candidate, Evaluation
-from app.services.evaluations import evaluate_application_record
+from app.services.evaluations import evaluate_application_record, matching_input
 from app.services.workflow import create_application, get_or_create_job_version
 from tests.test_demo_contracts import application, env
 
@@ -114,6 +114,43 @@ def test_form_stales_only_affected_evaluations(env, field, stale):
             assert session.get(Candidate, record.candidate_id).structured_data["candidate"]["project_experience"] == projects
         if field != "chat_summary":
             assert "manual_chat" not in (session.get(Application, record.id).extra_data or {})
+
+
+def test_note_preserves_legacy_resume_without_structured_facts(env):
+    with env[2]() as session:
+        record = application(session)
+        record.candidate.structured_data = {}
+        job, jd, _ = get_or_create_job_version(session, {
+            "platform": "test", "source_job_id": "other", "title": "无简历的岗位", "jd_raw": "Rust",
+        })
+        other, _ = create_application(session, {
+            "candidate_id": record.candidate_id, "job_id": job.id, "job_version_id": jd.id,
+        })
+        session.commit()
+        evaluations = [evaluate_application_record(session, app)["evaluation_id"] for app in (record, other)]
+    save_form(env, record, note="已核对")
+    with env[2]() as session:
+        for ident, counts in zip(evaluations, [(1, 2), (0, 0)]):
+            evaluation = session.get(Evaluation, ident)
+            facts = matching_input(evaluation.application)["candidate"]
+            assert facts == evaluation.input_snapshot["candidate"] and not evaluation.is_stale
+            assert (len(facts["project_experience"]), len(facts["skills"])) == counts
+
+
+@pytest.mark.parametrize("legacy", [{}, {"skills": "Rust"}, {"candidate": {"skills": ["Rust"]}}])
+def test_note_preserves_legacy_summary_when_original_resume_is_missing(env, legacy):
+    with env[2]() as session:
+        record = application(session)
+        record.source.raw_resume = ""
+        summary = {"skills": ["Rust"], "projects": [
+            {"title": name, "description": "开发工具", "evidence": name} for name in ("项目甲", "项目乙")]}
+        record.candidate.structured_data = {**legacy, "human_summary": summary}
+        session.commit()
+    save_form(env, record, note="已核对")
+    with env[2]() as session:
+        data = session.get(Candidate, record.candidate_id).structured_data
+        assert data["human_summary"] == {**summary, "note": "已核对"}
+        assert data["manual_fields"] == ["note"]
 
 
 @pytest.mark.parametrize("field, stale", [("note", False), ("experience", True)])

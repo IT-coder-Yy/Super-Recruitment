@@ -389,9 +389,12 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
     facts = structured["candidate"]
     changed = migrated | {key for key, value in identity.items() if value != getattr(candidate, key)}
     facts.update(identity)
-    if "skills" in changes and changes["skills"] != "；".join(facts.get("skills") or []):
+    old_skills = facts.get("skills") or []
+    if isinstance(old_skills, str):
+        old_skills = [old_skills]
+    if "skills" in changes and changes["skills"] != "；".join(old_skills):
         skills = [x.strip() for x in re.split(r"[\n,，;；]", changes["skills"] or "") if x.strip()]
-        if skills != (facts.get("skills") or []):
+        if skills != old_skills:
             facts["skills"] = skills
             changed.add("skills")
     if "experience" in changes or "experience_items" in changes:
@@ -415,10 +418,17 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
     if "note" in changes and changes["note"] != facts.get("note", ""):
         facts["note"] = changes["note"]
         changed.add("note")
+    original_facts = before.get("candidate") or {}
+    if not {"skills", "project_experience"}.issubset(original_facts) and not migrated and not changed & {"skills", "experience"}:
+        # 未确认的原文解析结果不能因改备注、联系方式而写成所有投递的共同事实。
+        structured = {**before, "human_summary": dict(before.get("human_summary") or build_human_summary(structured))}
+        if original_facts:
+            structured["candidate"] = {**original_facts, **identity, "note": facts["note"]}
+    else:
+        structured["human_summary"] = build_human_summary(structured)
+    structured["human_summary"]["note"] = facts.get("note", "")
     structured["revision"] = revision + 1
     structured["manual_fields"] = sorted(set(structured.get("manual_fields", [])) | changed)
-    structured["human_summary"] = build_human_summary(structured)
-    structured["human_summary"]["note"] = facts.get("note", "")
     for key, value in identity.items():
         setattr(candidate, key, value)
     candidate.normalized_name = normalize_name(candidate.name)

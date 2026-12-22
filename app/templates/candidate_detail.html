@@ -149,7 +149,7 @@
 
         <section class="tab-panel" data-tab-panel="evaluation">
           {% for e in evaluation_history if current and e.application_id == current.id %}
-          <details class="technical-details"><summary>评估 #{{ e.id }} · {{ e.model }} · 规则 {{ e.evaluation_version }} · {{ e.total_score }} 分 · {{ '已过期' if e.is_stale else '已保存' }} · {{ e.created_at }}</summary><p>{{ e.reason }}</p><pre>{{ e.input_snapshot|default({'说明':'历史输入版本未记录'},true)|tojson(indent=2) }}</pre></details>
+          <details class="technical-details"><summary>评估 #{{ e.id }} · {{ e.model }} · 规则 {{ e.evaluation_version }} · {{ e.total_score }} 分 · {{ '已过期' if e.is_stale else '已保存' }} · {{ e.created_at|beijing_label }}</summary><p>{{ e.reason }}</p><pre>{{ e.input_snapshot|default({'说明':'历史输入版本未记录'},true)|tojson(indent=2) }}</pre></details>
           {% endfor %}
           {% if current and current.dimensions %}
           <div class="stack">
@@ -211,7 +211,7 @@
             <div class="activity-item">
               <span class="activity-dot"></span>
               <span>{{ log.actor }} · {{ log.action }}</span>
-              <time class="activity-time">{{ log.created_at }}</time>
+              <time class="activity-time">{{ log.created_at|beijing_label }}</time>
             </div>
             {% else %}
             <p class="muted">暂无操作记录</p>

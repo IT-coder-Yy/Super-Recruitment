@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from enum import Enum
 from zoneinfo import ZoneInfo
 import hmac
 import mimetypes
@@ -179,6 +178,7 @@ app.mount("/static", StaticFiles(directory=ROOT_DIR / "app" / "static"), name="s
 templates = Jinja2Templates(directory=ROOT_DIR / "app" / "templates")
 templates.env.filters["appointment_time"] = appointment_time
 templates.env.filters["beijing_time"] = beijing_time
+templates.env.filters["beijing_label"] = lambda value: f"{beijing_time(value):%Y-%m-%d %H:%M:%S}（北京时间）"
 templates.env.tests["local_link"] = local_link
 
 PUBLIC_EXACT_PATHS = {"/health", "/login", "/register", "/favicon.ico"}
@@ -419,14 +419,6 @@ def _csrf_form_valid(request: Request, csrf_token: str) -> bool:
 def _ensure_csrf_form(request: Request, csrf_token: str) -> None:
     if not _csrf_form_valid(request, csrf_token):
         raise HTTPException(403, "CSRF 校验失败，请刷新页面后重试")
-
-
-def _value(value: Any) -> Any:
-    if isinstance(value, Enum):
-        return value.value
-    if isinstance(value, datetime):
-        return value.isoformat()
-    return value
 
 
 def _latest(items: list[Any]) -> Any | None:
@@ -2288,9 +2280,9 @@ def offers_api(request: Request, response: Response, filters: Annotated[OfferLis
             "candidate_email": offer.candidate_email,
             "job_title": offer.job_title,
             "recruitment_type": offer.application.job.recruitment_type,
-            "sent_at": offer.sent_at.isoformat() if offer.sent_at else None,
+            "sent_at": beijing_time(offer.sent_at).isoformat() if offer.sent_at else None,
             "candidate_token": offer.candidate_token,
-            "created_at": offer.created_at.isoformat(),
+            "created_at": beijing_time(offer.created_at).isoformat(),
         }
         for offer in pager["rows"]
     ]
@@ -2364,8 +2356,8 @@ def onboarding_api(request: Request, response: Response, filters: Annotated[Onbo
             "recruitment_type": task.offer.application.job.recruitment_type,
             "title": task.title,
             "status": task.status.value,
-            "due_at": task.due_at.isoformat() if task.due_at else None,
-            "completed_at": task.completed_at.isoformat() if task.completed_at else None,
+            "due_at": beijing_time(task.due_at).isoformat() if task.due_at else None,
+            "completed_at": beijing_time(task.completed_at).isoformat() if task.completed_at else None,
         }
         for task in pager["rows"]
     ]
@@ -2458,7 +2450,7 @@ def followups_api(request: Request, session: Session = Depends(get_db)) -> list[
             "owner": task.owner,
             "reason": task.reason,
             "suggested_action": task.suggested_action,
-            "due_at": _value(task.due_at),
+            "due_at": beijing_time(task.due_at).isoformat() if task.due_at else None,
         }
         for task in tasks
     ]
@@ -2486,12 +2478,12 @@ def _export_rows(session: Session, recruitment_type: str, filters: CandidateList
             "status": row["status_label"],
             "total_score": row["score"],
             "owner": row["owner"],
-            "interview_time": row["interview_time"],
+            "interview_time": appointment_time(row["interview_time"]) if row["interview_time"] else None,
             "assessment": row["exam_decisions"].get("assessment", {}).get("result", "历史未记录 / 未办理"),
             "written": row["exam_decisions"].get("written", {}).get("result", "历史未记录 / 未办理"),
             "onboarding_state": (application.extra_data or {}).get("onboarding", {}).get("state", ""),
             "actual_date": (application.extra_data or {}).get("onboarding", {}).get("actual_date", ""),
-            "updated_at": row["updated_at"],
+            "updated_at": beijing_time(row["updated_at"]),
         })
     return records
 
@@ -2558,7 +2550,7 @@ def audit_api(session: Session = Depends(get_db)) -> list[dict[str, Any]]:
             "entity_type": log.entity_type,
             "entity_id": log.entity_id,
             "details": log.details,
-            "created_at": log.created_at.isoformat(),
+            "created_at": beijing_time(log.created_at).isoformat(),
         }
         for log in logs
     ]

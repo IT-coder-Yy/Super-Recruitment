@@ -13,7 +13,7 @@
   <div class="table-wrap"><table class="data-table" id="followupTable"><thead><tr><th>任务与建议</th><th>负责人</th><th>截止时间</th><th>状态</th><th class="action-cell">操作</th></tr></thead><tbody>
     {% for task in tasks %}<tr>
       <td class="workflow-description"><strong>{{ task.reason or task.rule_code }}</strong><small>对象：{{ task.target_type }} #{{ task.target_id }}</small><p>{{ task.suggested_action or '请及时处理' }}</p></td>
-      <td>{{ task.owner or '未分配' }}</td><td class="nowrap">{{ task.due_at or '未设置' }}</td>
+      <td>{{ task.owner or '未分配' }}</td><td class="nowrap">{{ task.due_at|beijing_label if task.due_at else '未设置' }}</td>
       <td><span class="status {% if task.status.value == 'open' %}status-warning{% elif task.status.value == 'resolved' %}status-success{% else %}status-primary{% endif %}">{{ {'open':'待处理','resolved':'已完成','cancelled':'已取消'}.get(task.status.value, task.status.value) }}</span></td>
       <td class="action-cell">{% if task.status.value == 'open' %}<form method="post" action="/api/follow-ups/{{ task.id }}/resolve"><button class="button button-primary button-sm" type="submit">标记完成</button></form>{% else %}<span class="muted">无需处理</span>{% endif %}</td>
     </tr>{% else %}<tr><td colspan="5"><div class="empty-state"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#check"/></svg><h3>当前没有跟进任务</h3><p>发现超时或需要提醒的招聘事项后，会在这里生成任务。</p><a class="button" href="/">返回工作台</a></div></td></tr>{% endfor %}

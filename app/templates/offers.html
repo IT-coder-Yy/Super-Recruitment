@@ -201,16 +201,16 @@
       <section class="tab-panel" data-tab-panel="delivery">
         <div class="stack-sm">
           <h3 class="section-title">审批记录</h3>
-          <div class="activity-list">{% for approval in selected_offer.approvals %}<div class="activity-item"><span class="activity-dot"></span><span>{{ approval.approver or '待指定审批人' }} · {{ approval.status.value }}{% if approval.snapshot and approval.snapshot.terms %} · 第 {{ approval.snapshot.terms.revision }} 版{% endif %}{% if approval.decision_reason %}<br>{{ approval.decision_reason }}{% endif %}</span><time class="activity-time">{{ approval.decided_at or approval.created_at }}</time></div>{% else %}<p class="muted">暂无审批记录</p>{% endfor %}</div>
+          <div class="activity-list">{% for approval in selected_offer.approvals %}<div class="activity-item"><span class="activity-dot"></span><span>{{ approval.approver or '待指定审批人' }} · {{ approval.status.value }}{% if approval.snapshot and approval.snapshot.terms %} · 第 {{ approval.snapshot.terms.revision }} 版{% endif %}{% if approval.decision_reason %}<br>{{ approval.decision_reason }}{% endif %}</span><time class="activity-time">{{ (approval.decided_at or approval.created_at)|beijing_label }}</time></div>{% else %}<p class="muted">暂无审批记录</p>{% endfor %}</div>
           <h3 class="section-title">发放记录</h3>
-          <div class="activity-list">{% for item in offer_detail.notifications %}<div class="activity-item"><span class="activity-dot"></span><span>{{ item.channel }} · {{ item.status.value }}<br>{{ item.subject or item.content }}</span><time class="activity-time">{{ item.created_at }}</time></div>{% else %}<p class="muted">尚未发放</p>{% endfor %}</div>
+          <div class="activity-list">{% for item in offer_detail.notifications %}<div class="activity-item"><span class="activity-dot"></span><span>{{ item.channel }} · {{ item.status.value }}<br>{{ item.subject or item.content }}</span><time class="activity-time">{{ item.created_at|beijing_label }}</time></div>{% else %}<p class="muted">尚未发放</p>{% endfor %}</div>
           <h3 class="section-title">候选人回复</h3>
           <p>{{ '链接已签发' if link_issued else offer_labels.get(selected_status, selected_status) }}{% if selected_offer.response_note %} · {{ selected_offer.response_note }}{% endif %}</p>
         </div>
       </section>
 
       <section class="tab-panel" data-tab-panel="audit">
-        <div class="activity-list">{% for log in offer_detail.audits %}<div class="activity-item"><span class="activity-dot"></span><span>{{ log.actor }} · {{ log.action }}</span><time class="activity-time">{{ log.created_at }}</time></div>{% else %}<p class="muted">暂无审计记录</p>{% endfor %}</div>
+        <div class="activity-list">{% for log in offer_detail.audits %}<div class="activity-item"><span class="activity-dot"></span><span>{{ log.actor }} · {{ log.action }}</span><time class="activity-time">{{ log.created_at|beijing_label }}</time></div>{% else %}<p class="muted">暂无审计记录</p>{% endfor %}</div>
       </section>
       {% else %}
       <div class="empty-state"><h3>选择一个 Offer</h3><p>创建 Offer 后，这里会显示条款、审批、发放记录和候选人回复。</p></div>

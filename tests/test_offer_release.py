@@ -6,9 +6,31 @@ import smtplib
 import pytest
 from sqlalchemy import select
 
-from app.models import ApplicationStatus, Notification, Offer, OfferStatus, OnboardingTask, utc_now
+from app.models import ApplicationStatus, FollowUpStatus, FollowUpTask, Notification, Offer, OfferStatus, OnboardingTask, utc_now
+from app.services.offers import scan_offer_onboarding_reminders
 from app.services.periodic import recover_inflight, run_followups
 from tests.test_demo_contracts import delivery_fields, env, post, ready_offer
+
+
+def test_expired_offer_closes_pending_reminder(env):
+    client, headers, factory = env
+    with factory() as session:
+        offer, terms = ready_offer(session)
+    post(client, headers, f"/api/offers/{offer.id}/terms", version=1, **terms)
+    with factory.begin() as session:
+        scan_offer_onboarding_reminders(session)
+        expiry = utc_now()
+        current = session.get(Offer, offer.id)
+        current.expires_at = expiry
+        current.updated_at = current.application.status_changed_at = expiry - timedelta(hours=25)
+    assert run_followups(factory, now=expiry - timedelta(seconds=1)) == 1
+    assert run_followups(factory, now=expiry) == 0
+    with factory.begin() as session:
+        tasks = session.scalars(select(FollowUpTask)).all()
+        assert {task.target_type for task in tasks} == {"application", "offer"}
+        assert all(task.status == FollowUpStatus.RESOLVED for task in tasks)
+        session.get(Offer, offer.id).status = OfferStatus.EXPIRED
+    assert run_followups(factory, now=expiry + timedelta(days=1)) == 0
 
 
 def test_returned_version_and_stale_send_forms_cannot_release(env, monkeypatch):

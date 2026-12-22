@@ -288,10 +288,10 @@ def notify_offer_review(session: Session, offer: Offer) -> str:
     return "条款已提交审批" if submitted else "已退回修改"
 
 
-def offer_expired(offer: Offer) -> bool:
+def offer_expired(offer: Offer, *, now: datetime | None = None) -> bool:
     """过期不覆盖候选人已作出的最终答复。"""
     return (offer.status not in {OfferStatus.ACCEPTED, OfferStatus.DECLINED}
-            and offer.expires_at is not None and _as_utc_aware(offer.expires_at) <= utc_now())
+            and offer.expires_at is not None and _as_utc_aware(offer.expires_at) <= (now or utc_now()))
 
 
 def approve_offer(session: Session, offer_id: int, *, version: int, approver: str = "管理员", reason: str = "单级审批通过") -> Offer:
@@ -774,6 +774,8 @@ def scan_offer_onboarding_reminders(session: Session) -> None:
         select(Offer).where(Offer.status.in_([OfferStatus.PENDING_APPROVAL, OfferStatus.SENT]))
     ).all()
     for offer in pending_offers:
+        if offer_expired(offer, now=now):
+            continue
         code = "offer_approval_pending" if offer.status == OfferStatus.PENDING_APPROVAL else "offer_confirmation_pending"
         get_or_create_follow_up(
             session,

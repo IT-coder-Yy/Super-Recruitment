@@ -274,18 +274,22 @@ def save_offer_terms(session: Session, offer_id: int, values: dict, *, version: 
     return offer
 
 
-def notify_offer_review(session: Session, offer: Offer) -> str:
+def notify_offer_review(session: Session, offer: Offer) -> dict:
     # 群内只提示办理人和版本。条款、候选人信息和退回原因留在有权限的页面。
     submitted = offer.status == OfferStatus.PENDING_APPROVAL
     version = offer.terms["revision"]
     target = offer.approvals[-1].approver if submitted else session.get(User, offer.owner_user_id).username
     if not target:
-        return "条款已保存，请联系管理员指定审批人"
+        return {"message": "条款已保存，请联系管理员指定审批人", "warning": True}
     action = "审核条款" if submitted else "查看退回原因并修改"
-    notify_internal(session, title="Offer 待审批" if submitted else "Offer 已退回",
-                    content=f"请 {target} 登录 Offer 页面{action}（#{offer.id}，第 {version} 版）。",
-                    target_type="offer", target_id=offer.id, dedupe_template=f"offer_{offer.status.value}_v{version}")
-    return "条款已提交审批" if submitted else "已退回修改"
+    notice = notify_internal(session, title="Offer 待审批" if submitted else "Offer 已退回",
+                             content=f"请 {target} 登录 Offer 页面{action}（#{offer.id}，第 {version} 版）。",
+                             target_type="offer", target_id=offer.id, dedupe_template=f"offer_{offer.status.value}_v{version}")
+    message = "条款已提交审批" if submitted else "已退回修改"
+    if notice.status == NotificationStatus.FAILED:
+        who = "审批人" if submitted else "经办人"
+        return {"message": f"{message}。企业微信提醒发送失败，请手动通知{who}。", "warning": True}
+    return {"message": message}
 
 
 def offer_expired(offer: Offer, *, now: datetime | None = None) -> bool:

@@ -27,10 +27,11 @@ test("选中后只提交一次新类型，取消跳转或后退时保留原页�
   assert.equal(filter.value, "autumn");
 });
 
-async function submitWith(redirect, { ok = true, editDuringSave = false } = {}) {
+async function submitWith(redirect, { ok = true, editDuringSave = false, warning } = {}) {
   const listeners = {};
   let beforeUnload;
   let reloads = 0;
+  const alerts = [];
   const callbacks = [];
   const button = { textContent: "查询并核实变更" };
   const form = {
@@ -48,12 +49,13 @@ async function submitWith(redirect, { ok = true, editDuringSave = false } = {}) 
   location.reload = () => { reloads += 1; };
   const window = {
     location, matchMedia: () => ({ matches: false, addEventListener() {} }),
+    alert: message => alerts.push(message),
     addEventListener(name, handler) { if (name === "beforeunload") beforeUnload = handler; },
     setTimeout: callback => callbacks.push(callback)
   };
   vm.runInNewContext(source, {
     document, window, URL, FormData: class {},
-    fetch: async () => ({ ok, json: async () => ({ ok, redirect }) })
+    fetch: async () => ({ ok, json: async () => ({ ok, redirect, warning: !!warning, message: warning }) })
   });
   window.AdminUI.showToast = () => {};
   const event = { preventDefault() { this.defaultPrevented = true; } };
@@ -64,8 +66,16 @@ async function submitWith(redirect, { ok = true, editDuringSave = false } = {}) 
   let warned = false;
   beforeUnload({ preventDefault() { warned = true; } });
   callbacks.forEach(callback => callback());
-  return { href: location.href, reloads, buttonDisabled: button.disabled, warned };
+  return { href: location.href, reloads, buttonDisabled: button.disabled, warned, alerts };
 }
+
+test("提交生效但提醒失败时，刷新前须确认警告", async () => {
+  const warning = "条款已提交审批。企业微信提醒发送失败，请手动通知审批人。";
+  const result = await submitWith(undefined, { warning });
+  assert.deepEqual(result.alerts, [warning]);
+  assert.equal(result.reloads, 1);
+  assert.deepEqual((await submitWith()).alerts, []);
+});
 
 test("保存失败或请求期间有新编辑时保留离开提醒，成功保存后才解除", async () => {
   const failed = await submitWith(undefined, { ok: false });

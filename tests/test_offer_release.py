@@ -33,6 +33,21 @@ def test_expired_offer_closes_pending_reminder(env):
     assert run_followups(factory, now=expiry + timedelta(days=1)) == 0
 
 
+def test_review_warns_when_wecom_fails_without_undoing_decision(env, monkeypatch):
+    client, headers, factory = env
+    with factory() as session:
+        offer, terms = ready_offer(session)
+    monkeypatch.setattr("app.services.offers.send_wecom_notification", lambda _: {"ok": False})
+    path = f"/api/offers/{offer.id}"
+    submitted = post(client, headers, path + "/terms", version=1, **terms)
+    returned = post(client, headers, path + "/return", version=2, reason="调整薪资")
+    for result, action in [(submitted, "已提交审批"), (returned, "已退回修改")]:
+        assert result["ok"] and result["warning"] and action in result["message"]
+        assert "企业微信提醒发送失败" in result["message"]
+    with factory() as session:
+        assert session.get(Offer, offer.id).status == OfferStatus.DRAFT
+
+
 def test_returned_version_and_stale_send_forms_cannot_release(env, monkeypatch):
     client, headers, factory = env
     with factory() as session:

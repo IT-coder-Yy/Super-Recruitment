@@ -2602,9 +2602,9 @@ async def _offer_terms_form(request: Request):
 def edit_offer_terms_api(offer_id: int, form: dict = Depends(_offer_terms_form), session: Session = Depends(get_db)):
     try:
         offer = save_offer_terms(session, offer_id, form, version=int(form.pop("version")))
-        message = notify_offer_review(session, offer)
+        notice = notify_offer_review(session, offer)
         session.commit()
-        return {"ok": True, "message": message, "revision": offer.terms["revision"]}
+        return {"ok": True, **notice, "revision": offer.terms["revision"]}
     except (ValueError, KeyError) as exc:
         session.rollback()
         raise HTTPException(409, str(exc)) from exc
@@ -2616,9 +2616,9 @@ def return_offer_api(offer_id: int, version: int = Form(...), reason: str = Form
     try:
         with account_scope(owner_id):
             offer = return_offer(session, offer_id, version=version, reason=reason)
-            message = notify_offer_review(session, offer)
+            notice = notify_offer_review(session, offer)
             session.commit()
-        return {"ok": True, "message": message}
+        return {"ok": True, **notice}
     except ValueError as exc:
         session.rollback()
         raise HTTPException(409, str(exc)) from exc

@@ -10,6 +10,7 @@ ensure_runtime_dirs()
 reload_env()
 
 from sqlalchemy import delete, insert, select, update
+from sqlalchemy.orm import load_only
 from app.db import Base, SessionLocal, engine, init_db
 from app.migrations import backup_database
 from app.models import AuditLog, LoginSession, Notification, NotificationStatus, User
@@ -129,7 +130,10 @@ def main() -> None:
         elif args.command == "reset-password":
             reset_password(session, args.username, password)
         else:
-            user = session.scalar(select(User).where(User.normalized_username == normalize_username(args.username)))
+            query = select(User).where(User.normalized_username == normalize_username(args.username))
+            if args.command == "logout-all":  # 强制退出可在业务库升级前执行。
+                query = query.options(load_only(User.id))
+            user = session.scalar(query)
             if user is None:
                 raise ValueError("指定账号不存在")
             if args.command in {"assign-legacy", "transfer"}:

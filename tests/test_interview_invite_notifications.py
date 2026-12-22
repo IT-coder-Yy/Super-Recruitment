@@ -66,7 +66,8 @@ def test_invite_requires_configured_meeting(env, monkeypatch, setting, value):
     assert client.post(path, headers=headers, data=data).json()["notification_id"] == sent["notification_id"]
 
 
-def test_repeated_invite_emits_one_group_notification(env, monkeypatch):
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_repeated_invite_emits_one_group_notification(env, monkeypatch, interrupted):
     calls = []
     monkeypatch.setenv('WECOM_WEBHOOK_URL', 'https://wecom.example.test/synthetic')
     def send(url, **kw):
@@ -76,6 +77,17 @@ def test_repeated_invite_emits_one_group_notification(env, monkeypatch):
     _, booking = invite(env)
     url = f"/api/interviews/{booking['interview_id']}/send-invite"
     data = invite_form(env[0], url)
+    if interrupted:
+        send = main.send_email_notification
+        def interrupt(*args, **kwargs):
+            assert send(*args, **kwargs).status == NotificationStatus.SENT
+            raise RuntimeError("邮件已送达，审计未提交")
+        with monkeypatch.context() as patch:
+            patch.setattr(main, "send_email_notification", interrupt)
+            with pytest.raises(RuntimeError, match="审计未提交"):
+                env[0].post(url, headers=env[1], data=data)
+        with env[2].begin() as session:
+            recover_inflight(session)
     first = env[0].post(url, headers=env[1], data=data)
     second = env[0].post(url, headers=env[1], data=data)
     assert first.status_code == second.status_code == 200

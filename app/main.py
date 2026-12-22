@@ -1987,9 +1987,7 @@ def send_interview_invite_api(
         unsettled = mail.where(Notification.status.in_([NotificationStatus.SENDING, NotificationStatus.UNKNOWN]))
         if session.scalar(select(unsettled.exists())):
             raise HTTPException(409, "本次面试仍有邮件发送中或结果未知，请先在通知中心核实")
-        if previous and previous.status == NotificationStatus.SENT:
-            return {**notification_result(previous), "booking_url": booking_url}
-        result = send_email_notification(
+        result = previous if previous and previous.status == NotificationStatus.SENT else send_email_notification(
             session, recipient=recipient, subject=subject, content=content,
             target_type="interview", target_id=interview.id, template=template,
         )
@@ -1999,20 +1997,18 @@ def send_interview_invite_api(
     except ValueError as exc:
         session.rollback()
         raise HTTPException(409, str(exc)) from exc
-    write_audit_log(
-        session,
-        actor="排期Agent",
-        action="interview.invite_sent" if result.status == NotificationStatus.SENT else "interview.invite_attempted",
-        entity_type="interview",
-        entity_id=interview.id,
-        after_data={
-            "email": _mask_email(result.recipient),
-            "notification_id": result.id,
-            "notification_status": result.status.value,
-            "booking_url": booking_url,
-        },
-    )
-    if result.status == NotificationStatus.SENT:
+    sent = result.status == NotificationStatus.SENT
+    # 邮件可能已落库，但进程在登记审计和群提醒前中断。旧审计只记了链接。
+    mail_id = AuditLog.after_data["notification_id"].as_integer()
+    receipt = select(AuditLog.id).filter_by(
+        action="interview.invite_sent", entity_type="interview", entity_id=interview.id,
+    ).where((mail_id == result.id) | (mail_id.is_(None) & (AuditLog.after_data["booking_url"].as_string() == booking_url)))
+    if not sent or session.scalar(receipt) is None:
+        write_audit_log(session, actor="排期Agent", action="interview.invite_sent" if sent else "interview.invite_attempted",
+                        entity_type="interview", entity_id=interview.id,
+                        after_data={"email": _mask_email(result.recipient), "notification_id": result.id,
+                                    "notification_status": result.status.value, "booking_url": booking_url})
+    if sent:
         notify_internal(
             session,
             title="面试预约链接已生成",

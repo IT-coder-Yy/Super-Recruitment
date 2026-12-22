@@ -79,7 +79,8 @@ from app.models import (
     OnboardingTask,
     User,
 )
-from app.schemas import CandidateListParams, EvaluationCreate, EvaluationDimension, InterviewCreate, InterviewSlotCreate
+from app.schemas import (CandidateListParams, EvaluationCreate, EvaluationDimension, InterviewCreate,
+                         InterviewSlotCreate, OfferListParams, OnboardingListParams)
 from app.workbench import STAGES, appointment_time, build_workbench_context, latest_application_record_id
 from app.interview_calendar import build_interview_calendar
 from app.services.auth import current_actor, current_user_id, normalize_username, verify_password
@@ -1200,11 +1201,47 @@ def _active_reviewer_id(user_id: int):
                                  User.is_admin | User.can_approve_offers).correlate(None).scalar_subquery()
 
 
-def _team_offers(session: Session, request: Request, *, count: bool = False):
+def _queue_page(db, query, params, *, team=False):
+    page = params.team_page if team else params.page
+    total = db.scalar(select(func.count()).select_from(query.order_by(None).subquery()))
+    result = db.execute(query.offset((page - 1) * params.limit).limit(params.limit))
+    return {"params": params, "total": total, "pages": max(1, (total + params.limit - 1) // params.limit),
+            "rows": result.all() if team else result.scalars().all()}
+
+
+def _filter_offers(query, params: OfferListParams):
+    if name := params.q.strip():
+        query = query.where(Offer.candidate_name.icontains(name, autoescape=True)
+                            | Offer.job_title.icontains(name, autoescape=True))
+    if owner := params.owner.strip():
+        query = query.where(User.username.icontains(owner, autoescape=True))
+    if params.created_on:
+        start = datetime.combine(params.created_on, datetime.min.time(), ZoneInfo("Asia/Shanghai")).astimezone(timezone.utc)
+        query = query.where(Offer.created_at >= start, Offer.created_at < start + timedelta(days=1))
+    return query
+
+
+def _offer_page(session, kind, params):
+    query = select(Offer).join(User, User.id == Offer.owner_user_id).where(Offer.application_id.in_(_application_ids(kind)))
+    query = _filter_offers(query, params)
+    expired = ((Offer.status == OfferStatus.EXPIRED) |
+               (Offer.status.not_in((OfferStatus.ACCEPTED, OfferStatus.DECLINED))
+                & Offer.expires_at.is_not(None) & (Offer.expires_at <= datetime.now(timezone.utc))))
+    pending = (Offer.status == OfferStatus.PENDING_APPROVAL) & ~expired
+    pending_count = session.scalar(query.with_only_columns(func.count(Offer.id)).where(pending))
+    if params.status:
+        query = query.where(expired if params.status == OfferStatus.EXPIRED else (Offer.status == params.status) & ~expired)
+    query = query.options(joinedload(Offer.application).joinedload(Application.job))
+    pager = _queue_page(session, query.order_by(pending.desc(), Offer.created_at.desc(), Offer.id.desc()), params)
+    pager["pending"] = pending_count
+    return pager
+
+
+def _team_offers(session: Session, request: Request, params: OfferListParams | None = None, *, count: bool = False):
     """跨账号只投影指定经办人已提交的审批材料，不加载候选人档案和发放凭证。"""
     user = request.state.current_user
-    if not user["can_approve_offers"]:
-        return 0 if count else []
+    if not user["can_approve_offers"] or (params and params.status not in ("", OfferStatus.PENDING_APPROVAL)):
+        return 0 if count else None
     query = select(Offer.id, User.username, Offer.candidate_name, Offer.candidate_email, Offer.terms, Offer.content).join(
         User, User.id == Offer.owner_user_id).join(Offer.application).join(Application.job).where(
         User.offer_approver_id == _active_reviewer_id(user["id"]), User.is_active,
@@ -1215,41 +1252,64 @@ def _team_offers(session: Session, request: Request, *, count: bool = False):
         query = query.where(Job.recruitment_type == kind)
     if count:
         return session.connection().scalar(query.with_only_columns(func.count(Offer.id)))
-    return session.connection().execute(query.order_by(Offer.updated_at)).all()
+    query = _filter_offers(query, params).order_by(Offer.updated_at, Offer.id)
+    return _queue_page(session.connection(), query, params, team=True)
 
 
 @app.get("/offers")
 def offers_page(
     request: Request,
-    offer_id: int | None = None,
+    filters: Annotated[OfferListParams, Query()],
     session: Session = Depends(get_db),
 ):
-    offers = session.scalars(select(Offer).where(Offer.application_id.in_(
-        _application_ids(_recruitment_type(request)))).order_by(desc(Offer.created_at)).limit(200)).all()
-    selected_offer = session.get(Offer, offer_id) if offer_id is not None else next(iter(offers), None)
+    if "limit" not in request.query_params:
+        filters.limit = 20
+    pager = _offer_page(session, _recruitment_type(request), filters)
+    offers = pager["rows"]
+    team = _team_offers(session, request, filters)
+    selected_offer = session.get(Offer, filters.offer_id) if filters.offer_id else next(iter(offers), None)
     return _render(
         request,
         session,
         "offers.html",
         "offers",
-        offers=offers,
-        team_offers=_team_offers(session, request),
+        offers=offers, pager=pager,
+        team=team, team_offers=team["rows"] if team else [],
         expired_offer_ids={item.id for item in [*offers, selected_offer] if item and offer_expired(item)},
         selected_offer=selected_offer,
         offer_detail=_offer_detail(session, selected_offer) if selected_offer else None,
     )
 
 
+def _onboarding_page(session, kind, params):
+    query = (select(OnboardingTask).join(OnboardingTask.offer).join(Offer.application)
+             .where(OnboardingTask.application_id.in_(_application_ids(kind))))
+    if params.application_id:
+        query = query.where(OnboardingTask.application_id == params.application_id)
+    if params.status:
+        query = query.where(OnboardingTask.status == params.status)
+    if keyword := params.q.strip():
+        query = query.where(or_(*(column.icontains(keyword, autoescape=True)
+                                  for column in (Offer.candidate_name, Offer.job_title, OnboardingTask.title))))
+    query = query.options(joinedload(OnboardingTask.offer).joinedload(Offer.application).joinedload(Application.job))
+    return _queue_page(session, query.order_by((OnboardingTask.status == OnboardingStatus.OPEN).desc(),
+                                              Application.status != ApplicationStatus.ONBOARDING,
+                                              OnboardingTask.due_at, OnboardingTask.id), params)
+
+
 @app.get("/onboarding")
-def onboarding_page(request: Request, session: Session = Depends(get_db)):
-    application_ids = _application_ids(_recruitment_type(request))
+def onboarding_page(request: Request, filters: Annotated[OnboardingListParams, Query()], session: Session = Depends(get_db)):
+    if "limit" not in request.query_params:
+        filters.limit = 20
+    pager = _onboarding_page(session, _recruitment_type(request), filters)
+    applications = {task.offer.application for task in pager["rows"]}
     return _render(
         request,
         session,
         "onboarding.html",
         "onboarding",
-        tasks=session.scalars(select(OnboardingTask).where(OnboardingTask.application_id.in_(application_ids)).order_by(OnboardingTask.due_at).limit(200)).all(),
-        applications=session.scalars(select(Application).where(Application.id.in_(application_ids), Application.status.in_([ApplicationStatus.ONBOARDING, ApplicationStatus.JOINED, ApplicationStatus.ONBOARDING_WITHDRAWN]))).all(),
+        tasks=pager["rows"], pager=pager,
+        applications=applications if len(applications) == 1 else [],
     )
 
 
@@ -2145,9 +2205,11 @@ def send_offer_api(
 
 
 @app.get("/api/offers")
-def offers_api(request: Request, session: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    offers = session.scalars(select(Offer).where(Offer.application_id.in_(
-        _application_ids(_recruitment_type(request)))).order_by(desc(Offer.created_at)).limit(200)).all()
+def offers_api(request: Request, response: Response, filters: Annotated[OfferListParams, Query()],
+               session: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    pager = _offer_page(session, _recruitment_type(request), filters)
+    response.headers["X-Total-Count"] = str(pager["total"])
+    response.headers["X-Pending-Count"] = str(pager["pending"])
     return [
         {
             "id": offer.id,
@@ -2162,7 +2224,7 @@ def offers_api(request: Request, session: Session = Depends(get_db)) -> list[dic
             "candidate_token": offer.candidate_token,
             "created_at": offer.created_at.isoformat(),
         }
-        for offer in offers
+        for offer in pager["rows"]
     ]
 
 
@@ -2220,9 +2282,10 @@ def complete_onboarding_task_api(
 
 
 @app.get("/api/onboarding")
-def onboarding_api(request: Request, session: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    tasks = session.scalars(select(OnboardingTask).where(OnboardingTask.application_id.in_(
-        _application_ids(_recruitment_type(request)))).order_by(OnboardingTask.due_at).limit(200)).all()
+def onboarding_api(request: Request, response: Response, filters: Annotated[OnboardingListParams, Query()],
+                   session: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    pager = _onboarding_page(session, _recruitment_type(request), filters)
+    response.headers["X-Total-Count"] = str(pager["total"])
     return [
         {
             "id": task.id,
@@ -2235,7 +2298,7 @@ def onboarding_api(request: Request, session: Session = Depends(get_db)) -> list
             "due_at": task.due_at.isoformat() if task.due_at else None,
             "completed_at": task.completed_at.isoformat() if task.completed_at else None,
         }
-        for task in tasks
+        for task in pager["rows"]
     ]
 
 

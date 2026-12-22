@@ -259,7 +259,7 @@
             {% elif row.status in ['scheduling','interview_confirmed','feedback_pending'] %}
             <a class="button button-primary" href="/interviews?recruitment_type={{ row.recruitment_type }}#interview-{{ row.interview_id }}">查看预约和反馈</a>
             {% elif row.status in ['onboarding','joined','onboarding_withdrawn'] %}
-            <a class="button button-primary" href="/onboarding?recruitment_type={{ row.recruitment_type }}#onboarding-{{ row.id }}">查看入职办理</a>
+            <a class="button button-primary" href="/onboarding?recruitment_type={{ row.recruitment_type }}&amp;application_id={{ row.id }}#onboarding-{{ row.id }}">查看入职办理</a>
             {% elif row.offer_id %}
             <a class="button button-primary" href="/offers?offer_id={{ row.offer_id }}&amp;recruitment_type={{ row.recruitment_type }}">查看 Offer</a>
             {% endif %}

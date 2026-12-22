@@ -169,7 +169,7 @@ def build_workbench_context(
             else:
                 card["note"] = f"{onboarding[row['id']]} 项入职事项待完成。" if onboarding.get(row["id"]) else "当前没有未完成的入职事项。"
                 card["action"] = "入职跟进"
-                card["action_href"] = f"/onboarding?recruitment_type={row.get('recruitment_type', 'autumn')}"
+                card["action_href"] = f"/onboarding?recruitment_type={row.get('recruitment_type', 'autumn')}&application_id={row['id']}"
                 card["facts"].append(("负责人", row.get("owner") or "未分配"))
                 offer = latest_offers.get(row["id"])
                 if offer and offer.report_time:

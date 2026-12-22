@@ -3,9 +3,18 @@
 {% block page_title %}入职跟进{% endblock %}
 {% block page_subtitle %}Offer 接受后自动生成入职事项，最终到岗由 HR 确认{% endblock %}
 {% block content %}
+{% set filters = pager.params %}
+<form method="get" class="toolbar workflow-toolbar" aria-label="入职任务筛选">
+  <input type="hidden" name="recruitment_type" value="{{ recruitment_type }}">
+  <input type="hidden" name="limit" value="{{ filters.limit }}">
+  {% if filters.application_id %}<input type="hidden" name="application_id" value="{{ filters.application_id }}">{% endif %}
+  <div class="search-field"><svg class="icon search-icon" aria-hidden="true"><use href="/static/icons.svg#search"/></svg><input class="input" type="search" name="q" value="{{ filters.q }}" aria-label="搜索入职事项" placeholder="搜索候选人、岗位或事项"></div>
+  <select class="select" name="status" aria-label="入职事项状态"><option value="">全部状态</option>{% for key,label in [('open','待完成'),('done','已完成'),('cancelled','已取消')] %}<option value="{{ key }}" {% if filters.status == key %}selected{% endif %}>{{ label }}</option>{% endfor %}</select>
+  <button class="button button-primary">筛选</button><a class="button" href="/onboarding?recruitment_type={{ recruitment_type }}">查看全部</a>
+</form>
 {% for a in applications %}{% set registration = (a.extra_data or {}).get('onboarding',{}) %}
 {% set accepted = a.offers|selectattr('status.value','equalto','accepted')|first %}
-<section class="work-surface" id="onboarding-{{ a.id }}"><header class="surface-header"><h2>{{ a.candidate.name }} · {{ a.job.title }} · {{ recruitment_types[a.job.recruitment_type] }} · {{ status_labels[a.status.value] }}</h2></header><div class="surface-body">
+<section class="work-surface" id="onboarding-{{ a.id }}"><header class="surface-header"><h2><a href="/onboarding?recruitment_type={{ a.job.recruitment_type }}&amp;application_id={{ a.id }}">{{ a.candidate.name }}</a> · {{ a.job.title }} · {{ recruitment_types[a.job.recruitment_type] }} · {{ status_labels[a.status.value] }}</h2></header><div class="surface-body">
 <p>{{ a.candidate.phone }} · {{ a.candidate.email }} · 办理状态：{{ {'preparing':'准备中','deferred':'延期','needs_supplement':'需补充材料','withdrawn':'放弃入职','joined':'已到岗'}.get(registration.get('state'),'待登记') }} · 实际到岗：{{ registration.get('actual_date','未确认') }}</p>
 {% if accepted %}<p>录用通知线下签署 · {{ '已签署' if registration.get('signed_offer_id') == accepted.id else '未登记' }} · <a href="/offers?offer_id={{ accepted.id }}&amp;recruitment_type={{ a.job.recruitment_type }}">查看 Offer</a></p>{% endif %}
 {% if a.status.value == 'onboarding' %}<form method="post" action="/api/applications/{{ a.id }}/onboarding" class="form-grid">
@@ -19,11 +28,11 @@
 </form>{% else %}<p>{{ registration.get('note','') }}</p>{% endif %}
 </div></section>{% endfor %}
 <section class="workflow-page work-surface workflow-table">
-  <header class="surface-header"><div><h2 class="surface-title">入职事项 <span class="count-badge">{{ tasks|length }}</span></h2><p class="card-subtitle">按候选人检查资料与到岗准备，逐项确认完成。</p></div><a class="button button-sm" href="/offers?recruitment_type={{ recruitment_type }}">查看 Offer</a></header>
-  <div class="toolbar workflow-toolbar" aria-label="入职任务筛选"><div class="search-field"><svg class="icon search-icon" aria-hidden="true"><use href="/static/icons.svg#search"/></svg><input class="input" aria-label="搜索入职事项" placeholder="搜索候选人、岗位或事项" data-filter-table="#onboardingTable"></div><select class="select" aria-label="入职事项状态" data-table-select="#onboardingTable" data-column="3"><option value="">全部状态</option><option>待完成</option><option>已完成</option><option>已取消</option></select></div>
+  <header class="surface-header"><div><h2 class="surface-title">入职事项 <span class="count-badge">{{ pager.total }}</span></h2><p class="card-subtitle">点击候选人姓名，查看这次投递的全部事项并办理入职。</p></div><a class="button button-sm" href="/offers?recruitment_type={{ recruitment_type }}">查看 Offer</a></header>
   <div class="table-wrap"><table class="data-table" id="onboardingTable"><thead><tr><th>入职事项</th><th>候选人 / 岗位</th><th>截止时间</th><th>状态</th><th class="action-cell">操作</th></tr></thead><tbody>
-    {% for task in tasks %}<tr><td><strong>{{ task.title }}</strong></td><td class="workflow-description"><a href="/offers?offer_id={{ task.offer.id }}&recruitment_type={{ task.offer.application.job.recruitment_type }}">{{ task.offer.candidate_name }}</a><small>{{ task.offer.job_title }} · {{ recruitment_types[task.offer.application.job.recruitment_type] }}</small></td><td class="nowrap">{{ (task.due_at|beijing_time).strftime('%Y-%m-%d %H:%M') if task.due_at else '待确认' }}</td><td><span class="status {% if task.status.value == 'done' %}status-success{% elif task.status.value == 'open' %}status-warning{% else %}status-primary{% endif %}">{{ {'open':'待完成','done':'已完成','cancelled':'已取消'}.get(task.status.value, task.status.value) }}</span></td><td class="action-cell">{% if task.status.value == 'open' %}<form method="post" action="/api/onboarding/{{ task.id }}/complete"><button class="button button-primary button-sm" type="submit">确认完成</button></form>{% else %}<span class="muted">无需处理</span>{% endif %}</td></tr>
+    {% for task in tasks %}<tr><td><strong>{{ task.title }}</strong></td><td class="workflow-description"><a href="/onboarding?recruitment_type={{ task.offer.application.job.recruitment_type }}&amp;application_id={{ task.application_id }}">{{ task.offer.candidate_name }}</a><small>{{ task.offer.job_title }} · {{ recruitment_types[task.offer.application.job.recruitment_type] }}</small></td><td class="nowrap">{{ (task.due_at|beijing_time).strftime('%Y-%m-%d %H:%M') if task.due_at else '待确认' }}</td><td><span class="status {% if task.status.value == 'done' %}status-success{% elif task.status.value == 'open' %}status-warning{% else %}status-primary{% endif %}">{{ {'open':'待完成','done':'已完成','cancelled':'已取消'}.get(task.status.value, task.status.value) }}</span></td><td class="action-cell">{% if task.status.value == 'open' %}<form method="post" action="/api/onboarding/{{ task.id }}/complete"><button class="button button-primary button-sm" type="submit">确认完成</button></form>{% else %}<span class="muted">无需处理</span>{% endif %}</td></tr>
     {% else %}<tr><td colspan="5"><div class="empty-state"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#checklist"/></svg><h3>暂无入职事项</h3><p>候选人接受 Offer 后，资料准备与到岗确认事项会出现在这里。</p><a class="button" href="/offers?recruitment_type={{ recruitment_type }}">查看 Offer 进度</a></div></td></tr>{% endfor %}
   </tbody></table></div>
+  {% with page_label='入职事项' %}{% include "_candidate_pager.html" %}{% endwith %}
 </section>
 {% endblock %}

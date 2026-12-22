@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -12,6 +12,8 @@ from app.models import (
     FollowUpStatus,
     InterviewSlotStatus,
     InterviewStatus,
+    OfferStatus,
+    OnboardingStatus,
 )
 
 
@@ -19,10 +21,27 @@ class ORMModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-class CandidateListParams(BaseModel):
+class ListParams(BaseModel):
     page: int = Field(1, ge=1, le=2_147_483_647)
-    limit: int = Field(20, ge=1, le=100)
+    limit: int = Field(200, ge=1, le=200)
     q: str = Field("", max_length=200)
+
+
+class OfferListParams(ListParams):
+    offer_id: int | None = Field(None, ge=1)
+    team_page: int = Field(1, ge=1, le=2_147_483_647)
+    status: OfferStatus | Literal[""] = ""
+    owner: str = Field("", max_length=100)
+    created_on: date | Literal[""] = ""
+
+
+class OnboardingListParams(ListParams):
+    application_id: int | None = Field(None, ge=1)
+    status: OnboardingStatus | Literal[""] = ""
+
+
+class CandidateListParams(ListParams):
+    limit: int = Field(20, ge=1, le=100)
     job_id: int | None = Field(None, ge=1)
     status: ApplicationStatus | None = None
     archived: bool = False

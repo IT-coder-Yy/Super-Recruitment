@@ -153,12 +153,15 @@ def test_note_preserves_legacy_summary_when_original_resume_is_missing(env, lega
         assert data["manual_fields"] == ["note"]
 
 
-@pytest.mark.parametrize("field, stale", [("note", False), ("experience", True)])
-def test_edit_during_evaluation(env, monkeypatch, field, stale):
+@pytest.mark.parametrize("field, value, stale", [
+    ("note", "已核对", False), ("experience", "新增项目", True), ("email", "new@example.test", False),
+    ("phone", "13800130001", False), ("name", "更正姓名", False),
+])
+def test_edit_during_evaluation(env, monkeypatch, field, value, stale):
     evaluate = AIService.evaluate_candidate
 
     def edit(self, snapshot):
-        save_form(env, record, **{field: "修改后的内容"})
+        save_form(env, record, **{field: value})
         return evaluate(self, snapshot)
 
     monkeypatch.setattr(AIService, "evaluate_candidate", edit)

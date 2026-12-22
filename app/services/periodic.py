@@ -6,6 +6,7 @@ from sqlalchemy import select, update
 from app.models import Application, ApplicationStatus, Candidate, EvaluationAttempt, FollowUpStatus, FollowUpTask, Notification, NotificationStatus, Offer, OfferStatus, OnboardingTask, OnboardingStatus, InterviewStatus, utc_now
 from app.services.followups import DEFAULT_FOLLOWUP_RULES, FollowUpRule, scan_followups
 from app.services.offers import notify_internal, record_offer_delivery
+from app.services.meetings import renew_invitations
 from app.services.workflow import get_or_create_follow_up, write_audit_log
 
 RULES = DEFAULT_FOLLOWUP_RULES + (
@@ -39,6 +40,7 @@ def run_account_followups(session_factory, *, now=None):
 
 def recover_inflight(session):
     from app.models import Interview
+    renew_invitations(session)
     for item in session.scalars(select(Interview).where(Interview.meeting_status == "real_creating")):
         item.meeting_status = "real_unknown"
         write_audit_log(session, actor="系统恢复", action="interview.meeting_interrupted", entity_type="interview", entity_id=item.id)

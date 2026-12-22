@@ -1075,7 +1075,7 @@ def supplement_candidate_api(
         changed = revise_candidate(session, candidate, changes, version=version, application_id=application_id)
         message = "资料已保存"
         if changed & {"name", "email"}:
-            if renew_interview_invitations(session, candidate):
+            if meetings.renew_invitations(session, candidate.id):
                 message += "。原待预约链接已作废，请核对新收件人后再发邀请"
             offers = session.scalars(select(Offer).join(Offer.application).where(
                 Application.candidate_id == candidate.id, or_(Offer.candidate_token.is_not(None),
@@ -1935,31 +1935,6 @@ def change_interview_meeting(interview_id: int, action: str = Form(...), revisio
     return {"ok": True, "redirect": f"/interviews#interview-{interview_id}"}
 
 
-def _replace_invitation(session: Session, interview: Interview) -> None:
-    interview.booking_token = create_booking_token({"application_id": interview.application_id}, SESSION_SECRET)
-    write_audit_log(session, actor="HR", action="interview.booking_reissued", entity_type="interview",
-                    entity_id=interview.id, details={"reason": "收件人或预约内容变化"})
-
-
-def renew_interview_invitations(session: Session, candidate: Candidate) -> bool:
-    # 在保存资料的事务中撤销旧链接，保留已安排的时段和原截止时间。
-    pending = select(Interview).join(Interview.application).where(
-        Application.candidate_id == candidate.id, Application.status == ApplicationStatus.SCHEDULING,
-        Interview.status.in_([InterviewStatus.DRAFT, InterviewStatus.INVITED]),
-        Interview.confirmed_start_at.is_(None), Interview.meeting_status.is_(None),
-        Interview.booking_token.is_not(None), Interview.booking_token_expires_at > datetime.now(timezone.utc),
-    )
-    renewed = False
-    for interview in session.scalars(pending):
-        try:
-            verify_booking_token(interview.booking_token, SESSION_SECRET)
-        except BookingTokenError:
-            continue
-        _replace_invitation(session, interview)
-        renewed = True
-    return renewed
-
-
 @app.post("/api/interviews/{interview_id}/send-invite")
 def send_interview_invite_api(
     interview_id: int,
@@ -2006,7 +1981,7 @@ def send_interview_invite_api(
         previous = session.scalar(mail.where(Notification.template == template).order_by(Notification.id.desc()).limit(1))
         # 兼容升级前已更正邮箱、旧链接仍在使用的邀请，不能重放旧邮件。
         if previous and (previous.recipient, previous.subject, previous.content) != (recipient, subject, content):
-            _replace_invitation(session, interview)
+            meetings.replace_invitation(session, interview)
             session.commit()
             raise HTTPException(409, "旧预约链接已作废，请刷新后重新确认收件人和预约安排")
         unsettled = mail.where(Notification.status.in_([NotificationStatus.SENDING, NotificationStatus.UNKNOWN]))

@@ -684,16 +684,21 @@ def _dashboard_data(session: Session, recruitment_type: str = "all", *, breakdow
     # 旧版创建空草稿时也会生成待审记录，正式送审才有条款快照。
     submitted_once = Offer.approvals.any((OfferApproval.status == OfferApprovalStatus.PENDING)
                                          & (OfferApproval.snapshot["terms"]["revision"].as_integer() > 0))
-    total_offers, submitted, accepted, sent = session.execute(select(
-        func.count(Offer.id),
-        func.count(Offer.application_id.distinct()).filter(submitted_once),
-        func.count().filter(Offer.status == OfferStatus.ACCEPTED),
-        func.count().filter(Offer.status.in_([OfferStatus.ACCEPTED, OfferStatus.SENT, OfferStatus.DECLINED])),
-    ).where(Offer.application_id.in_(ids))).one()
-    resends = session.scalar(select(func.count(AuditLog.id) - func.count(Offer.application_id.distinct()))
-        .select_from(Offer).join(AuditLog, AuditLog.entity_id == Offer.id).where(
-            Offer.application_id.in_(ids), AuditLog.entity_type == "offer",
-            AuditLog.action.in_(["offer.sent", "offer.link_issued"])))
+    # 发放事实不随条款过期、撤销或新建草稿消失。旧单也可能只有送达时间或答复。
+    # 一封已送达邮件只算一次，撤销链接后才核实的邮件也有回执，但没有 offer.sent 审计。
+    releases = select(Notification.target_id.label("offer_id"), Notification.created_at).where(
+        Notification.target_type == "offer", Notification.channel == "email", Notification.status == NotificationStatus.SENT
+    ).union_all(select(AuditLog.entity_id, AuditLog.created_at).where(
+        AuditLog.entity_type == "offer", AuditLog.action == "offer.link_issued")).subquery()
+    issued = releases.c.offer_id.is_not(None) | Offer.sent_at.is_not(None) | Offer.status.in_(
+        [OfferStatus.ACCEPTED, OfferStatus.SENT, OfferStatus.DECLINED])
+    applications = func.count(Offer.application_id.distinct())
+    total_offers, submitted, accepted, sent, resends = session.execute(select(
+        func.count(Offer.id.distinct()), applications.filter(submitted_once),
+        applications.filter(Offer.status == OfferStatus.ACCEPTED), applications.filter(issued),
+        func.count().filter(issued) - applications.filter(issued),
+    ).select_from(Offer).outerjoin(releases, (releases.c.offer_id == Offer.id) & (releases.c.created_at >= Offer.created_at))
+        .where(Offer.application_id.in_(ids))).one()
     latest_delivery = select(Notification.status).where(Notification.target_type == "exam_dispatch",
         Notification.target_id == ExamDispatch.id).order_by(Notification.id.desc()).limit(1).scalar_subquery()
     delivered = dict(session.execute(select(ExamDispatch.kind, func.count(ExamDispatch.application_id.distinct())).where(

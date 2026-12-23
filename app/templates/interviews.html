@@ -120,7 +120,7 @@
     {% if interview.status.value == 'confirmed' and interview.meeting_status not in ['real_updating','real_update_unknown','real_cancelling','real_cancel_unknown'] %}
     <form class="inline-form" method="post" action="/api/interviews/{{ interview.id }}/feedback" data-feedback>
       <div class="form-grid">
-        <label class="field">反馈结论<select class="select" name="result" required><option value="">请选择结论</option><option>通过</option><option>不通过</option></select></label>
+        <label class="field">反馈结论<select class="select" name="result" required><option value="">请选择结论</option>{% for outcome in feedback_actions %}<option>{{ outcome }}</option>{% endfor %}</select></label>
         <label class="field">下一步<select class="select" name="next_action" required><option value="">请选择下一步</option><option value="next_round">进入下一轮</option><option value="offer">拟定 Offer</option><option value="reject">淘汰</option></select></label>
       </div>
       {% set early = not interview.confirmed_end_at or (interview.confirmed_end_at|appointment_time) > now %}
@@ -149,12 +149,13 @@
 {% block scripts %}<script>
 document.querySelectorAll('[data-feedback]').forEach((form) => {
   const {result, next_action: next} = form.elements;
+  const actions = {{ feedback_actions|tojson }};
   function syncAction() {
-    const failed = result.value === '不通过';
+    const allowed = actions[result.value] || [];
     for (const option of next.options) {
-      if (option.value) option.disabled = !result.value || (option.value === 'reject') !== failed;
+      if (option.value) option.disabled = !allowed.includes(option.value);
     }
-    next.value = failed ? 'reject' : '';
+    next.value = allowed.length === 1 ? allowed[0] : '';
   }
   result.addEventListener('change', syncAction);
   syncAction();

@@ -102,6 +102,7 @@ from app.services.imports import (
     build_rule_parse,
 )
 from app.services.offers import (
+    FEEDBACK_ACTIONS,
     OFFER_REAPPROVAL_STATUSES,
     authorize_handover_resend,
     approve_offer,
@@ -1226,7 +1227,7 @@ def interviews_page(request: Request, only_pending: bool = Query(False, alias="p
         session,
         "interviews.html",
         "interviews",
-        now=now, only_pending=only_pending,
+        now=now, only_pending=only_pending, feedback_actions=FEEDBACK_ACTIONS,
         interviews=interviews,
         booking_urls=booking_urls,
     )

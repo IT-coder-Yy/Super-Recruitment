@@ -47,6 +47,7 @@ from app.services.workflow import (
 )
 
 
+FEEDBACK_ACTIONS = {"通过": ("next_round", "offer"), "不通过": ("reject",)}
 OFFER_TEMPLATE_VERSION = "testin-offer-2026-06"
 OFFER_REAPPROVAL_STATUSES = (OfferStatus.PENDING_APPROVAL, OfferStatus.APPROVED, OfferStatus.SENT)
 
@@ -85,7 +86,7 @@ def submit_interview_feedback(
         raise ValueError("请先完成本轮面试预约")
     if interview.meeting_status in CHANGE_PENDING:
         raise ValueError("请先核实会议变更，再提交面试反馈")
-    if next_action not in {"通过": ("next_round", "offer"), "不通过": ("reject",)}.get(result, ()):
+    if next_action not in FEEDBACK_ACTIONS.get(result, ()):
         raise ValueError("请核对面试结论和下一步，通过后可进入下一轮或拟定 Offer，不通过只能淘汰")
     if not actual_end_at and (not interview.confirmed_end_at or appointment_time(interview.confirmed_end_at) > now):
         raise ValueError("面试尚未到预约结束时间或缺少排期，请确认已完成并填写实际结束时间和原因")

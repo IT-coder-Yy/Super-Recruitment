@@ -448,7 +448,7 @@ def test_offer_and_onboarding_full_loop(
 
     scheduled = authenticated_client.post(
         f"/api/applications/{application_id}/schedule",
-        headers=_csrf_headers(authenticated_client),
+        headers=_csrf_headers(authenticated_client), data={"meeting_mode": "tencent", "interviewer": "HR-01"},
     )
     assert scheduled.status_code == 200
     schedule_payload = scheduled.json()

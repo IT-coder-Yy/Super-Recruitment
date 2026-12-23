@@ -1878,6 +1878,8 @@ def schedule_application(
             raise HTTPException(409, "预约安排已变化，请刷新后再修改")
     is_new = interview is None
     if is_new:
+        if not interviewer.strip():
+            raise HTTPException(409, "首次排期请填写面试官")
         token = create_booking_token(
             {"application_id": application.id},
             SESSION_SECRET,

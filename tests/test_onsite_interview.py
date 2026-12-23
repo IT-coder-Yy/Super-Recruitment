@@ -66,6 +66,7 @@ def test_onsite_requires_explicit_fields_and_replaces_link_when_location_changes
     with factory() as session:
         record = application(session, ApplicationStatus.INTERVIEW_PENDING)
     path = f"/api/applications/{record.id}/schedule"
+    assert client.post(path, headers=headers).status_code == 409
     assert client.post(path, headers=headers, data={"meeting_mode": "tencent"}).status_code == 409
     for invalid in ({"meeting_mode": "other"}, {"interviewer": " "}, {"location": ""}, {"location": "楼" * 301}):
         assert client.post(path, headers=headers, data={**ONSITE, **invalid}).status_code == 409

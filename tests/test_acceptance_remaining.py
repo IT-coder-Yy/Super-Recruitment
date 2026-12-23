@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from pypdf import PdfWriter
 from sqlalchemy import func, select
 
-from tests.test_demo_contracts import delivery_fields, env, application, ready_offer, post, enter_interview, early_feedback
+from tests.test_demo_contracts import delivery_fields, env, application, ready_offer, post, enter_interview, early_feedback, schedule_online
 import app.main as main
 from app.ai.client import LLMClient
 from tests.workflow_support import evaluation_response
@@ -99,7 +99,7 @@ def offer_from_normal_path(env, number=1, *, passed_exams=False):
             post(client, headers, f'/api/applications/{record.id}/exams/decision', kind=kind, resource_id=rid, result='passed', note='HR 已核实', version=version)
     else:
         enter_interview(client, headers, record.id)
-    booking = post(client, headers, f'/api/applications/{record.id}/schedule')
+    booking = schedule_online(client, headers, record.id)
     assert client.post(booking['booking_url']+'/confirm', data={'slot_id': booking['slots'][0]['id']}).status_code == 200
     post(client, headers, f"/api/interviews/{booking['interview_id']}/feedback", next_action='offer', result='通过', comment='HR 核实虚构面试证据', **early_feedback())
     with factory() as session:
@@ -487,7 +487,7 @@ def test_public_token_cannot_choose_another_invite_or_read_internal(env):
     invitations = []
     for record in records:
         enter_interview(client, headers, record.id)
-        invitations.append(post(client, headers, f'/api/applications/{record.id}/schedule'))
+        invitations.append(schedule_online(client, headers, record.id))
     with TestClient(main.app) as anonymous:
         response = anonymous.post(invitations[0]['booking_url']+'/confirm', data={'slot_id': invitations[1]['slots'][0]['id']})
         assert response.status_code == 404
@@ -536,7 +536,7 @@ def test_schedule_fixed_clock_hours_buffer_and_confirmation_recheck(env, monkeyp
         session.add(occupied); session.commit()
     assert client.post(f'/api/applications/{record.id}/schedule', headers=headers).status_code == 409
     enter_interview(client, headers, record.id)
-    schedule = post(client, headers, f'/api/applications/{record.id}/schedule')
+    schedule = schedule_online(client, headers, record.id)
     for slot in schedule['slots']:
         # 数据库的预约字段存储本地带时区的墙钟值，appointment_time 负责解释。
         start = main.appointment_time(datetime.fromisoformat(slot['start_at'])).astimezone(ZoneInfo('Asia/Shanghai'))
@@ -562,7 +562,7 @@ def test_rejection_never_changes_same_person_other_job(env, stage):
     if stage == 'screen': post(client, headers, f'/api/applications/{record.id}/decision', status='rejected', reason='本岗位不匹配')
     else:
         enter_interview(client, headers, record.id)
-        schedule = post(client, headers, f'/api/applications/{record.id}/schedule')
+        schedule = schedule_online(client, headers, record.id)
         assert client.post(schedule['booking_url']+'/confirm', data={'slot_id': schedule['slots'][0]['id']}).status_code == 200
         post(client, headers, f"/api/interviews/{schedule['interview_id']}/feedback", next_action='reject', result='不通过', comment='本岗位不匹配', **early_feedback())
         assert client.post(f"/api/interviews/{schedule['interview_id']}/send-invite", headers=headers).status_code == 409
@@ -751,7 +751,7 @@ def test_s05_from_import_repeat_source_manual_facts_and_reassessment(env, target
     client, headers, factory = env
     record = import_sample(env, 5)
     enter_interview(client, headers, record.id)
-    booking = post(client, headers, f'/api/applications/{record.id}/schedule')
+    booking = schedule_online(client, headers, record.id)
     assert client.post(booking['booking_url']+'/confirm', data={'slot_id': booking['slots'][0]['id']}).status_code == 200
     post(client, headers, f"/api/interviews/{booking['interview_id']}/feedback", next_action='next_round' if target == 'next_round' else 'offer', result='通过', comment='虚构核实', **early_feedback())
     duplicate = import_sample(env, 5, record.job_id)
@@ -784,7 +784,7 @@ def test_s04_from_import_model_invite_mail_recovery_and_restart(env, monkeypatch
     post(client, headers, f'/api/applications/{record.id}/evaluate')
     monkeypatch.setenv('LLM_PROVIDER', 'openai_compatible')
     enter_interview(client, headers, record.id)
-    first = post(client, headers, f'/api/applications/{record.id}/schedule')
+    first = schedule_online(client, headers, record.id)
     with factory() as session:
         session.get(Interview, first['interview_id']).booking_token_expires_at = utc_now()-timedelta(seconds=1)
         session.commit()
@@ -861,7 +861,7 @@ def test_booking_confirmation_rechecks_buffer_after_other_candidate_books(env):
     for sample in [1, 2]:
         record = import_sample(env, sample)
         enter_interview(client, headers, record.id)
-        bookings.append(post(client, headers, f'/api/applications/{record.id}/schedule'))
+        bookings.append(schedule_online(client, headers, record.id))
     first_end = main.appointment_time(datetime.fromisoformat(bookings[0]['slots'][0]['end_at']))
     adjacent = next(s for s in bookings[1]['slots'] if main.appointment_time(datetime.fromisoformat(s['start_at'])) == first_end)
     available = next(s for s in bookings[1]['slots'] if main.appointment_time(datetime.fromisoformat(s['start_at'])) >= first_end+timedelta(minutes=15))

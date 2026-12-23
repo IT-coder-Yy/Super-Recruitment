@@ -102,7 +102,8 @@ def test_reschedule_query_cancel_and_stale_submit_never_repeat(env, wire):
         assert meetings.occupied_intervals(session) == []
         assert list(session.scalars(select(Notification))) == []
     assert '本次会议已取消' in env[0].get('/interviews').text
-    assert env[0].post(f'/api/applications/{record.id}/schedule', headers=env[1]).status_code == 200
+    assert env[0].post(f'/api/applications/{record.id}/schedule', headers=env[1],
+                       data={"meeting_mode": "tencent", "interviewer": "HR-01"}).status_code == 200
     assert len(calls) == 4
 
 

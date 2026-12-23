@@ -12,7 +12,7 @@ from app.adapters import tencent_meeting as adapter
 from app.models import Application, ApplicationStatus, AuditLog, Interview, InterviewSlot, InterviewStatus, Notification
 from app.services import meetings
 from app.services.periodic import recover_inflight
-from tests.test_demo_contracts import env, application, enter_interview, post
+from tests.test_demo_contracts import env, application, enter_interview, post, schedule_online
 
 
 def reply(snapshot, **changes):
@@ -90,7 +90,7 @@ def invite(env):
     with factory() as session:
         record = application(session)
     enter_interview(client, headers, record.id)
-    booking = post(client, headers, f"/api/applications/{record.id}/schedule")
+    booking = schedule_online(client, headers, record.id)
     return record, booking
 
 

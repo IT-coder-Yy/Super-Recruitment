@@ -89,7 +89,7 @@ def main() -> None:
 
             schedule = client.post(
                 f"/api/applications/{target['id']}/schedule",
-                headers=csrf_headers(client),
+                headers=csrf_headers(client), data={"meeting_mode": "tencent", "interviewer": "HR-01"},
             )
             schedule.raise_for_status()
             schedule_data = schedule.json()

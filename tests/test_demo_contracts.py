@@ -568,6 +568,10 @@ def early_feedback():
     return dict(actual_confirmed=True, actual_end_at=utc_now().isoformat(), actual_reason="双方协商提前面试")
 
 
+def schedule_online(client, headers, app_id):
+    return post(client, headers, f"/api/applications/{app_id}/schedule", meeting_mode="tencent", interviewer="HR-01")
+
+
 def enter_interview(client, headers, app_id):
     post(client, headers, f"/api/applications/{app_id}/decision", status="assessment_pending", reason="HR 核实")
     for version, kind in enumerate(["assessment", "written"]):
@@ -581,7 +585,7 @@ def test_s02_two_rounds_and_s03_interview_rejection(env):
     enter_interview(client, headers, app.id)
     rounds = []
     for action in ["next_round", "reject"]:
-        schedule = post(client, headers, f"/api/applications/{app.id}/schedule")
+        schedule = schedule_online(client, headers, app.id)
         token = schedule["booking_url"].rsplit("/", 1)[-1]
         booked = client.post(f"/schedule/{token}/confirm", data={"slot_id": schedule["slots"][0]["id"]})
         assert booked.status_code == 200
@@ -605,7 +609,7 @@ def test_feedback_requires_consistent_result_and_actual_end(env):
     client, headers, factory = env
     with factory() as db:
         record = application(db, ApplicationStatus.INTERVIEW_PENDING)
-    booking = post(client, headers, f"/api/applications/{record.id}/schedule")
+    booking = schedule_online(client, headers, record.id)
     assert client.post(booking["booking_url"] + "/confirm", data={"slot_id": booking["slots"][0]["id"]}).status_code == 200
     path = f"/api/interviews/{booking['interview_id']}/feedback"
     page = client.get("/interviews").text
@@ -631,7 +635,7 @@ def test_s04_expired_invitation_reissues_same_round_and_rejects_old_form(env):
     with factory() as session:
         app = application(session)
     enter_interview(client, headers, app.id)
-    first = post(client, headers, f"/api/applications/{app.id}/schedule")
+    first = schedule_online(client, headers, app.id)
     with factory() as session:
         session.get(Interview, first["interview_id"]).booking_token_expires_at = utc_now()-timedelta(seconds=1)
         session.commit()
@@ -652,7 +656,7 @@ def test_s06_concurrent_booking_confirms_only_one(env, monkeypatch, same_invitat
     bookings = []
     for app_id in [a.id, b.id]:
         enter_interview(client, headers, app_id)
-        bookings.append(post(client, headers, f"/api/applications/{app_id}/schedule"))
+        bookings.append(schedule_online(client, headers, app_id))
     with factory() as session:
         source = session.get(InterviewSlot, bookings[0]["slots"][0]["id"])
         other = session.get(InterviewSlot, bookings[1]["slots"][0]["id"])

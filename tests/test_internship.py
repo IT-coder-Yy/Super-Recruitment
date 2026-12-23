@@ -8,7 +8,7 @@ import pytest
 from openpyxl import load_workbook
 from sqlalchemy import func, select
 
-from tests.test_demo_contracts import env, application, early_feedback, post
+from tests.test_demo_contracts import env, application, early_feedback, post, schedule_online
 from app.models import Application, ApplicationStatus, AuditLog, ExamDispatch, Interview, Job, Offer, OfferStatus, OnboardingTask, utc_now
 from app.schemas import JobCreate
 from app.services import exams
@@ -178,7 +178,7 @@ def test_internship_two_interviews_offer_approval_and_onboarding(env):
         skips = session.get(Application, app_id).extra_data["exams"]
         assert [skips[kind]["result"] for kind in ("assessment", "written")] == ["skipped", "skipped"]
     for action in ("next_round", "offer"):
-        booking = post(client, headers, f"/api/applications/{app_id}/schedule")
+        booking = schedule_online(client, headers, app_id)
         assert post(client, headers, f"/api/interviews/{booking['interview_id']}/send-invite",
                     recipient="flow@example.test", booking_token=booking["booking_url"].rsplit("/", 1)[-1])["status"] == "sent"
         confirmed = client.post(booking["booking_url"] + "/confirm", data={"slot_id": booking["slots"][0]["id"]})

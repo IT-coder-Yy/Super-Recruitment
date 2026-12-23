@@ -1,7 +1,7 @@
 """本机维护命令的部分交接。仅移动选中投递的关联记录，不改变请求的账号权限。"""
 from uuid import uuid4
 
-from sqlalchemy import delete, insert, or_, select, update
+from sqlalchemy import String, cast, delete, insert, or_, select, update
 from sqlalchemy.orm import aliased
 
 from app.models import (Application, ApplicationSource, AuditLog, Candidate, CandidateSource, Evaluation,
@@ -27,6 +27,9 @@ def _link_candidate(session, old, new):
     if (old.name, old.email, old.archived) != (new.name, new.email, new.archived):
         raise ValueError(f"档案 #{old.id} 和 #{new.id} 的姓名、邮箱或归档状态不同，请先核对")
     check_candidate_hires(session, old)
+    jobs = select(Application.job_id).where(Application.candidate_id == old.id)
+    if session.scalar(select(Application.id).where(Application.candidate_id == new.id, Application.job_id.in_(jobs))):
+        raise ValueError(f"档案 #{old.id} 和 #{new.id} 已有同一岗位的投递，请先核实，交接已取消")
     origins = [(old.id, old.created_at.isoformat())]
     origins.extend((key, born.isoformat()) for _, key, born in linked_candidate_targets(session, [old.id]))
     snapshot = {"phone": old.phone, "profile": old.structured_data, "dedup_status": old.dedup_status.value,
@@ -64,31 +67,86 @@ def _reconnect_imports(session, source, candidates, apps):
                         .values(confirmed_application_id=aid, updated_at=ImportTask.updated_at))
 
 
-def _copy_job(session, job, source, target, apps):
-    """同一岗位还有留在原账号的投递时，双方分别持有岗位、JD 和已用试卷。"""
+def transfer_jobs(session, source, target, apps=None):
+    """后续批次和整户收尾复用接收方的岗位副本。普通独立岗位直接随账号交接。"""
+    # 旧版副本保留了来源岗位编号和原创建时间。同名、编号重用均不足以认定同一岗位。
+    prior = aliased(Job)
+    query = select(Job, prior).outerjoin(prior, (prior.owner_user_id == target.id) & (prior.platform == "handover")
+        & prior.source_job_id.startswith(cast(Job.id, String) + "-") & (prior.created_at == Job.created_at)
+    ).where(Job.owner_user_id == source.id)
+    if apps is None:
+        session.execute(update(Job).where(Job.id == -1).values(id=Job.id))
+        query = query.where(prior.id.is_not(None))
+    else:
+        pending = select(ImportTask.id).where(ImportTask.owner_user_id == source.id,
+            ImportTask.confirmed_application_id.is_(None), or_(ImportTask.summary_json["job_id"].as_integer() == Job.id,
+            ImportTask.summary_json["new_job_source_id"].as_string() == Job.source_job_id)).exists()
+        query = query.where(Job.applications.any(Application.id.in_(apps)),
+            prior.id.is_not(None) | Job.applications.any(Application.id.not_in(apps)) | pending)
+    seen = set()
+    for job, existing in session.execute(query).all():
+        if job.id in seen:
+            raise ValueError(f"岗位 #{job.id} 已有多个交接副本，请先核实")
+        seen.add(job.id)
+        _copy_job(session, job, source, target, apps, existing)
+
+
+def _copy_job(session, job, source, target, apps, existing):
+    """分批时保留原账号的岗位、JD 和试卷，整户收尾才合并原件。"""
     def copy(row, **changes):
         table = row.__table__
         values = {c.name: getattr(row, c.name) for c in table.c if not c.primary_key}
         return session.scalar(insert(table).values({**values, **changes, "owner_user_id": target.id}).returning(table.c.id))
 
-    job_id = copy(job, platform="handover", source_job_id=f"{job.id}-{uuid4().hex}",
-                  owner=target.username if job.owner == source.username else job.owner)
+    if existing and existing.recruitment_type != job.recruitment_type:
+        raise ValueError(f"岗位 #{job.id} 与已交接岗位的招聘类型不同，请先核实")
+    whole = apps is None
+    if whole:
+        apps = list(session.scalars(select(Application.id).where(Application.job_id == job.id, Application.owner_user_id == source.id)))
+    job_id = existing.id if existing else copy(job, platform="handover", source_job_id=f"{job.id}-{uuid4().hex}",
+        owner=target.username if job.owner == source.username else job.owner)
+    previous = existing.versions if existing else []
+    known = {v.version_hash: v.id for v in previous}
+    current = next((v.id for v in previous if v.is_current), None)
+    last = max((v.version_number for v in previous), default=0)
     versions = {}
     for version in job.versions:
-        new_id = versions[version.id] = copy(version, job_id=job_id)
+        # 双方可能独立编辑过 JD。按内容复用，新增的历史版本不覆盖接收方当前版本。
+        new_id = known.get(version.version_hash)
+        if not new_id:
+            last += 1
+            changes = {"version_number": last, "is_current": False} if existing else {}
+            new_id = copy(version, job_id=job_id, **changes)
+        versions[version.id] = new_id
         session.execute(update(Application).where(Application.id.in_(apps), Application.job_version_id == version.id)
                         .values(job_id=job_id, job_version_id=new_id, updated_at=Application.updated_at))
+        stale = existing and (existing.title != job.title or new_id != current)
         session.execute(update(Evaluation).where(Evaluation.application_id.in_(apps), Evaluation.job_version_id == version.id)
-                        .values(job_version_id=new_id, updated_at=Evaluation.updated_at))
-    for task in session.scalars(select(ImportTask).join(Application, ImportTask.confirmed_application_id == Application.id)
-                                .where(ImportTask.owner_user_id == source.id, Application.job_id == job_id)):
+                        .values(job_version_id=new_id, is_stale=True if stale else Evaluation.is_stale, updated_at=Evaluation.updated_at))
+    related = ImportTask.confirmed_application_id.in_(
+        select(Application.id).where(Application.job_id == job_id, Application.id.in_(apps)))
+    if whole:
+        related |= (ImportTask.summary_json["job_id"].as_integer() == job.id) | (
+            ImportTask.summary_json["new_job_source_id"].as_string() == job.source_job_id)
+    for task in session.scalars(select(ImportTask).where(ImportTask.owner_user_id == source.id, related)):
         data = task.summary_json or {}
         task.summary_json = {**data, "job_id": job_id, "job_version_id": versions.get(data.get("job_version_id"))}
     copies = {}
-    for dispatch in session.scalars(select(ExamDispatch).join(ExamDispatch.resource).where(
-            ExamDispatch.application_id.in_(apps), ExamResource.job_id == job.id)):
-        if dispatch.resource_id not in copies:
-            copies[dispatch.resource_id] = copy(dispatch.resource, job_id=job_id, request_key=None)
+    # 分批只带走实际使用的试卷。整户交接还要保留没有发放过的试卷。
+    papers = select(ExamResource).where(ExamResource.owner_user_id == source.id, ExamResource.job_id == job.id)
+    if not whole:
+        papers = papers.where(ExamResource.id.in_(select(ExamDispatch.resource_id).where(ExamDispatch.application_id.in_(apps))))
+    for paper in session.scalars(papers):
+        saved = session.scalar(select(ExamResource.id).where(
+            ExamResource.owner_user_id == target.id, ExamResource.job_id == job_id,
+            ExamResource.created_at == paper.created_at, ExamResource.kind == paper.kind,
+            ExamResource.title == paper.title, ExamResource.url == paper.url, ExamResource.file_path == paper.file_path))
+        if whole and not saved:
+            paper.job_id = job_id
+        else:
+            copies[paper.id] = saved or copy(paper, job_id=job_id, request_key=None)
+    for dispatch in session.scalars(select(ExamDispatch).where(
+            ExamDispatch.application_id.in_(apps), ExamDispatch.resource_id.in_(copies))):
         resource_id = copies[dispatch.resource_id]
         dispatch.resource_id = resource_id
         dispatch.snapshot = {**dispatch.snapshot, "resource_id": resource_id}
@@ -99,6 +157,13 @@ def _copy_job(session, job, source, target, apps):
             dispatch.application.extra_data = {**data, "exams": {
                 **exams, dispatch.kind: {**decision, "resource_id": resource_id}}}
     session.flush()
+    if whole:
+        # 同一事务内先重接所有引用，保留新旧编号对照和文件。剩余引用会阻止删除并回滚。
+        session.add(AuditLog(owner_user_id=target.id, actor="本机账号管理", action="job.linked",
+            entity_type="job", entity_id=job_id, before_data={"job_id": job.id, "title": job.title},
+            after_data={"versions": versions, "resources": copies}))
+        session.execute(delete(ExamResource.__table__).where(ExamResource.id.in_(copies)))
+        session.execute(delete(Job.__table__).where(Job.id == job.id))
 
 
 def transfer_scope(session, source, target, *, skip_conflicts, links):
@@ -144,14 +209,8 @@ def transfer_scope(session, source, target, *, skip_conflicts, links):
     include(OfferApproval, OfferApproval.offer_id.in_(offers))
     include(OnboardingTask, OnboardingTask.application_id.in_(apps), "onboarding", "onboarding_task")
 
+    transfer_jobs(session, source, target, apps)
     job_ids = select(Application.job_id).where(Application.id.in_(apps))
-    pending = select(ImportTask.id).where(ImportTask.owner_user_id == source.id,
-        ImportTask.confirmed_application_id.is_(None), or_(ImportTask.summary_json["job_id"].as_integer() == Job.id,
-        ImportTask.summary_json["new_job_source_id"].as_string() == Job.source_job_id)).exists()
-    shared = select(Job).where(Job.owner_user_id == source.id, Job.id.in_(job_ids),
-                               Job.applications.any(Application.id.not_in(apps)) | pending)
-    for job in session.scalars(shared).all():
-        _copy_job(session, job, source, target, apps)
     jobs = include(Job, Job.id.in_(job_ids), "job")
     include(JobVersion, JobVersion.job_id.in_(jobs), "job_version")
     include(ExamResource, ExamResource.job_id.in_(jobs), "exam_resource")

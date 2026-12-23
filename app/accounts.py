@@ -16,7 +16,7 @@ from app.migrations import backup_database
 from app.models import Application, AuditLog, FollowUpTask, Job, LoginSession, Notification, NotificationStatus, OnboardingTask, User
 from app.ownership import account_scope, session_account
 from app.services.auth import hash_password, normalize_username
-from app.services.handover import transfer_conflicts, transfer_scope
+from app.services.handover import transfer_conflicts, transfer_jobs, transfer_scope
 
 
 def create_account(session, username: str, password: str, *, admin=False, approve_offers=False) -> User:
@@ -60,6 +60,8 @@ def assign_data(session, target: User, *, source: User | None = None,
         if not source or confirmed_mail_ids:
             raise ValueError("仅账号间交接可以按投递处理")
         scope = transfer_scope(session, source, target, skip_conflicts=skip_conflicts, links=links or {})
+    elif source and not confirmed_mail_ids:
+        transfer_jobs(session, source, target)
     confirmed_mail_ids = sorted(set(confirmed_mail_ids or []))
     mails = [] if confirmed_mail_ids else session.execute(select(Notification.id, Notification.provider_response).where(
         Notification.owner_user_id == (source.id if source else None), Notification.channel == "email",

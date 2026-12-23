@@ -9,7 +9,7 @@ from sqlalchemy import select
 from app import accounts
 from app.db import init_db
 from app.models import (Application, ApplicationStatus, AuditLog, Candidate, ExamDispatch, ExamResource,
-                        ImportTask, Notification, NotificationStatus, Offer, User, utc_now)
+                        ImportTask, Job, Notification, NotificationStatus, Offer, User, utc_now)
 from app.ownership import account_scope
 from app.services import offers
 from app.services.privacy import finish_file_removals, purge_candidate
@@ -53,6 +53,8 @@ def test_partial_transfer_preserves_shared_job_files_and_approvals(secure_env, m
         dispatch = ExamDispatch(application_id=separate["application_id"], resource=resource, kind="written",
                                 snapshot={"resource_id": resource.id, "title": resource.title})
         db.add(dispatch)
+        db.add(ExamDispatch(application_id=duplicate["application_id"], resource=resource, kind="written",
+                            snapshot={"resource_id": resource.id, "title": resource.title}))
         db.flush()
         mail = Notification(channel="email", target_type="exam_dispatch", target_id=dispatch.id,
                             status=NotificationStatus.FAILED, content="笔试邀请")
@@ -86,6 +88,17 @@ def test_partial_transfer_preserves_shared_job_files_and_approvals(secure_env, m
     transfer("--link", old, new)
     assert not a.get("/api/candidates").json()
     with account_scope(bid), factory() as db:
+        linked = db.get(Application, duplicate["application_id"])
+        assert linked.job_id == moved.job_id and linked.job_version_id == moved.job_version_id
+        assert db.scalar(select(ExamDispatch.resource_id).filter_by(application_id=linked.id)) == paper.resource_id
+        assert db.get(ImportTask, duplicate["task_id"]).summary_json["job_id"] == moved.job_id
+    transfer()  # 分批交接完成后再整户收尾，不可带来同一岗位的空副本和重复试卷。
+    with account_scope(bid), factory() as db:
+        assert db.scalars(select(Job.id).where(Job.title == "研发")).all() == [linked.job_id]
+        assert db.scalars(select(ExamResource.id)).all() == [paper.resource_id]
+    again = import_for_job(b, hb, linked.job_id, phone="13900000002")
+    assert again["application_id"] == separate["application_id"]
+    with account_scope(bid), factory() as db:
         merged = db.get(Candidate, new)
         assert len(merged.applications) == len(merged.sources) == 2 and db.get(Candidate, old) is None
         for item in (duplicate, matched, separate):
@@ -99,6 +112,49 @@ def test_partial_transfer_preserves_shared_job_files_and_approvals(secure_env, m
             | ((AuditLog.entity_type == "application") & (AuditLog.entity_id == duplicate["application_id"]))
             | ((AuditLog.entity_type == "offer") & (AuditLog.entity_id == offer.id)))).all()
         assert previous and not [row.action for row in previous if not row.purged_at or row.after_data]
+
+
+@pytest.mark.parametrize("finish", ["link", "whole"])
+def test_handover_reuses_origin_not_title_and_preserves_receiver_jd(secure_env, monkeypatch, finish):
+    from tests.workflow_support import install_transports
+    install_transports(monkeypatch)
+    a, b, ha, hb, factory, (aid, bid) = secure_env
+    job = dict(title="研发", jd_raw="版本一", recruitment_type="autumn")
+    source = post(a, ha, "/api/jobs", **job)["job_id"]
+    unrelated = post(b, hb, "/api/jobs", **job)["job_id"]
+    shared = import_for_job(a, ha, source)
+    separate = import_for_job(a, ha, source, phone="13900000002")
+    matched = import_for_job(b, hb, unrelated)
+    with factory.begin() as db:
+        accounts.assign_data(db, db.get(User, bid), source=db.get(User, aid), skip_conflicts=True)
+    with account_scope(bid), factory() as db:
+        dest = db.get(Application, separate["application_id"]).job_id
+        assert dest != unrelated
+    revision = a.get(f"/jobs?job_id={source}").context["revision"]
+    post(a, ha, f"/api/jobs/{source}", **{**job, "jd_raw": "版本二"}, revision=revision)
+    links = {shared["candidate_id"]: matched["candidate_id"]}
+    if finish == "whole":
+        links = None
+        url = f"/api/candidates/{shared['candidate_id']}"
+        version = a.get(url).json()["structured_data"]["revision"]
+        post(a, ha, url + "/profile", version=version, phone="13900000003")
+    pending = a.post("/api/import/files", headers=ha, data={"job_id": source},
+                     files={"files": ("cv.txt", "姓名：测试乙\n手机号：13900000004".encode())}).json()["task"]
+    evaluation = post(a, ha, f"/api/applications/{shared['application_id']}/evaluate")
+    assert not evaluation["is_stale"]
+    with factory.begin() as db:
+        accounts.assign_data(db, db.get(User, bid), source=db.get(User, aid), links=links)
+    with account_scope(bid), factory() as db:
+        moved = db.get(Application, shared["application_id"])
+        assert moved.job_id == dest and moved.evaluations[-1].is_stale
+        assert moved.evaluations[-1].job_version.jd_raw == "版本二"
+        task = db.get(ImportTask, pending["id"])
+        if finish == "whole":
+            assert task.summary_json["job_id"] == dest
+        else:
+            assert task is None
+        assert [v.jd_raw for v in db.get(Job, dest).versions if v.is_current] == ["版本一"]
+        assert len(db.scalars(select(Job)).all()) == 2
 
 
 def test_link_requires_same_contact_and_unscoped_maintenance(secure_env):

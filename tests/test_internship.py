@@ -153,7 +153,7 @@ def test_internship_page_filter_survives_api_polling_and_blocks_other_exam_detai
     for suffix in ("csv", "xlsx"):
         assert f'href="/api/exports/recruitment.{suffix}?recruitment_type=internship"' in page.text
     dashboard = client.get("/dashboard")
-    assert 'href="/api/exports/recruitment.xlsx?recruitment_type=internship"' in dashboard.text
+    assert 'href="/api/exports/recruitment.xlsx?recruitment_type=internship&amp;archived=all"' in dashboard.text
     exams_page = client.get(f"/exams?recruitment_type=internship&application_id={autumn.id}&resource_id={resource_id}")
     assert exams_page.status_code == 200
     assert "虚构后端岗位" not in exams_page.text and "秋招专属试卷" not in exams_page.text

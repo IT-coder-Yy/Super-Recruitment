@@ -52,6 +52,10 @@ class CandidateListParams(ListParams):
         return None if value == "" else value
 
 
+class ExportParams(CandidateListParams):
+    archived: bool | Literal["all"] = False
+
+
 class CandidateCreate(BaseModel):
     name: str | None = Field(default=None, max_length=100)
     phone: str | None = Field(default=None, max_length=40)

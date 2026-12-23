@@ -61,6 +61,15 @@ def test_exports_follow_all_filtered_pages_and_archive(secure_env):
             assert sorted((row[0], row[1]) for row in rows[1:]) == sorted((name, "研发") for name in names)
     with factory() as db:
         assert list(db.scalars(select(ExportRun.row_count).order_by(ExportRun.id))) == [2, 2, 1, 1]
+    dashboard = client.get("/dashboard?recruitment_type=autumn")
+    link = re.search(r'href="(/api/exports/recruitment\.xlsx[^"]+)"', dashboard.text)[1]
+    assert 'data-confirm="确认导出' in dashboard.text and "含已归档" in dashboard.text
+    for suffix in ("xlsx", "csv"):
+        response = client.get(unescape(link).replace(".xlsx", "." + suffix))
+        rows = (list(load_workbook(BytesIO(response.content)).active.values) if suffix == "xlsx" else
+                list(csv.reader(StringIO(response.content.decode("utf-8-sig")))))
+        assert len(rows) - 1 == dashboard.context["summary"]["applications"] == 6
+        assert "甲+丁" in {row[0] for row in rows[1:]}
     post(client, headers, archive, archived=False)
     assert "甲+丁" in client.get("/evaluations").text
     assert client.get("/api/dashboard/summary").json()["pending_review"] == 5

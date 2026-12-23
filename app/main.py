@@ -81,7 +81,7 @@ from app.models import (
     OnboardingTask,
     User,
 )
-from app.schemas import (CandidateListParams, EvaluationCreate, EvaluationDimension, InterviewCreate,
+from app.schemas import (CandidateListParams, EvaluationCreate, EvaluationDimension, ExportParams, InterviewCreate,
                          InterviewSlotCreate, OfferListParams, OnboardingListParams)
 from app.workbench import STAGES, appointment_time, build_workbench_context, latest_application_record_id, pending_feedback
 from app.interview_calendar import build_interview_calendar
@@ -498,8 +498,9 @@ def _application_rows(session: Session, recruitment_type: str = "all", *, ids=No
 
 
 def _candidate_query(kind: str, params: CandidateListParams, *, board: bool = False):
-    query = select(Application.id).select_from(Application).join(Application.job).join(Application.candidate).where(
-        Candidate.archived.is_(False if board else params.archived))
+    query = select(Application.id).select_from(Application).join(Application.job).join(Application.candidate)
+    if board or params.archived != "all":
+        query = query.where(Candidate.archived.is_(False if board else params.archived))
     if kind != "all":
         query = query.where(Job.recruitment_type == kind)
     if board:
@@ -2494,7 +2495,7 @@ def _export_rows(session: Session, recruitment_type: str, filters: CandidateList
 
 
 @app.get("/api/exports/recruitment.xlsx")
-def export_xlsx_api(request: Request, filters: Annotated[CandidateListParams, Query()], session: Session = Depends(get_db)) -> Response:
+def export_xlsx_api(request: Request, filters: Annotated[ExportParams, Query()], session: Session = Depends(get_db)) -> Response:
     rows = _export_rows(session, _recruitment_type(request), filters)
     content = export_recruitment_xlsx(rows)
     record_export_run(
@@ -2514,7 +2515,7 @@ def export_xlsx_api(request: Request, filters: Annotated[CandidateListParams, Qu
 
 
 @app.get("/api/exports/recruitment.csv")
-def export_csv_api(request: Request, filters: Annotated[CandidateListParams, Query()], session: Session = Depends(get_db)) -> Response:
+def export_csv_api(request: Request, filters: Annotated[ExportParams, Query()], session: Session = Depends(get_db)) -> Response:
     rows = _export_rows(session, _recruitment_type(request), filters)
     content = export_recruitment_csv(rows)
     record_export_run(

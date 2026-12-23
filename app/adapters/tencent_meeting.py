@@ -16,7 +16,8 @@ from app.config import get_setting
 ENDPOINT = "https://mcp.meeting.tencent.com/mcp/wemeet-open/v1"
 VERSION = "v1.1.0"
 # 只认明确终态。MEETING_STATE_NULL 只表示过期后无状态。
-CLOSED_STATES = {"MEETING_STATE_CANCELLED", "MEETING_STATE_ENDED", "MEETING_STATE_RECYCLED", "已结束"}
+ENDED_STATES = {"MEETING_STATE_ENDED", "已结束"}
+CLOSED_STATES = ENDED_STATES | {"MEETING_STATE_CANCELLED", "MEETING_STATE_RECYCLED", "已删除"}
 
 
 class MeetingError(ValueError):
@@ -99,7 +100,7 @@ class TencentMeetingAdapter:
             )}
             # 个人MCP实际返回中文状态（2026-11-07真实查询证据）；REST枚举保持兼容。
             result["status"] = {"待开始": "MEETING_STATE_INIT", "已取消": "MEETING_STATE_CANCELLED",
-                                "已删除": "MEETING_STATE_ENDED", "已回收": "MEETING_STATE_RECYCLED"}.get(result["status"], result["status"])
+                                "已回收": "MEETING_STATE_RECYCLED"}.get(result["status"], result["status"])
             return result
         except MeetingError:
             raise
@@ -131,7 +132,7 @@ class TencentMeetingAdapter:
         return self._call("cancel_meeting", {"meeting_id": meeting_id})
 
 
-def verified_meeting(result: dict, snapshot: dict, known_id: str | None = None) -> tuple[str, str]:
+def verified_meeting(result: dict, snapshot: dict, known_id: str | None = None, *, ended: bool = False) -> tuple[str, str]:
     """不以 HTTP 成功代替建会成功；绑定本次独有主题、时间与官方入会地址。"""
     try:
         meeting_id, url = str(result["meeting_id"] or ""), result["join_url"]
@@ -143,7 +144,7 @@ def verified_meeting(result: dict, snapshot: dict, known_id: str | None = None) 
                 or not parsed.path.startswith("/dm/") or parsed.path.startswith("/dm/mock-")
                 or not parsed.path.removeprefix("/dm/") or any(c.isspace() for c in url)
                 or result["subject"] != snapshot["subject"]
-                or result.get("status") in CLOSED_STATES):
+                or (result.get("status") not in ENDED_STATES if ended else result.get("status") in CLOSED_STATES)):
             raise ValueError
         for field in ("start_time", "end_time"):
             actual = datetime.fromisoformat(result[field].replace("Z", "+00:00"))

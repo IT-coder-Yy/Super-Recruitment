@@ -317,12 +317,14 @@ def change_booking(session: Session, interview_id: int, *, action: str, revision
     adapter = TencentMeetingAdapter()
     if adapter.account_fingerprint != snapshot.get("account_fingerprint"):
         raise ValueError("会议账号配置已变化，请恢复原配置后操作")
-    interview.meeting_request = {**snapshot, "change": change}
+    snapshot["change"] = change
+    interview.meeting_request = snapshot
     interview.meeting_status = "real_updating" if action == "update" else "real_cancelling"
     meeting_id = interview.meeting_id
     _audit(session, interview, f"{action}_requested", change=change, previous_revision=revision)
     session.commit()
     accepted = False
+    url = None
     try:
         if action == "update":
             result = adapter.update_meeting(meeting_id, change)
@@ -331,7 +333,7 @@ def change_booking(session: Session, interview_id: int, *, action: str, revision
                 raise MeetingError("改期响应不能确认本场会议")
             # 官方修改响应只保证ID，不保证新时间；额外查询一次核对，不重试。
             result = adapter.get_meeting(meeting_id=meeting_id)
-            verified_meeting(result, {**snapshot, **change}, meeting_id)
+            url = _verify_update(result, snapshot, meeting_id, interview.meeting_url)
         else:
             result = adapter.cancel_meeting(meeting_id)
             if result.get("cancelled") is not True:
@@ -351,18 +353,29 @@ def change_booking(session: Session, interview_id: int, *, action: str, revision
         if not accepted and isinstance(exc, MeetingQuotaError):
             raise
         raise MeetingError("会议变更未完成，请刷新查看；待核实状态不会自动重发") from None
-    return _complete_change(session, interview_id, change, result)
+    return _complete_change(session, interview_id, snapshot, meeting_id, url)
 
 
-def _complete_change(session: Session, interview_id: int, change: dict, result: dict):
+def _verify_update(result, snapshot, meeting_id, previous_url):
+    # 过了预定结束时间须明确已结束，未再提供入会链接时沿用原会议的已核实地址。
+    change = snapshot["change"]
+    ended = datetime.fromisoformat(change["end_time"]) <= datetime.now(timezone.utc)
+    if ended and not result.get("join_url"):
+        result = {**result, "join_url": previous_url}
+    return verified_meeting(result, {**snapshot, **change}, meeting_id, ended=ended)[1]
+
+
+def _complete_change(session: Session, interview_id: int, requested: dict, meeting_id: str, url: str | None):
+    change = requested["change"]
     interview = lock_record(session, Interview, interview_id)
     snapshot = dict(interview.meeting_request or {})
     if snapshot.get("revision") == change["id"] and interview.meeting_status not in CHANGE_PENDING:
         return interview
-    if (snapshot.get("change") or {}).get("id") != change["id"] or interview.meeting_status not in CHANGE_PENDING:
+    if snapshot != requested or interview.meeting_id != meeting_id or interview.meeting_status not in CHANGE_PENDING:
         raise ValueError("会议变更已被处理，请刷新")
     if change["action"] == "update":
-        _, interview.meeting_url = verified_meeting(result, {**snapshot, **change}, interview.meeting_id)
+        # 响应已按收到时的时间核实，等待写锁跨过结束时间不应改变结果。
+        interview.meeting_url = url
         interview.meeting_status = "real_created"
     return _apply_change(session, interview, snapshot, change)
 
@@ -405,16 +418,17 @@ def reconcile_change(session: Session, interview: Interview):
     interview_id, meeting_id = interview.id, interview.meeting_id
     _audit(session, interview, "change_query_requested", change_id=change["id"])
     session.commit()
+    url = None
     try:
         result = adapter.get_meeting(meeting_id=meeting_id)
         if change["action"] == "cancel":
             if str(result.get("meeting_id")) != meeting_id or result.get("status") != "MEETING_STATE_CANCELLED":
                 raise MeetingError("尚未确认取消；保留原占用")
         else:
-            verified_meeting(result, {**snapshot, **change}, meeting_id)
+            url = _verify_update(result, snapshot, meeting_id, interview.meeting_url)
     except Exception as exc:
         interview = lock_record(session, Interview, interview_id)
         _audit(session, interview, "change_query_failed", error_type=type(exc).__name__)
         session.commit()
         raise MeetingError("查询未确认变更，保留占用；不会重发改期或取消请求") from None
-    return _complete_change(session, interview_id, change, result)
+    return _complete_change(session, interview_id, snapshot, meeting_id, url)

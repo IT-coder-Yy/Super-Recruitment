@@ -11,6 +11,8 @@ from app.services.offers import notify_internal, offer_expired, record_offer_del
 from app.services.workflow import get_or_create_follow_up, write_audit_log
 from app.workbench import appointment_time, latest_application_record_id, pending_feedback
 
+REVIEW_STATUSES = (ApplicationStatus.CAPTURED, ApplicationStatus.NEEDS_REVIEW, ApplicationStatus.EVALUATION_REVIEW)
+
 RULES = DEFAULT_FOLLOWUP_RULES + (
     FollowUpRule("exam_pending", ("assessment_pending", "written_pending"), ("status_changed_at",), timedelta(hours=48),
                  "测评或笔试待跟进", "核实发放及 HR 结论", "{candidate_name} 的考试阶段需要 HR 核实"),
@@ -69,7 +71,10 @@ def run_followups(session_factory, *, now=None):
         sources = {}
         # 保留已结束的最新单据，避免过期后退回到仅按投递时间催审批。
         latest_offer = latest_application_record_id(Offer, Offer.created_at.desc(), Offer.id.desc())
+        # 归档后停止初筛和评估催办，仍需办理的面试、签发和入职不受影响。
+        trackable = Candidate.archived.is_(False) | Application.status.not_in(REVIEW_STATUSES)
         query = (select(Application, Candidate.name, Offer, Interview.confirmed_end_at).join(Application.candidate)
+                 .where(trackable)
                  .outerjoin(Offer, Offer.id == latest_offer)
                  .outerjoin(Interview, pending_feedback(now))
                  .options(load_only(Offer.status, Offer.updated_at, Offer.expires_at)))
@@ -113,7 +118,7 @@ def run_followups(session_factory, *, now=None):
             if created:
                 # 新提醒已取得写锁。重新核对扫描来源，避免发送上一条期间投递已被清除或换人。
                 current = session.execute(select(Application.created_at, Application.updated_at, Application.candidate_id,
-                    Candidate.name).join(Application.candidate).where(Application.id == task.target_id)).first()
+                    Candidate.name).join(Application.candidate).where(Application.id == task.target_id, trackable)).first()
                 if current != sources[task.target_id]:
                     session.rollback()
                     continue

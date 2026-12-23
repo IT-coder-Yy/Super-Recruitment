@@ -151,7 +151,7 @@ from app.services.workflow import (
 
 from contextlib import asynccontextmanager
 from apscheduler.schedulers.background import BackgroundScheduler
-from app.services.periodic import recover_inflight, run_account_followups
+from app.services.periodic import REVIEW_STATUSES, recover_inflight, run_account_followups
 
 
 @asynccontextmanager
@@ -650,8 +650,7 @@ def _profile_experiences(value: Any) -> list[dict[str, str]]:
 def _navigation_counts(session: Session, recruitment_type: str) -> dict[str, int]:
     ids = _application_ids(recruitment_type)
     pending = select(func.count(Application.id)).join(Application.candidate).where(
-        Candidate.archived.is_(False), Application.id.in_(ids),
-        Application.status.in_([ApplicationStatus.CAPTURED, ApplicationStatus.NEEDS_REVIEW, ApplicationStatus.EVALUATION_REVIEW]))
+        Candidate.archived.is_(False), Application.id.in_(ids), Application.status.in_(REVIEW_STATUSES))
     overdue = select(func.count(FollowUpTask.id)).where(FollowUpTask.status == FollowUpStatus.OPEN,
         FollowUpTask.due_at <= datetime.now(timezone.utc))
     if recruitment_type != "all":
@@ -1129,6 +1128,13 @@ def archive_candidate(candidate_id: int, archived: bool = Form(...), session: Se
         raise HTTPException(404, "候选人不存在")
     if candidate.archived != archived:
         candidate.archived = archived
+        if archived:
+            applications = select(Application.id).where(Application.candidate_id == candidate.id)
+            session.execute(update(FollowUpTask).where(
+                FollowUpTask.target_type == "application", FollowUpTask.target_id.in_(applications),
+                FollowUpTask.status == FollowUpStatus.OPEN,
+                FollowUpTask.rule_code.in_(("new_resume_pending", "evaluation_review_pending")),
+            ).values(status=FollowUpStatus.RESOLVED, resolved_at=datetime.now(timezone.utc)))
         write_audit_log(session, actor="HR", action="candidate.archived" if archived else "candidate.restored",
                         entity_type="candidate", entity_id=candidate.id)
         session.commit()
@@ -2795,6 +2801,10 @@ def retry_internal_notification(notification_id: int, session: Session = Depends
         template, content = previous.template, previous.content
         if previous.target_type == "offer":
             template, content = retry_offer_message(session, previous)
+        elif previous.target_type == "follow_up":
+            task = session.get(FollowUpTask, previous.target_id)
+            if not task or task.status != FollowUpStatus.OPEN:
+                raise ValueError("该跟进事项已关闭，无需重发提醒")
         notification = notify_internal(session, title=previous.subject or "内部提醒", content=content,
                                        target_type=previous.target_type, target_id=previous.target_id)
         notification.template = template

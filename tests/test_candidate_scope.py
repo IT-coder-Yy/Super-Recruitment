@@ -75,6 +75,25 @@ def test_exports_follow_all_filtered_pages_and_archive(secure_env):
     assert client.get("/api/dashboard/summary").json()["pending_review"] == 5
 
 
+def test_archived_review_stops_reminders_until_restored(secure_env, monkeypatch):
+    client, _, headers, _, factory, _ = secure_env
+    monkeypatch.setattr("app.services.offers.send_wecom_notification", lambda _: {"ok": False})
+    job = post(client, headers, "/api/jobs", title="研发", jd_raw="测试", recruitment_type="autumn")
+    item = import_for_job(client, headers, job["job_id"])
+    path = f"/api/candidates/{item['candidate_id']}/archive"
+    later = utc_now() + timedelta(hours=5)
+    post(client, headers, path, archived=True)
+    assert run_account_followups(factory, now=later) == 0 and client.get("/api/follow-ups").json() == []
+    post(client, headers, path, archived=False)
+    assert run_account_followups(factory, now=later) == 1
+    with factory() as db:
+        failed_id = db.scalar(select(Notification.id).where(Notification.target_type == "follow_up"))
+    post(client, headers, path, archived=True)
+    assert client.post(f"/api/notifications/{failed_id}/retry", headers=headers).status_code == 409
+    assert run_account_followups(factory, now=later) == 0
+    assert client.get("/api/follow-ups").json()[0]["status"] == "resolved"
+
+
 def test_retry_uses_current_offer_owner_and_rejects_obsolete_notices(secure_env, monkeypatch):
     a, b, ha, hb, factory, (aid, bid) = secure_env
     messages = []

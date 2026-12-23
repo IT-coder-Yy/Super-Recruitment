@@ -11,6 +11,7 @@ from app.models import (AuditLog, Candidate, CandidateSource, Evaluation, ExamDi
                         ImportFile, ImportTask, ImportTaskStatus, InterviewSlot, Notification, NotificationStatus,
                         OnboardingTask, PendingPurgeAudit, PendingPurgeFile, PendingUploadRemoval, sqlite_timestamp, utc_now)
 from app.services import imports
+from app.services.candidates import normalize_name, normalize_phone
 from app.services.workflow import write_audit_log
 
 
@@ -269,10 +270,16 @@ def rejected_copies(session: Session, candidate: Candidate) -> list[int]:
     matched = select(1).select_from(original).join(original.task).where(
         ImportTask.confirmed_application_id.in_([a.id for a in candidate.applications]),
         (original.raw_text_hash == ImportFile.raw_text_hash) | unparsed).correlate(ImportFile).exists()
-    return list(session.scalars(select(ImportTask.id).join(ImportTask.files).where(
-        ImportTask.status == ImportTaskStatus.REJECTED, ImportTask.confirmed_application_id.is_(None),
-        matched | (ImportTask.duplicate_json["candidate_id"].as_integer() == candidate.id)
-    ).distinct().order_by(ImportTask.id)))
+    known = matched | (ImportTask.duplicate_json["candidate_id"].as_integer() == candidate.id)
+    # 更早废弃的版本还没有档案编号，只取预览中的姓名和手机核对。
+    fields = ImportTask.preview_json["candidate"]
+    rows = select(ImportTask.id, known, fields["name"].as_string(), fields["phone"].as_string()).join(
+        ImportTask.files).where(ImportTask.status == ImportTaskStatus.REJECTED,
+                                ImportTask.confirmed_application_id.is_(None))
+    return sorted({key for key, linked, name, phone in session.execute(rows)
+                   if linked or (candidate.normalized_name and candidate.normalized_phone
+                                 and normalize_name(name) == candidate.normalized_name
+                                 and normalize_phone(phone) == candidate.normalized_phone)})
 
 
 def purge_orphan_import(session: Session, task: ImportTask) -> set[str]:

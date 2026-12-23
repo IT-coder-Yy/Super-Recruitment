@@ -14,6 +14,7 @@ from app.backup_paths import usable_path
 from app.config import ROOT_DIR, UPLOAD_DIR, get_setting
 from app.models import (
     Application,
+    Candidate,
     ImportFile,
     ImportFileStatus,
     ImportTask,
@@ -24,8 +25,9 @@ from app.models import (
     User,
     utc_now,
 )
+from app.ownership import session_account
 from app.schemas import ApplicationCreate, CandidateCreate, CandidateSourceCreate, JobCreate
-from app.services.candidates import find_duplicate_candidate, ingest_candidate, validate_identity
+from app.services.candidates import find_duplicate_candidate, ingest_candidate, normalize_name, normalize_phone, validate_identity
 from app.services.redaction import iter_contacts
 from copy import deepcopy
 from app.services.workflow import create_application, get_or_create_job_version, hash_jd_content, lock_record, write_audit_log
@@ -284,6 +286,7 @@ def confirm_import_task(
     if (current.get("candidate_id") != previous.get("candidate_id")
             or current.get("email_conflict", False) != previous.get("email_conflict", False)):
         raise ValueError("查重结果已变化，请重新解析并核对候选人和邮箱。已保存的人工补充会保留")
+    task.duplicate_json = current
     name = candidate_data["name"]
     job_data = structured.get("job") or {}
     job_title = (
@@ -679,6 +682,12 @@ def _record_parse_run(
 def _duplicate_preview(session: Session, fields: dict) -> dict[str, Any]:
     candidate = find_duplicate_candidate(session, name=fields.get("name"), phone=fields.get("phone"))
     if candidate is None:
+        name, phone = normalize_name(fields.get("name")), normalize_phone(fields.get("phone"))
+        # 跨账号只查是否已有经办，不返回对方的档案、账号或联系方式。
+        if name and phone and session.connection().scalar(select(1).where(
+                Candidate.owner_user_id != session_account(session),
+                Candidate.normalized_name == name, Candidate.normalized_phone == phone).limit(1)):
+            return {"status": "other_owner", "label": "已有其他经办人，请联系主管核实。可以继续投递"}
         return {"status": "none", "label": "未发现重复候选人"}
     conflict = candidate.email != fields.get("email")
     return {

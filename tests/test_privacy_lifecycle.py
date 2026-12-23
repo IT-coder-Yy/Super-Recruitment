@@ -30,6 +30,27 @@ def remove(client, headers, path):
     return client.post("/api/" + path, headers=headers, data={"confirm": "DELETE"})
 
 
+def test_old_copy_and_cross_account_hint_only_use_name_and_phone(secure_env):
+    a, b, ha, hb, _, _ = secure_env
+    old = preview(a, ha, phone="+86 13900009991")
+    assert a.post(f"/api/import/tasks/{old['id']}/reject", headers=ha).status_code == 200
+    current = preview(a, ha)
+    parallel = preview(b, hb)
+    assert parallel["duplicate"]["status"] == "none"
+    record = a.post(f"/api/import/tasks/{current['id']}/confirm", headers=ha, data={"version": 1}).json()
+    assert a.get(record["candidate_url"]).context["rejected_tasks"] == [old["id"]]
+    assert preview(b, hb, phone="13900009992")["duplicate"]["status"] == "none"
+    other = preview(b, hb)
+    assert set(other["duplicate"]) == {"status", "label"} and "已有其他经办人" in other["duplicate"]["label"]
+    path = f"/api/import/tasks/{parallel['id']}"
+    separate = b.post(path + "/confirm", headers=hb, data={"version": 1}).json()
+    assert "已有其他经办人" in separate["message"] and b.get(path).json()["duplicate"] == other["duplicate"]
+    assert separate["candidate_id"] != record["candidate_id"]
+    assert b.get(separate["candidate_url"]).context["rejected_tasks"] == []
+    assert remove(a, ha, f"candidates/{record['candidate_id']}/delete").status_code == 200
+    assert a.get(f"/api/import/tasks/{old['id']}").status_code == 200
+
+
 def test_rejected_copy_requires_separate_confirmation(secure_env):
     a, b, ha, hb, factory, _ = secure_env
     first = preview(a, ha)

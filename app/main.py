@@ -1683,6 +1683,7 @@ def confirm_import_task_api(
             start_evaluation=start_evaluation,
             version=version,
         )
+        duplicate = session.get(ImportTask, task_id).duplicate_json or {}
         session.commit()
         evaluation_result, evaluation_error = None, None
         if start_evaluation:
@@ -1693,6 +1694,7 @@ def confirm_import_task_api(
         return {
             "ok": True,
             "message": "已确认入库，候选人和投递记录已创建。"
+            + ("已有其他经办人，请联系主管核实。" if duplicate.get("status") == "other_owner" else "")
             + ("AI 评估已完成，等待人工审核。" if evaluation_result else evaluation_error or ""),
             "candidate_id": application.candidate_id,
             "application_id": application.id,

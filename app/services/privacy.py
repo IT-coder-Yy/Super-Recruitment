@@ -31,6 +31,12 @@ def _import_events(task):
                                   AuditLog.entity_id == task.id, AuditLog.created_at >= sqlite_timestamp(task.created_at))
 
 
+def latest_import_confirmation(session, task):
+    last = session.scalar(_import_events(task).where(AuditLog.action.in_(["import_task.created", "import_task.confirmed"]))
+                          .order_by(AuditLog.id.desc()).limit(1))
+    return last if last and last.action == "import_task.confirmed" else None
+
+
 def _import_creation_id(task):
     return _import_events(task).with_only_columns(func.max(AuditLog.id)).where(
         AuditLog.action == "import_task.created").correlate(ImportTask)
@@ -150,9 +156,8 @@ def _candidate_imports(session, candidate, app_ids):
             source_time = sources[task.id]
             if task.created_at > source_time:
                 continue
-            last = session.scalar(_import_events(task).where(AuditLog.action.in_(["import_task.created", "import_task.confirmed"]))
-                                  .order_by(AuditLog.id.desc()).limit(1))
-            link = (last.after_data or {}) if last and last.action == "import_task.confirmed" else {}
+            last = latest_import_confirmation(session, task)
+            link = (last.after_data or {}) if last else {}
             if link.get("candidate_id") is not None and link["candidate_id"] != candidate.id:
                 continue
             if task.created_at == source_time and not (last and last.created_at >= source_time

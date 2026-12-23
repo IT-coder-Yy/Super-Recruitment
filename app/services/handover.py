@@ -9,7 +9,7 @@ from app.models import (Application, ApplicationSource, AuditLog, Candidate, Can
                         Interview, InterviewSlot, Job, JobVersion, Notification, Offer, OfferApproval,
                         OnboardingTask, ResumeParseRun)
 from app.ownership import session_account
-from app.services.privacy import _identities, _import_events, _matches, linked_candidate_targets
+from app.services.privacy import _identities, _matches, latest_import_confirmation, linked_candidate_targets
 
 
 def transfer_conflicts(session, source, target):
@@ -54,9 +54,8 @@ def _reconnect_imports(session, source, candidates, apps):
                CandidateSource.owner_user_id == source.id, ImportTask.owner_user_id == source.id,
                ImportTask.status == ImportTaskStatus.CONFIRMED, ImportTask.confirmed_application_id.is_(None)))
     for task, cid, aid in session.execute(missing):
-        last = session.scalar(_import_events(task).where(AuditLog.action.in_(["import_task.created", "import_task.confirmed"]))
-                              .order_by(AuditLog.id.desc()).limit(1))
-        link = (last.after_data or {}) if last and last.action == "import_task.confirmed" else {}
+        last = latest_import_confirmation(session, task)
+        link = (last.after_data or {}) if last else {}
         if aid not in apps or (link.get("candidate_id"), link.get("application_id")) != (cid, aid):
             raise ValueError(f"导入 #{task.id} 缺少一致的投递确认记录，交接已取消")
         session.execute(update(ImportTask).where(ImportTask.id == task.id)

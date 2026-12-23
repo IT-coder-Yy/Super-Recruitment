@@ -1247,6 +1247,12 @@ def _active_reviewer_id(user_id: int):
                                  User.is_admin | User.can_approve_offers).correlate(None).scalar_subquery()
 
 
+def _set_web_limit(request: Request, filters: OfferListParams | OnboardingListParams):
+    # 网页默认每页 20 条，接口保留原有的 200 条。
+    if "limit" not in request.query_params:
+        filters.limit = 20
+
+
 def _queue_page(db, query, params, *, team=False):
     page = params.team_page if team else params.page
     total = db.scalar(select(func.count()).select_from(query.order_by(None).subquery()))
@@ -1308,8 +1314,7 @@ def offers_page(
     filters: Annotated[OfferListParams, Query()],
     session: Session = Depends(get_db),
 ):
-    if "limit" not in request.query_params:
-        filters.limit = 20
+    _set_web_limit(request, filters)
     pager = _offer_page(session, _recruitment_type(request), filters)
     offers = pager["rows"]
     team = _team_offers(session, request, filters)
@@ -1345,8 +1350,7 @@ def _onboarding_page(session, kind, params):
 
 @app.get("/onboarding")
 def onboarding_page(request: Request, filters: Annotated[OnboardingListParams, Query()], session: Session = Depends(get_db)):
-    if "limit" not in request.query_params:
-        filters.limit = 20
+    _set_web_limit(request, filters)
     pager = _onboarding_page(session, _recruitment_type(request), filters)
     applications = {task.offer.application for task in pager["rows"]}
     return _render(

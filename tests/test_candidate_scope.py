@@ -13,7 +13,7 @@ from sqlalchemy import select
 from app.accounts import assign_data
 from app.db import init_db
 from app.models import (Application, AuditLog, Candidate, ExportRun, FollowUpStatus, FollowUpTask,
-                        Job, JobVersion, OnboardingStatus, OnboardingTask, User, utc_now)
+                        Job, JobVersion, Notification, OnboardingStatus, OnboardingTask, User, utc_now)
 from app.ownership import account_scope
 from app.services.periodic import run_account_followups
 from tests.test_account_isolation import secure_env
@@ -73,6 +73,33 @@ def test_exports_follow_all_filtered_pages_and_archive(secure_env):
     post(client, headers, archive, archived=False)
     assert "甲+丁" in client.get("/evaluations").text
     assert client.get("/api/dashboard/summary").json()["pending_review"] == 5
+
+
+def test_retry_uses_current_offer_owner_and_rejects_obsolete_notices(secure_env, monkeypatch):
+    a, b, ha, hb, factory, (aid, bid) = secure_env
+    messages = []
+    monkeypatch.setattr("app.services.offers.send_wecom_notification",
+                        lambda text: messages.append(text) or {"ok": False})
+    with account_scope(aid), factory() as db:
+        offer, terms = ready_offer(db)
+    path = f"/api/offers/{offer.id}"
+    post(a, ha, path + "/return", version=1, reason="请补充资料")
+    with factory() as db:
+        original = db.scalars(select(Notification).where(Notification.target_type == "offer")).one()
+    failed = post(a, ha, f"/api/notifications/{original.id}/retry")["notification_id"]
+    with factory.begin() as db:
+        # 旧版二次重试丢失审批模板，标题也不应作为版本依据。
+        db.get(Notification, failed).template = "internal_status"
+        db.get(Notification, failed).subject = "请修改退回的条款"
+        assign_data(db, db.get(User, bid), source=db.get(User, aid), skip_conflicts=True)
+    retry = post(b, hb, f"/api/notifications/{failed}/retry")
+    assert "owner-b" in messages[-1] and "owner-a" not in messages[-1]
+    with factory() as db:
+        assert "owner-a" in db.get(Notification, original.id).content
+    post(b, hb, path + "/terms", version=1, **terms)
+    count = len(messages)
+    assert b.post(f"/api/notifications/{retry['notification_id']}/retry", headers=hb).status_code == 409
+    assert len(messages) == count
 
 
 def test_job_contact_is_not_an_assignment_and_handover_keeps_history(secure_env, monkeypatch):

@@ -120,6 +120,7 @@ from app.services.offers import (
     create_offer,
     notify_internal,
     notify_offer_review,
+    retry_offer_message,
     record_export_run,
     respond_offer,
     record_offer_delivery,
@@ -2791,8 +2792,12 @@ def retry_internal_notification(notification_id: int, session: Session = Depends
         retry_id = (previous.provider_response or {}).get("retry_id")
         if retry_id:
             return notification_result(session.get(Notification, retry_id))
-        notification = notify_internal(session, title=previous.subject or "内部提醒", content=previous.content,
+        template, content = previous.template, previous.content
+        if previous.target_type == "offer":
+            template, content = retry_offer_message(session, previous)
+        notification = notify_internal(session, title=previous.subject or "内部提醒", content=content,
                                        target_type=previous.target_type, target_id=previous.target_id)
+        notification.template = template
         previous.provider_response = {**(previous.provider_response or {}), "retry_id": notification.id}
         notification.provider_response = {**(notification.provider_response or {}), "retry_of": previous.id}
         write_audit_log(session, actor="HR", action="notification.retried", entity_type="notification", entity_id=notification.id,

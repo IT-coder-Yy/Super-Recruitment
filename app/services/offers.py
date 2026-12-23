@@ -248,6 +248,13 @@ def missing_offer_terms(offer: Offer) -> list[str]:
             if "".join(str(value or "").split()).strip("【】（）()[]{}［］「」『』“”").upper() in placeholders]
 
 
+def _reviewer_name(session: Session, owner: User | None) -> str:
+    reviewer = session.get(User, owner.offer_approver_id) if owner and owner.offer_approver_id else owner
+    if reviewer and reviewer.is_active and (reviewer.is_admin or reviewer.can_approve_offers):
+        return reviewer.username
+    return ""
+
+
 def save_offer_terms(session: Session, offer_id: int, values: dict, *, version: int) -> Offer:
     offer = lock_record(session, Offer, offer_id)
     if offer.status == OfferStatus.SENT and not offer.recipient_matches:
@@ -287,27 +294,51 @@ def save_offer_terms(session: Session, offer_id: int, values: dict, *, version: 
     offer.content += f"\n【薪资】{offer.terms['salary']}\n【补贴】{offer.terms['subsidy']}\n【有效期】{beijing_time(expiry):%Y-%m-%d %H:%M}（北京时间）"
     offer.status, offer.candidate_token = OfferStatus.PENDING_APPROVAL, None
     owner = session.get(User, offer.owner_user_id) if offer.owner_user_id else None
-    reviewer = session.get(User, owner.offer_approver_id) if owner and owner.offer_approver_id else owner
-    can_review = reviewer and reviewer.is_active and (reviewer.is_admin or reviewer.can_approve_offers)
     session.add(OfferApproval(offer_id=offer.id, status=OfferApprovalStatus.PENDING, snapshot=offer_snapshot(offer),
-                              approver=reviewer.username if can_review else ""))
+                              approver=_reviewer_name(session, owner)))
     write_audit_log(session, actor="HR", action="offer.terms_revised", entity_type="offer", entity_id=offer.id,
                     before_data=before, after_data=offer_snapshot(offer))
     session.flush()
     return offer
 
 
-def notify_offer_review(session: Session, offer: Offer) -> dict:
-    # 群内只提示办理人和版本。条款、候选人信息和退回原因留在有权限的页面。
+def _offer_review_message(session: Session, offer: Offer) -> tuple[str, str]:
+    # 每次发送都按当前经办和审批权限确定办理人，历史审批及通知原文保持不变。
+    owner = session.get(User, offer.owner_user_id) if offer.owner_user_id else None
     submitted = offer.status == OfferStatus.PENDING_APPROVAL
-    version = offer.terms["revision"]
-    target = offer.approvals[-1].approver if submitted else session.get(User, offer.owner_user_id).username
-    if not target:
-        return {"message": "条款已保存，请联系管理员指定审批人", "warning": True}
+    target = _reviewer_name(session, owner) if submitted else owner.username if owner else ""
     action = "审核条款" if submitted else "查看退回原因并修改"
-    notice = notify_internal(session, title="Offer 待审批" if submitted else "Offer 已退回",
-                             content=f"请 {target} 登录 Offer 页面{action}（#{offer.id}，第 {version} 版）。",
-                             target_type="offer", target_id=offer.id, dedupe_template=f"offer_{offer.status.value}_v{version}")
+    version = offer.terms["revision"]
+    content = f"请 {target} 登录 Offer 页面{action}（#{offer.id}，第 {version} 版）。" if target else ""
+    return f"offer_{offer.status.value}_v{version}", content
+
+
+def retry_offer_message(session: Session, previous: Notification) -> tuple[str | None, str]:
+    # 旧版重试统一写入 internal_status，沿重试记录找回原来的审批版本。
+    while previous.template == "internal_status" and (key := (previous.provider_response or {}).get("retry_of")):
+        original = session.get(Notification, key)
+        if (not original or original.id >= previous.id or original.channel != "wecom"
+                or original.target_type != "offer" or original.target_id != previous.target_id):
+            raise ValueError("原提醒无法核实，请刷新后查看")
+        previous = original
+    if not (previous.template or "").startswith(("offer_pending_approval_v", "offer_draft_v")):
+        return previous.template, previous.content
+    offer = session.get(Offer, previous.target_id)
+    if not offer or offer.application.status != ApplicationStatus.OFFER_PENDING or offer_expired(offer):
+        raise ValueError("该 Offer 已不需要此提醒")
+    template, content = _offer_review_message(session, offer)
+    if template != previous.template or not content:
+        raise ValueError("Offer 版本、状态或审批权限已变化，请核实后再处理")
+    return template, content
+
+
+def notify_offer_review(session: Session, offer: Offer) -> dict:
+    submitted = offer.status == OfferStatus.PENDING_APPROVAL
+    template, content = _offer_review_message(session, offer)
+    if not content:
+        return {"message": "条款已保存，请联系管理员指定审批人", "warning": True}
+    notice = notify_internal(session, title="Offer 待审批" if submitted else "Offer 已退回", content=content,
+                             target_type="offer", target_id=offer.id, dedupe_template=template)
     message = "条款已提交审批" if submitted else "已退回修改"
     if notice.status == NotificationStatus.FAILED:
         who = "审批人" if submitted else "经办人"

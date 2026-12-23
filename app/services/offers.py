@@ -241,8 +241,10 @@ def missing_offer_terms(offer: Offer) -> list[str]:
     values = {"薪资": (offer.terms or {}).get("salary"), "补贴（无补贴请填无）": (offer.terms or {}).get("subsidy"),
               "公司": offer.company_name, "岗位": offer.job_title, "报到日期": offer.report_time, "报到地址": offer.report_location,
               "办公地址": offer.office_location, "有效期": offer.expires_at, "收件邮箱": offer.candidate_email}
-    placeholders = {"", "待定", "待填", "待填写", "未填写", "待确认", "待补充", "待补充岗位", "待HR确认", "待HR填写"}
-    return [name for name, value in values.items() if "".join(str(value or "").split()) in placeholders]
+    placeholders = {"", "待定", "待确定", "待通知", "待填", "待填写", "未填写", "待确认",
+                    "待补充", "待补充岗位", "待HR确认", "待HR填写"}
+    return [name for name, value in values.items()
+            if "".join(str(value or "").split()).strip("【】（）()[]{}［］「」『』“”").upper() in placeholders]
 
 
 def save_offer_terms(session: Session, offer_id: int, values: dict, *, version: int) -> Offer:

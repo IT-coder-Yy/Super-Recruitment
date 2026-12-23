@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from app.adapters.notifications import send_wecom_notification
 from app.config import smtp_settings
 from app.services.auth import current_actor, current_user_id
-from app.services.onboarding import ensure_single_hire
+from app.services.onboarding import ensure_single_hire, issued_link
 from app.models import (
     Application,
     ApplicationStatus,
@@ -452,25 +452,7 @@ def record_offer_delivery(session: Session, offer_id: int, notification: Notific
 
 
 def _has_issued_link(session: Session, offer: Offer) -> bool:
-    if (offer.status != OfferStatus.APPROVED or not offer.candidate_token
-            or offer.application.status != ApplicationStatus.OFFER_PENDING):
-        return False
-    # 退回或修改条款会终止旧链接，即使 HR 随后重新审批。
-    last_change = session.scalar(select(AuditLog).where(
-        AuditLog.entity_type == "offer", AuditLog.entity_id == offer.id,
-        AuditLog.action.in_(["offer.link_issued", "offer.delivery_corrected", "offer.returned", "offer.terms_revised"]),
-    ).order_by(AuditLog.id.desc()).limit(1))
-    if last_change is None or last_change.action not in {"offer.delivery_corrected", "offer.link_issued"}:
-        return False
-    correction = last_change.after_data or {}
-    if "candidate_link_sha256" in correction:
-        return correction["candidate_link_sha256"] == hashlib.sha256(offer.candidate_token.encode()).hexdigest()
-    # 已执行过 v8 迁移的库没有链接指纹，旧版邮件末尾保留了当时的链接。
-    contents = session.scalars(select(Notification.content).where(
-        Notification.target_type == "offer", Notification.target_id == offer.id,
-        Notification.channel == "email", Notification.status == NotificationStatus.MOCKED,
-    ))
-    return any(content.endswith(f"/offer/{offer.candidate_token}") for content in contents)
+    return session.scalar(select(Offer.id).join(Offer.application).where(Offer.id == offer.id, issued_link())) is not None
 
 
 def offer_reply_status(session: Session, offer: Offer) -> OfferStatus | None:

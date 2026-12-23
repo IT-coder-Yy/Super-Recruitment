@@ -9,6 +9,7 @@ from app.models import (Application, ApplicationSource, AuditLog, Candidate, Can
                         Interview, InterviewSlot, Job, JobVersion, Notification, Offer, OfferApproval,
                         OnboardingTask, ResumeParseRun)
 from app.ownership import session_account
+from app.services.onboarding import check_candidate_hires
 from app.services.privacy import _identities, _matches, latest_import_confirmation, linked_candidate_targets
 
 
@@ -25,6 +26,7 @@ def _link_candidate(session, old, new):
     # 关联不能悄悄改变已审批收件人，也不能恢复已归档的投递。
     if (old.name, old.email, old.archived) != (new.name, new.email, new.archived):
         raise ValueError(f"档案 #{old.id} 和 #{new.id} 的姓名、邮箱或归档状态不同，请先核对")
+    check_candidate_hires(session, old)
     origins = [(old.id, old.created_at.isoformat())]
     origins.extend((key, born.isoformat()) for _, key, born in linked_candidate_targets(session, [old.id]))
     snapshot = {"phone": old.phone, "profile": old.structured_data, "dedup_status": old.dedup_status.value,

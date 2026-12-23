@@ -23,8 +23,11 @@
       {% if status == 'sent' and not hide_terms %}
       <section class="public-offer-response" aria-labelledby="offer-response-title">
         <h2 id="offer-response-title">确认你的答复</h2><p>请仔细阅读录用内容。提交后如需调整，请联系 HR。</p>
+        {% if hire_conflict %}<p role="status">录用信息需要核实，暂时无法接受。请联系招聘负责人。</p>{% endif %}
         <form class="button-row" method="post" action="/offer/{{ token }}/respond" data-public-form>
+          {% if not hire_conflict %}
           <button class="button button-primary" name="accepted" value="true" type="submit" data-confirm="确认接受这份 Offer？你的答复将提交给招聘负责人。" data-pending-label="正在提交…">接受 Offer</button>
+          {% endif %}
           <button class="button" name="accepted" value="false" type="submit" data-confirm="确认拒绝这份 Offer？你的答复将提交给招聘负责人。" data-pending-label="正在提交…">拒绝 Offer</button>
         </form>
       </section>

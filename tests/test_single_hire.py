@@ -3,7 +3,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from threading import Barrier
 
-from app.models import Application, ApplicationStatus, Notification, NotificationStatus, Offer, OfferStatus, utc_now
+import pytest
+
+from app.accounts import assign_data
+from app.models import Application, ApplicationStatus, Candidate, Notification, NotificationStatus, Offer, OfferStatus, User, utc_now
 from app.ownership import account_scope
 from app.services import offers
 from tests.test_account_isolation import secure_env
@@ -25,6 +28,58 @@ def prepare(env, who, title, *, year=None, kind="autumn", phone="13900000001"):
             expires_at=(now + timedelta(days=2)).isoformat()), version=0)
         offers.approve_offer(db, offer.id, version=1)
     return offer
+
+
+def test_phone_correction_rejects_a_conflict_without_disabling_either_link(secure_env):
+    a, b, ha, hb, factory, _ = secure_env
+    first = prepare(secure_env, 0, "甲")
+    second = prepare(secure_env, 1, "乙", phone="13900000002")
+    urls = [post(client, headers, f"/api/offers/{item.id}/share", version=1)["offer_url"]
+            for client, headers, item in [(a, ha, first), (b, hb, second)]]
+    with factory() as db:
+        person = db.get(Application, second.application_id).candidate
+    path = f"/api/candidates/{person.id}/profile"
+    change = dict(phone="13900000001", version=person.structured_data["revision"])
+    result = b.post(path, headers=hb, data=change)
+    assert result.status_code == 409 and "报到年份" in result.text and "owner-a" not in result.text
+    with factory() as db:
+        assert db.get(Candidate, person.id).phone == "13900000002"
+    assert all("接受 Offer" in a.get(url).text for url in urls)
+    assert a.post(urls[0] + "/respond", data={"accepted": "false"}).status_code == 200
+    assert b.post(path, headers=hb, data=change).status_code == 200
+    assert b.post(urls[1] + "/respond", data={"accepted": "true"}).status_code == 200
+
+
+def test_link_checks_legacy_joined_records_before_moving_anything(secure_env):
+    factory, (aid, bid) = secure_env[4:]
+    one, two = prepare(secure_env, 0, "甲"), prepare(secure_env, 1, "乙")
+    with factory.begin() as db:
+        people = []
+        for item in (one, two):
+            offer = db.get(Offer, item.id)
+            offer.status, offer.application.status = OfferStatus.ACCEPTED, ApplicationStatus.JOINED
+            offer.application.extra_data = {"onboarding": {"actual_date": "2026-02-01"}}
+            people.append(offer.application.candidate_id)
+    with pytest.raises(ValueError, match="录用"), factory.begin() as db:
+        assign_data(db, db.get(User, bid), source=db.get(User, aid), links={people[0]: people[1]})
+    with factory.begin() as db:
+        assert db.get(Candidate, people[0]).owner_user_id == aid
+        assert db.get(Offer, one.id).owner_user_id == aid
+        db.get(Application, two.application_id).extra_data = {"onboarding": {"actual_date": "2025-12-01"}}
+    with factory.begin() as db:
+        assign_data(db, db.get(User, bid), source=db.get(User, aid), links={people[0]: people[1]})
+    with factory() as db:
+        assert len(db.get(Candidate, people[1]).applications) == 2
+
+
+def test_replaced_manual_token_no_longer_reserves_a_hire(secure_env):
+    a, b, ha, hb, factory, _ = secure_env
+    one, two = prepare(secure_env, 0, "甲"), prepare(secure_env, 1, "乙")
+    post(a, ha, f"/api/offers/{one.id}/share", version=1)
+    with factory.begin() as db:
+        db.get(Offer, one.id).candidate_token = "no-longer-the-issued-link"
+    assert a.get("/offer/no-longer-the-issued-link").status_code == 404
+    assert post(b, hb, f"/api/offers/{two.id}/share", version=1)["offer_url"]
 
 
 def test_concurrent_release_blocks_only_same_year_and_type(secure_env):
@@ -67,6 +122,8 @@ def test_recheck_existing_offers_and_onboarding(secure_env):
         legacy = db.get(Offer, two.id)
         legacy.status, legacy.candidate_token = OfferStatus.SENT, "legacy-issued"
         legacy.application.status = ApplicationStatus.OFFER_SENT
+    page = b.get("/offer/legacy-issued").text
+    assert "核实" in page and "接受 Offer" not in page and "拒绝 Offer" in page
     assert b.post("/offer/legacy-issued/respond", data={"accepted": "true"}).status_code == 422
     join = dict(action="join", version=1, actual_date=one.report_time, note="现场核实")
     assert a.post(path, headers=ha, data=join).status_code == 409

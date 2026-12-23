@@ -128,6 +128,7 @@ from app.services.offers import (
     submit_interview_feedback,
     confirm_onboarding_task,
 )
+from app.services.onboarding import has_hire_conflict, update_onboarding
 from app.services.scheduling import (
     BookingTokenError,
     create_booking_token,
@@ -2311,7 +2312,8 @@ def public_offer_page(token: str, request: Request, session: Session = Depends(g
         request=request,
         name="offer_public.html",
         context={"offer": offer, "token": token, "public_status": (reply_status or offer.status).value,
-                 "deadline_passed": offer_deadline_passed(offer)},
+                 "deadline_passed": offer_deadline_passed(offer),
+                 "hire_conflict": reply_status == OfferStatus.SENT and has_hire_conflict(session, offer.application, offer.report_time)},
     )
 
 
@@ -2752,7 +2754,6 @@ def return_offer_api(offer_id: int, version: int = Form(...), reason: str = Form
 
 @app.post("/api/applications/{application_id}/onboarding")
 async def onboarding_registration_api(application_id: int, request: Request, session: Session = Depends(get_db)):
-    from app.services.onboarding import update_onboarding
     try:
         form = dict(await request.form())
         application = update_onboarding(session, application_id, action=form.pop("action"), version=int(form.pop("version")), values=form)

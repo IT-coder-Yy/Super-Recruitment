@@ -372,6 +372,7 @@ def _edited_projects(projects: list[dict], text: str, items: list[str] | None) -
 def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, Any], *, version: int, application_id: int | None = None) -> set[str]:
     from app.services.workflow import write_audit_log
     from app.services.imports import build_human_summary
+    from app.services.onboarding import check_candidate_hires
 
     from sqlalchemy import update
     session.execute(update(Candidate).where(Candidate.id == candidate.id).values(id=Candidate.id))
@@ -442,4 +443,6 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
     write_audit_log(session, actor="HR", action="candidate.supplemented", entity_type="candidate", entity_id=candidate.id,
                     before_data=before, after_data=structured, details={"revision": revision + 1})
     session.flush()
+    if changed & {"name", "phone"}:
+        check_candidate_hires(session, candidate)
     return changed

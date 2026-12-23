@@ -11,37 +11,67 @@ from app.services.workflow import lock_record, transition_application, write_aud
 from app.services.scheduling import DEFAULT_TIMEZONE
 
 
-def ensure_single_hire(session, application, report_date):
-    """调用方已取得 SQLite 写锁。跨账号只查有无冲突，不读取其他档案。"""
-    candidate = application.candidate
-    same_person = Candidate.id == candidate.id
-    if candidate.normalized_name and candidate.normalized_phone:
-        same_person |= ((Candidate.normalized_name == candidate.normalized_name)
-                        & (Candidate.normalized_phone == candidate.normalized_phone))
-    registration = Application.extra_data["onboarding"]
-    day = func.coalesce(registration["actual_date"].as_string(), registration["expected_date"].as_string(), Offer.report_time, "")
-    # 手工签发不改变 approved 状态。SMTP 发送中或待核实也要占位，明确失败的邮件不占位。
-    last_event = select(AuditLog.action).where(
+def issued_link():
+    """手工签发不改变 approved 状态，只有最近一次签发的当前链接有效。"""
+    latest = select(AuditLog.id).where(
         AuditLog.entity_type == "offer", AuditLog.entity_id == Offer.id,
         AuditLog.action.in_(("offer.link_issued", "offer.delivery_corrected", "offer.terms_revised", "offer.returned"))
-    ).order_by(AuditLog.id.desc()).limit(1).scalar_subquery()
+    ).order_by(AuditLog.id.desc()).limit(1).correlate(Offer).scalar_subquery()
+    # 已执行过 v8 迁移的库没有链接指纹，旧版模拟邮件末尾保留了当时的链接。
+    suffix = "/offer/" + Offer.candidate_token
+    legacy = select(1).where(
+        Notification.target_type == "offer", Notification.target_id == Offer.id, Notification.channel == "email",
+        Notification.status == NotificationStatus.MOCKED, func.substr(Notification.content, -func.length(suffix)) == suffix
+    ).correlate(Offer).exists()
+    matches = AuditLog.after_data["candidate_link_sha256"].as_string() == func.sha256_hex(Offer.candidate_token)
+    event = select(1).where(AuditLog.id == latest, AuditLog.action.in_(("offer.link_issued", "offer.delivery_corrected")),
+        matches | (func.json_type(AuditLog.after_data, "$.candidate_link_sha256").is_(None) & legacy)).correlate(Offer).exists()
+    return ((Offer.status == OfferStatus.APPROVED) & (Application.status == ApplicationStatus.OFFER_PENDING)
+            & (Offer.candidate_token != "") & event)
+
+
+def _active_hires():
+    registration = Application.extra_data["onboarding"]
+    day = func.coalesce(registration["actual_date"].as_string(), registration["expected_date"].as_string(), Offer.report_time, "")
+    # SMTP 发送中或待核实也要占位，明确失败的邮件不占位。
     mail = select(Notification.id).where(
         Notification.target_type == "offer", Notification.target_id == Offer.id, Notification.channel == "email",
         Notification.template == "offer_email_v" + Offer.terms["revision"].as_string(),
         Notification.status.in_((NotificationStatus.SENDING, NotificationStatus.UNKNOWN, NotificationStatus.SENT))
     ).exists()
-    issued = ((Offer.status == OfferStatus.SENT) | ((Offer.status == OfferStatus.APPROVED)
-              & Offer.candidate_token.is_not(None) & (last_event.in_(("offer.link_issued", "offer.delivery_corrected")) | mail)))
+    issued = ((Offer.status == OfferStatus.SENT) | issued_link()
+              | ((Offer.status == OfferStatus.APPROVED) & Offer.candidate_token.is_not(None) & mail))
     hired = (Application.status.in_((ApplicationStatus.OFFER_ACCEPTED, ApplicationStatus.ONBOARDING, ApplicationStatus.JOINED))
              & ((Offer.status == OfferStatus.ACCEPTED) | Offer.id.is_(None)))
-    conflict = (select(1).select_from(Application).join(Application.candidate).join(Application.job).outerjoin(Application.offers)
-                .where(Application.id != application.id, same_person, Job.recruitment_type == application.job.recruitment_type,
-                       hired | (issued & (Offer.expires_at.is_(None) | (Offer.expires_at > utc_now())))).limit(1))
+    return (select(Application.id, day.label("report_day")).select_from(Application)
+            .join(Application.candidate).join(Application.job).outerjoin(Application.offers)
+            .where(hired | (issued & (Offer.expires_at.is_(None) | (Offer.expires_at > utc_now())))))
+
+
+def has_hire_conflict(session, application, report_date):
+    """跨账号只查有无冲突，不读取其他档案。"""
+    candidate = application.candidate
+    same_person = Candidate.id == candidate.id
+    if candidate.normalized_name and candidate.normalized_phone:
+        same_person |= ((Candidate.normalized_name == candidate.normalized_name)
+                        & (Candidate.normalized_phone == candidate.normalized_phone))
+    conflict = _active_hires().where(Application.id != application.id, same_person,
+                                     Job.recruitment_type == application.job.recruitment_type)
     # 旧单缺少报到日期时，仍允许唯一一份录用办理；同类多份需先核实年份。
     if report_date and report_date[:4].isdigit():
-        conflict = conflict.where(func.substr(day, 1, 4).in_([report_date[:4], ""]))
-    if session.connection().scalar(conflict):
+        conflict = conflict.where(func.substr(conflict.selected_columns.report_day, 1, 4).in_([report_date[:4], ""]))
+    return session.connection().scalar(select(conflict.exists()))
+
+
+def ensure_single_hire(session, application, report_date):
+    if has_hire_conflict(session, application, report_date):
         raise ValueError("该候选人在相同招聘类型下已有录用或正在发放，请联系招聘负责人核实报到年份")
+
+
+def check_candidate_hires(session, candidate):
+    """只复核本人已经生效的录用，未发放的其他投递仍允许保留。"""
+    for app_id, day in session.execute(_active_hires().where(Application.candidate_id == candidate.id)):
+        ensure_single_hire(session, session.get(Application, app_id), day)
 
 
 def update_onboarding(session, application_id: int, *, action: str, version: int, values: dict):

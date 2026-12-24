@@ -13,7 +13,7 @@ from sqlalchemy import select
 
 from app.accounts import assign_data
 from app.db import init_db
-from app.models import (Application, AuditLog, Candidate, ExportRun, FollowUpStatus, FollowUpTask,
+from app.models import (Application, ApplicationStatus, AuditLog, Candidate, ExportRun, FollowUpStatus, FollowUpTask,
                         Job, JobVersion, Notification, OnboardingStatus, OnboardingTask, User, utc_now)
 from app.ownership import account_scope
 from app.services import periodic
@@ -121,6 +121,33 @@ def test_archived_review_stops_reminders_until_restored(secure_env, monkeypatch)
         post(client, headers, path, archived=archived)
     assert run_account_followups(factory, now=later) == 0
     assert all(row["status"] == "resolved" for row in client.get("/api/follow-ups").json())
+
+
+@pytest.mark.parametrize("status,hours", [(ApplicationStatus.CAPTURED, 5), (ApplicationStatus.EVALUATION_REVIEW, 25)])
+def test_first_scan_preserves_unfinished_archived_reviews(secure_env, monkeypatch, status, hours):
+    client, _, headers, _, factory, (uid, _) = secure_env
+    monkeypatch.setattr("app.services.offers.send_wecom_notification", lambda _: {"ok": False})
+    job = post(client, headers, "/api/jobs", title="研发", jd_raw="测试", recruitment_type="autumn")
+    item = import_for_job(client, headers, job["job_id"])
+    with factory.begin() as db:
+        db.get(Application, item["application_id"]).status = status
+    now = utc_now() + timedelta(hours=hours)
+    assert run_account_followups(factory, now=now) == 1
+    task, = client.get("/api/follow-ups").json()
+    with factory.begin() as db:
+        # 旧库可能保留多天的未结提醒，归档只改变档案。
+        db.get(Candidate, item["candidate_id"]).archived = True
+        latest = db.get(FollowUpTask, task["id"])
+        db.add(FollowUpTask(owner_user_id=uid, target_type="application", target_id=latest.target_id,
+                            rule_code=latest.rule_code, window_key=(now - timedelta(days=1)).isoformat()))
+        failed = db.scalar(select(Notification.id).where(Notification.target_type == "follow_up"))
+    assert run_account_followups(factory, now=now) == 0
+    post(client, headers, f"/api/candidates/{item['candidate_id']}/archive", archived=False)
+    for elapsed in (0, 22):
+        rows = client.get("/api/follow-ups").json()
+        assert [row["id"] for row in rows if row["status"] == "open"] == [task["id"]]
+        assert run_account_followups(factory, now=now + timedelta(hours=elapsed)) == 0
+    assert client.get("/api/follow-ups").json() == rows
 
 
 def test_archived_in_progress_followups_can_be_filtered(secure_env, monkeypatch):

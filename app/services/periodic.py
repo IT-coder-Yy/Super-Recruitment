@@ -1,8 +1,8 @@
 """单进程 Demo 定时扫描入口，无需打开业务页面。"""
 from datetime import timedelta, timezone
 
-from sqlalchemy import select, update
-from sqlalchemy.orm import load_only
+from sqlalchemy import case, select, update
+from sqlalchemy.orm import aliased, load_only
 
 from app.models import Application, ApplicationStatus, Candidate, EvaluationAttempt, FollowUpStatus, FollowUpTask, Notification, NotificationStatus, Offer, OfferStatus, OnboardingTask, OnboardingStatus, Interview, utc_now
 from app.services.followups import DEFAULT_FOLLOWUP_RULES, FollowUpRule, scan_followups
@@ -33,6 +33,12 @@ def archive_review_tasks(session, candidate_id, archived):
             .where(Application.candidate_id == candidate_id, FollowUpTask.target_type == "application",
                    FollowUpTask.rule_code.in_(REVIEW_RULES), FollowUpTask.resolved_at.is_(None),
                    FollowUpTask.status == (FollowUpStatus.OPEN if archived else FollowUpStatus.RESOLVED)))
+    if not archived:
+        # 旧库会同时保留多天的提醒，只恢复最后一期，最后一期已人工完成时不重开前一期。
+        newer = aliased(FollowUpTask)
+        rows = rows.where(~select(newer.id).where(
+            newer.target_type == FollowUpTask.target_type, newer.target_id == FollowUpTask.target_id,
+            newer.rule_code == FollowUpTask.rule_code, newer.window_key > FollowUpTask.window_key).exists())
     for task, status, owner in session.execute(rows):
         if archived:
             task.status = FollowUpStatus.RESOLVED
@@ -125,10 +131,15 @@ def run_followups(session_factory, *, now=None):
             if task.rule_code in codes and (window is None or (task.rule_code in REVIEW_RULES and window != task.window_key)):
                 closing.append(task.id)
         if closing:
+            # 旧库归档后仍有未办提醒。与直接归档一样只暂停，不写完成时间。
+            archived = select(Application.id).join(Application.candidate).where(
+                Candidate.archived, Application.status.in_(REVIEW_STATUSES))
+            paused = FollowUpTask.rule_code.in_(REVIEW_RULES) & FollowUpTask.target_id.in_(archived)
             # 只关闭扫描开始后未变动的任务，避免覆盖刚恢复的提醒或人工处理结果。
-            session.execute(update(FollowUpTask).where(FollowUpTask.id.in_(closing),
+            close = update(FollowUpTask).where(FollowUpTask.id.in_(closing),
                 FollowUpTask.status == FollowUpStatus.OPEN, FollowUpTask.updated_at <= started_at
-            ).values(status=FollowUpStatus.RESOLVED, resolved_at=now).execution_options(synchronize_session="fetch"))
+            ).values(status=FollowUpStatus.RESOLVED, resolved_at=case((paused, None), else_=now))
+            session.execute(close.execution_options(synchronize_session="fetch"))
         session.commit()
         new = 0
         for entry in desired:

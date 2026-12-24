@@ -7,7 +7,7 @@ from sqlalchemy.orm import aliased
 from app.models import (Application, ApplicationSource, AuditLog, Candidate, CandidateSource, Evaluation,
                         EvaluationAttempt, ExamDispatch, ExamResource, FollowUpTask, ImportFile, ImportTask, ImportTaskStatus,
                         Interview, InterviewSlot, Job, JobVersion, Notification, Offer, OfferApproval,
-                        OnboardingTask, ResumeParseRun)
+                        OnboardingTask, ResumeParseRun, sqlite_timestamp)
 from app.ownership import session_account
 from app.services.onboarding import check_candidate_hires
 from app.services.privacy import _identities, _matches, latest_import_confirmation, linked_candidate_targets
@@ -89,7 +89,8 @@ def transfer_jobs(session, source, target, apps=None):
             raise ValueError("同名同手机的历史档案存在冲突，请先核对交接清单")
     prior = aliased(Job)
     origin, previous = _copied_from(Job), _copied_from(prior)
-    query = select(Job, prior).outerjoin(prior, (prior.owner_user_id == target.id) & (prior.created_at == Job.created_at)
+    query = select(Job, prior).outerjoin(prior, (prior.owner_user_id == target.id)
+        & (sqlite_timestamp(prior.created_at) == sqlite_timestamp(Job.created_at))
         & ((previous == cast(Job.id, String)) | (origin == cast(prior.id, String)) | (origin == previous))
     ).where(Job.owner_user_id == source.id)
     if apps is None:
@@ -155,7 +156,7 @@ def _copy_job(session, job, source, target, apps, existing):
     for paper in session.scalars(papers):
         saved = session.scalar(select(ExamResource.id).where(
             ExamResource.owner_user_id == target.id, ExamResource.job_id == job_id,
-            ExamResource.created_at == paper.created_at, ExamResource.kind == paper.kind,
+            sqlite_timestamp(ExamResource.created_at) == sqlite_timestamp(paper.created_at), ExamResource.kind == paper.kind,
             ExamResource.title == paper.title, ExamResource.url == paper.url, ExamResource.file_path == paper.file_path))
         if whole and not saved:
             paper.job_id = job_id

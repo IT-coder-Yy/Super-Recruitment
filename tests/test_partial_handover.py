@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 
 from app import accounts
 from app.db import init_db
@@ -157,8 +157,8 @@ def test_handover_reuses_origin_not_title_and_preserves_receiver_jd(secure_env, 
         assert len(db.scalars(select(Job)).all()) == 2
 
 
-@pytest.mark.parametrize("partial", [True, False])
-def test_return_to_original_job_reuses_application(secure_env, partial):
+@pytest.mark.parametrize("partial,legacy", [(True, None), (False, None), (True, Job), (False, ExamResource)])
+def test_return_to_original_job_reuses_application(secure_env, partial, legacy):
     a, b, ha, hb, factory, (aid, bid) = secure_env
     job = dict(title="研发", jd_raw="原岗位", recruitment_type="autumn")
     source = post(a, ha, "/api/jobs", **job)["job_id"]
@@ -167,6 +167,16 @@ def test_return_to_original_job_reuses_application(secure_env, partial):
     moved = import_for_job(a, ha, source, phone="13900000002")
     import_for_job(b, hb, post(b, hb, "/api/jobs", **job)["job_id"])
     with factory.begin() as db:
+        paper = ExamResource(owner_user_id=aid, job_id=source, kind="written", title="试卷", url="https://exam.example.test")
+        db.add(paper)
+        db.flush()
+        sent = ExamDispatch(owner_user_id=aid, application_id=moved["application_id"], resource=paper,
+                            kind="written", snapshot={"resource_id": paper.id})
+        db.add(sent)
+        if legacy:
+            # 旧库的整秒时间没有小数，交接副本经 ORM 保存后带 .000000。
+            db.execute(update(legacy).values(created_at=func.datetime(legacy.created_at)))
+        db.flush()
         accounts.assign_data(db, db.get(User, bid), source=db.get(User, aid), skip_conflicts=True)
     if not partial:
         path = f"/api/candidates/{shared['candidate_id']}"
@@ -176,6 +186,8 @@ def test_return_to_original_job_reuses_application(secure_env, partial):
     with account_scope(aid), factory() as db:
         row = db.get(Application, moved["application_id"])
         assert row.job_id == row.job_version.job_id == source != unrelated
+        assert db.get(ExamDispatch, sent.id).resource_id == paper.id
+        assert db.scalars(select(ExamResource.id)).all() == [paper.id]
         assert db.get(ImportTask, moved["task_id"]).summary_json["job_id"] == source
     assert import_for_job(a, ha, source, phone="13900000002")["application_id"] == moved["application_id"]
 

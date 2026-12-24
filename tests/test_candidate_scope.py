@@ -145,6 +145,7 @@ def test_first_scan_preserves_unfinished_archived_reviews(secure_env, monkeypatc
         failed = db.scalar(select(Notification.id).where(Notification.target_type == "follow_up"))
     assert all(row["paused"] for row in client.get("/api/follow-ups").json())
     assert "标记完成" not in client.get("/follow-ups").text.split("<tbody>")[1]
+    assert client.post(f"/api/notifications/{failed}/retry", headers=headers).status_code == 409
     assert run_account_followups(factory, now=now) == 0
     post(client, headers, f"/api/candidates/{item['candidate_id']}/archive", archived=False)
     for elapsed in (0, 22):
@@ -199,7 +200,7 @@ def test_retry_uses_current_offer_owner_and_rejects_obsolete_notices(secure_env,
     assert len(messages) == count
 
 
-@pytest.mark.parametrize("action", ["withdraw", "join"])
+@pytest.mark.parametrize("action", ["withdraw", "join", "defer"])
 def test_retry_preparation_notice_stops_when_onboarding_ends(secure_env, monkeypatch, action):
     a, b, ha, hb, factory, (aid, bid) = secure_env
     messages = []
@@ -219,6 +220,13 @@ def test_retry_preparation_notice_stops_when_onboarding_ends(secure_env, monkeyp
     assert run_account_followups(factory) == 1
     with factory() as db:
         reminder = db.scalar(select(Notification.id).where(Notification.target_type == "follow_up"))
+    if action == "defer":
+        post(b, hb, path, action="defer", expected_date=(today + timedelta(days=14)).isoformat(), note="已协商", version=1)
+        assert b.post(f"/api/notifications/{reminder}/retry", headers=hb).status_code == 409
+        assert len(messages) == 3
+        post(b, hb, f"/api/notifications/{failed}/retry")
+        assert "请准备入职" in messages[-1]
+        return
     if action == "join":
         for task in b.get("/api/onboarding").json():
             post(b, hb, f"/api/onboarding/{task['id']}/complete")

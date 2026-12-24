@@ -151,7 +151,7 @@ from app.services.workflow import (
 
 from contextlib import asynccontextmanager
 from apscheduler.schedulers.background import BackgroundScheduler
-from app.services.periodic import (REVIEW_RULES, REVIEW_STATUSES, archive_review_tasks,
+from app.services.periodic import (REVIEW_RULES, REVIEW_STATUSES, archive_review_tasks, can_retry_followup,
                                    recover_inflight, run_account_followups)
 
 
@@ -2818,8 +2818,8 @@ def retry_internal_notification(notification_id: int, session: Session = Depends
             template, content = retry_offer_message(session, previous)
         elif previous.target_type == "follow_up":
             task = session.get(FollowUpTask, previous.target_id)
-            if not task or task.status != FollowUpStatus.OPEN:
-                raise ValueError("该跟进事项已关闭，无需重发提醒")
+            if not can_retry_followup(session, task):
+                raise ValueError("该跟进事项已关闭或已不在提醒期内，无需重发提醒")
         notification = notify_internal(session, title=previous.subject or "内部提醒", content=content,
                                        target_type=previous.target_type, target_id=previous.target_id)
         notification.template = template

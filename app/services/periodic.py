@@ -46,6 +46,22 @@ def archive_review_tasks(session, candidate_id, archived):
             task.status, task.owner = FollowUpStatus.OPEN, owner
 
 
+def can_retry_followup(session, task):
+    if not task or task.status != FollowUpStatus.OPEN:
+        return False
+    if task.target_type != "application" or (task.rule_code not in REVIEW_RULES and task.rule_code != "onboarding_approaching"):
+        return True
+    app = session.get(Application, task.target_id)
+    if not app:
+        return False
+    if task.rule_code in REVIEW_RULES:
+        return not app.candidate.archived and app.status.value in REVIEW_RULES[task.rule_code].statuses
+    # 报到日可能在两次扫描之间变化，重试时复用扫描规则。
+    record = {"id": app.id, "status": app.status.value,
+              "onboarding_date": (app.extra_data or {}).get("onboarding", {}).get("expected_date")}
+    return any(item["rule_code"] == task.rule_code for item in scan_followups([record], now=utc_now()))
+
+
 def run_account_followups(session_factory, *, now=None):
     from app.models import User
     from app.ownership import account_scope

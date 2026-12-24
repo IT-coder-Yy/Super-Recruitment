@@ -9,13 +9,15 @@
 <div class="workflow-page detail-layout">
   <div class="stack">
     {% if exam_receipt %}<p class="notice" role="status">{{ exam_receipt }}</p>{% endif %}
+    {% if other_owner_notice %}<p class="notice notice-warning" role="status">{{ other_owner_notice }}可以继续投递。</p>{% endif %}
     <section class="work-surface">
       <div class="surface-body profile-hero">
         <span class="profile-avatar">{{ (candidate.name or '待')[:1] }}</span>
         <div class="profile-main">
           <div class="profile-title">
             <h2>{{ candidate.name or '待补充姓名' }}</h2>
-            <span class="status {% if candidate.dedup_status.value == 'needs_review' %}status-warning{% else %}status-success{% endif %}">{{ '待确认重复信息' if candidate.dedup_status.value == 'needs_review' else '查重已确认' }}</span>
+            {% set needs_review = candidate.dedup_status.value == 'needs_review' or other_owner_notice %}
+            <span class="status {{ 'status-warning' if needs_review else 'status-success' }}">{{ '待确认重复信息' if needs_review else '查重已确认' }}</span>
           </div>
           <div class="profile-meta">
             <span>电话：{{ candidate.phone or '未提供' }}</span>

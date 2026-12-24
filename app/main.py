@@ -88,7 +88,7 @@ from app.interview_calendar import build_interview_calendar
 from app.services.auth import current_actor, current_user_id, normalize_username, verify_password
 from app.ownership import AccountAccessDenied, account_scope
 from app.services.candidates import (application_chat, candidate_for_edit, experience_text, normalize_name, normalize_phone,
-                                     revise_candidate, separate_experiences)
+                                     other_owner_notice, revise_candidate, separate_experiences)
 from app.services.exporter import export_recruitment_csv, export_recruitment_xlsx
 from app.services.imports import (
     confirm_import_task,
@@ -1069,6 +1069,7 @@ def candidate_detail(
         "candidate_detail.html",
         "candidate_detail",
         candidate=candidate,
+        other_owner_notice=other_owner_notice(session, candidate.name, candidate.phone),
         rejected_tasks=rejected_copies(session, candidate),
         profile=profile,
         exam_receipt=exam_receipt,
@@ -1114,6 +1115,8 @@ def supplement_candidate_api(
                 revoke_offer_link(session, offer, recipient_changed=True)
             if offers:
                 message += "。原 Offer 链接已撤销，待答复的 Offer 需重新提交审批"
+        if changed & {"name", "phone"} and (notice := other_owner_notice(session, candidate.name, candidate.phone)):
+            message += "。" + notice
         session.commit()
     except ValueError as exc:
         session.rollback()
@@ -1695,7 +1698,7 @@ def confirm_import_task_api(
             start_evaluation=start_evaluation,
             version=version,
         )
-        duplicate = session.get(ImportTask, task_id).duplicate_json or {}
+        notice = other_owner_notice(session, application.candidate.name, application.candidate.phone)
         session.commit()
         evaluation_result, evaluation_error = None, None
         if start_evaluation:
@@ -1706,7 +1709,7 @@ def confirm_import_task_api(
         return {
             "ok": True,
             "message": "已确认入库，候选人和投递记录已创建。"
-            + ("已有其他经办人，请联系主管核实。" if duplicate.get("status") == "other_owner" else "")
+            + notice
             + ("AI 评估已完成，等待人工审核。" if evaluation_result else evaluation_error or ""),
             "candidate_id": application.candidate_id,
             "application_id": application.id,

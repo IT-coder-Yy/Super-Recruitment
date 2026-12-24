@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import Application, AuditLog, Candidate, CandidateSource, DedupStatus
+from app.ownership import session_account
 from app.services.auth import current_actor
 from copy import deepcopy
 from app.schemas import CandidateCreate, CandidateSourceCreate
@@ -34,6 +35,16 @@ def normalize_phone(phone: str | None) -> str | None:
     elif digits.startswith("86") and len(digits) == 13:
         digits = digits[2:]
     return digits or None
+
+
+def other_owner_notice(session: Session, name: str | None, phone: str | None) -> str:
+    """跨账号只核实是否已有经办人，不返回对方的档案或账号。"""
+    name, phone = normalize_name(name), normalize_phone(phone)
+    if name and phone and session.connection().scalar(select(1).where(
+            Candidate.owner_user_id != session_account(session),
+            Candidate.normalized_name == name, Candidate.normalized_phone == phone).limit(1)):
+        return "已有其他经办人，请联系主管核实。"
+    return ""
 
 
 def find_duplicate_candidate(

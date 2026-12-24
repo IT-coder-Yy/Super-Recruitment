@@ -14,6 +14,7 @@ from app.models import (AuditLog, Candidate, ImportTask, ImportTaskStatus, Notif
 from app.ownership import account_scope
 from app.services import imports, offers, privacy
 from tests.test_account_isolation import csrf, secure_env, upload
+from tests.test_demo_contracts import post
 from tests.test_privacy_review import legacy_delete
 
 
@@ -49,6 +50,28 @@ def test_old_copy_and_cross_account_hint_only_use_name_and_phone(secure_env):
     assert b.get(separate["candidate_url"]).context["rejected_tasks"] == []
     assert remove(a, ha, f"candidates/{record['candidate_id']}/delete").status_code == 200
     assert a.get(f"/api/import/tasks/{old['id']}").status_code == 200
+
+
+def test_other_owner_notice_survives_local_match_and_contact_correction(secure_env):
+    a, b, ha, hb, _, _ = secure_env
+
+    def confirm(client, headers, item):
+        return post(client, headers, f"/api/import/tasks/{item['id']}/confirm", version=1)
+
+    first = confirm(a, ha, preview(a, ha))
+    other = confirm(b, hb, preview(b, hb, phone="13900009992"))
+    path = f"/api/candidates/{other['candidate_id']}"
+    version = b.get(path).json()["structured_data"]["revision"]
+    change = post(b, hb, path + "/profile", version=version, phone="13900009991")
+    assert "其他经办" in change["message"] and "owner-a" not in change["message"]
+    again = preview(a, ha)
+    assert again["duplicate"]["candidate_id"] == first["candidate_id"]
+    assert "其他经办" in again["duplicate"]["label"] and "owner-b" not in str(again["duplicate"])
+    linked = confirm(a, ha, again)
+    assert "其他经办" in linked["message"] and linked["candidate_id"] == first["candidate_id"]
+    assert linked["application_id"] != first["application_id"]
+    html = a.get(linked["candidate_url"]).text
+    assert "其他经办" in html and "查重已确认" not in html
 
 
 def test_rejected_copy_requires_separate_confirmation(secure_env):

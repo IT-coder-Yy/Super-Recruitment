@@ -120,7 +120,10 @@ class TencentMeetingAdapter:
             raise MeetingError("请填写正确的会议号", uncertain=False)
         if meeting_id:
             return self._call("get_meeting", {"meeting_id": value})
-        return self._call("get_meeting_by_code", {"meeting_code": value})
+        result = self._call("get_meeting_by_code", {"meeting_code": value})
+        if result.get("meeting_code") and str(result["meeting_code"]).replace(" ", "") != value:
+            raise MeetingError("返回的会议号与查询不一致")
+        return result
 
     def update_meeting(self, meeting_id: str, snapshot: dict) -> dict:
         return self._call("update_meeting", {

@@ -261,7 +261,7 @@ def test_recovery_rejects_wrong_meeting_and_keeps_original_account(env, wire, mo
         row = session.get(Interview, booking["interview_id"])
         snapshot = dict(row.meeting_request)
     endpoint = f"/api/interviews/{row.id}/meeting/reconcile"
-    for changes in [{"subject": "other meeting"}, {"join_url": "https://evil.example.test/"},
+    for changes in [{"meeting_code": "987654321"}, {"subject": "other meeting"}, {"join_url": "https://evil.example.test/"},
                     {"start_time": "2000-01-01T10:00:00+08:00"}]:
         responses.append(httpx.Response(200, json=reply(snapshot, **changes)))
         assert client.post(endpoint, headers=headers, data={"meeting_code": "123456789"}).status_code == 503

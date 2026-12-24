@@ -72,8 +72,10 @@ def upload(client, headers, *, name="隔离测试人", phone="13900008881"):
         files={"files": ("synthetic.txt", raw.encode(), "text/plain")})
     assert response.status_code == 200, response.text
     task_id = response.json()["task"]["id"]
-    assert client.post(f"/api/import/tasks/{task_id}/parse", headers=headers).status_code == 200
-    confirmed = client.post(f"/api/import/tasks/{task_id}/confirm", headers=headers, data={"start_evaluation": "false"})
+    parsed = client.post(f"/api/import/tasks/{task_id}/parse", headers=headers)
+    assert parsed.status_code == 200
+    confirmed = client.post(f"/api/import/tasks/{task_id}/confirm", headers=headers,
+                            data={"start_evaluation": "false", "version": parsed.json()["task"]["preview"]["revision"]})
     assert confirmed.status_code == 200, confirmed.text
     return {**confirmed.json(), "task_id": task_id}
 

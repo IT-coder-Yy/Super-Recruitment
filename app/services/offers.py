@@ -761,9 +761,9 @@ def notify_internal(
     target_type: str | None = None,
     target_id: int | None = None,
     dedupe_template: str | None = None,
+    retry_of: Notification | None = None,
 ) -> Notification:
-    notification = None
-    if dedupe_template:
+    if dedupe_template and not retry_of:
         session.flush()
         session.execute(update(Notification).where(Notification.id == -1).values(id=Notification.id))
         previous = session.scalar(select(Notification).where(
@@ -772,32 +772,24 @@ def notify_internal(
         ).order_by(Notification.id.desc()))
         if previous:
             return previous  # 结果不论成功或失败，重复业务提交都不再次发群通知。
-        notification = Notification(channel="wecom", recipient="内部招聘群", target_type=target_type,
-            target_id=target_id, template=dedupe_template, status=NotificationStatus.SENDING,
-            subject=title, content=content)
-        session.add(notification)
-        session.commit()
-    result = send_wecom_notification(f"{title}\n{content}")
-    status = NotificationStatus.SENT if result["ok"] else NotificationStatus.FAILED
-    if notification:
-        notification.status, notification.provider_response = status, result
-        notification.error_message = (result.get("error") or {}).get("message")
-        session.commit()
-        return notification
-    notification = Notification(
-        channel="wecom",
-        recipient="内部招聘群",
-        target_type=target_type,
-        target_id=target_id,
-        template="internal_status",
-        status=status,
-        subject=title,
-        content=content,
-        provider_response=result,
-        error_message=(result.get("error") or {}).get("message") if isinstance(result.get("error"), dict) else None,
-    )
+    # 业务变更、发送记录和重试关联一起落库，调用企业微信时不占用写锁。
+    notification = Notification(channel="wecom", recipient="内部招聘群", target_type=target_type,
+        target_id=target_id, template=dedupe_template or "internal_status", status=NotificationStatus.SENDING,
+        subject=title, content=content)
     session.add(notification)
-    session.flush()
+    if retry_of:
+        notification.provider_response = {"retry_of": retry_of.id}
+        session.flush()
+        retry_of.provider_response = {**(retry_of.provider_response or {}), "retry_id": notification.id}
+    session.commit()
+    result = send_wecom_notification(f"{title}\n{content}")
+    notification.status = NotificationStatus.SENT if result["ok"] else NotificationStatus.FAILED
+    notification.provider_response = {**(notification.provider_response or {}), **result}
+    notification.error_message = (result.get("error") or {}).get("message")
+    if retry_of:
+        write_audit_log(session, actor="HR", action="notification.retried", entity_type="notification", entity_id=notification.id,
+                        details={"previous_id": retry_of.id, "status": notification.status.value})
+    session.commit()
     return notification
 
 

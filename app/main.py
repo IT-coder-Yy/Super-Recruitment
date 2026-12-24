@@ -2876,7 +2876,7 @@ def verify_delivery(notification_id: int, delivered: str = Form(...), note: str 
         notification.status = NotificationStatus.SENT if delivered == "true" else NotificationStatus.FAILED
         write_audit_log(session, actor="HR", action="notification.verified", entity_type="notification", entity_id=notification.id,
                         after_data={"delivered": delivered, "note": note})
-        if delivered == "true" and notification.target_type == "offer":
+        if delivered == "true" and notification.channel == "email" and notification.target_type == "offer":
             record_offer_delivery(session, notification.target_id, notification)
         session.commit()
         return {"ok": True, "message": "核实已保存；确认未送达后可从原业务入口重试"}
@@ -2902,13 +2902,8 @@ def retry_internal_notification(notification_id: int, session: Session = Depends
             if not can_retry_followup(session, task):
                 raise ValueError("该跟进事项已关闭或已不在提醒期内，无需重发提醒")
         notification = notify_internal(session, title=previous.subject or "内部提醒", content=content,
-                                       target_type=previous.target_type, target_id=previous.target_id)
-        notification.template = template
-        previous.provider_response = {**(previous.provider_response or {}), "retry_id": notification.id}
-        notification.provider_response = {**(notification.provider_response or {}), "retry_of": previous.id}
-        write_audit_log(session, actor="HR", action="notification.retried", entity_type="notification", entity_id=notification.id,
-                        details={"previous_id": previous.id, "status": notification.status.value})
-        session.commit()
+                                       target_type=previous.target_type, target_id=previous.target_id,
+                                       dedupe_template=template, retry_of=previous)
         return notification_result(notification)
     except ValueError as exc:
         session.rollback()

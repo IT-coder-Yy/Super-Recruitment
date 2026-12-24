@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import delete, desc, func, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, defer, joinedload, load_only
+from sqlalchemy.orm import Session, contains_eager, defer, joinedload, load_only, selectinload
 from starlette.middleware.sessions import SessionMiddleware
 
 from app.config import (
@@ -1223,12 +1223,35 @@ def evaluations_page(request: Request, session: Session = Depends(get_db)):
 
 @app.get("/interviews")
 def interviews_page(request: Request, only_pending: bool = Query(False, alias="pending_feedback"),
+                    history: bool = False, interview_id: int | None = Query(None, ge=1, le=2**63 - 1),
+                    page: int = Query(1, ge=1, le=2_147_483_647), limit: int = Query(20, ge=1, le=200),
                     session: Session = Depends(get_db)):
     now = datetime.now(timezone.utc)
-    query = select(Interview).where(Interview.application_id.in_(_application_ids(_recruitment_type(request))))
+    kind = _recruitment_type(request)
+    query = select(Interview).join(Interview.application).join(Application.job)
+    if kind != "all":
+        query = query.where(Job.recruitment_type == kind)
+    if interview_id:
+        query = query.where(Interview.id == interview_id)
     if only_pending:
-        query = query.join(Interview.application).where(pending_feedback(now))
-    interviews = session.scalars(query.order_by(desc(Interview.created_at))).all()
+        query = query.where(pending_feedback(now))
+    elif not interview_id:
+        finished = Interview.status.in_((InterviewStatus.COMPLETED, InterviewStatus.CANCELLED))
+        # 保留未核实结案的线上会议，以及待重约或安排下一轮的最后一次预约。
+        to_schedule = (Application.status.in_((ApplicationStatus.INTERVIEW_PENDING, ApplicationStatus.NEXT_ROUND))
+                       & (Interview.id == latest_application_record_id(Interview, Interview.booking_number.desc())))
+        query = query.where(finished if history else ~finished | (Interview.meeting_status == "real_created") | to_schedule)
+        if not history:
+            query = query.order_by(finished)
+    query = query.options(
+        contains_eager(Interview.application).options(
+            contains_eager(Application.job).load_only(Job.title, Job.recruitment_type),
+            joinedload(Application.candidate).load_only(Candidate.name, Candidate.email)),
+        selectinload(Interview.slots).load_only(InterviewSlot.status))
+    start = Interview.confirmed_start_at
+    query = query.order_by((start.desc() if history else start).nulls_last(), Interview.created_at.desc(), Interview.id.desc())
+    pager = _queue_page(session, query, ListParams(page=page, limit=limit))
+    interviews = pager["rows"]
     booking_urls = {
         item.id: _preview_link(f"/schedule/{item.booking_token}")
         for item in interviews
@@ -1240,7 +1263,7 @@ def interviews_page(request: Request, only_pending: bool = Query(False, alias="p
         "interviews.html",
         "interviews",
         now=now, only_pending=only_pending, feedback_actions=FEEDBACK_ACTIONS,
-        interviews=interviews,
+        interviews=interviews, pager=pager, history=history, interview_id=interview_id,
         meeting_entry=meetings.meeting_entry,
         booking_urls=booking_urls,
     )

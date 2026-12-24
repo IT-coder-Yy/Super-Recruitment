@@ -157,6 +157,49 @@ def test_handover_reuses_origin_not_title_and_preserves_receiver_jd(secure_env, 
         assert len(db.scalars(select(Job)).all()) == 2
 
 
+@pytest.mark.parametrize("partial", [True, False])
+def test_return_to_original_job_reuses_application(secure_env, partial):
+    a, b, ha, hb, factory, (aid, bid) = secure_env
+    job = dict(title="研发", jd_raw="原岗位", recruitment_type="autumn")
+    source = post(a, ha, "/api/jobs", **job)["job_id"]
+    unrelated = post(a, ha, "/api/jobs", **job)["job_id"]
+    shared = import_for_job(a, ha, source)
+    moved = import_for_job(a, ha, source, phone="13900000002")
+    import_for_job(b, hb, post(b, hb, "/api/jobs", **job)["job_id"])
+    with factory.begin() as db:
+        accounts.assign_data(db, db.get(User, bid), source=db.get(User, aid), skip_conflicts=True)
+    if not partial:
+        path = f"/api/candidates/{shared['candidate_id']}"
+        post(a, ha, path + "/profile", version=a.get(path).json()["structured_data"]["revision"], phone="13900000003")
+    with factory.begin() as db:
+        accounts.assign_data(db, db.get(User, aid), source=db.get(User, bid), skip_conflicts=partial)
+    with account_scope(aid), factory() as db:
+        row = db.get(Application, moved["application_id"])
+        assert row.job_id == row.job_version.job_id == source != unrelated
+        assert db.get(ImportTask, moved["task_id"]).summary_json["job_id"] == source
+    assert import_for_job(a, ha, source, phone="13900000002")["application_id"] == moved["application_id"]
+
+
+def test_job_copy_keeps_its_origin_through_a_third_owner(secure_env):
+    a, b, ha, hb, factory, (aid, bid) = secure_env
+    job = dict(title="研发", jd_raw="测试", recruitment_type="autumn")
+    source = post(a, ha, "/api/jobs", **job)["job_id"]
+    import_for_job(a, ha, source)
+    import_for_job(b, hb, post(b, hb, "/api/jobs", **job)["job_id"])
+    duplicate = import_for_job(a, ha, source, phone="13900000002")
+    moved = import_for_job(a, ha, source, phone="13900000003")
+    with factory.begin() as db:
+        third = accounts.create_account(db, "owner-c", "synthetic-password-123")
+        person = db.get(Candidate, duplicate["candidate_id"])
+        db.add(Candidate(owner_user_id=third.id, normalized_name=person.normalized_name, normalized_phone=person.normalized_phone))
+    for old, new in ((aid, bid), (bid, third.id), (third.id, aid)):
+        with factory.begin() as db:
+            accounts.assign_data(db, db.get(User, new), source=db.get(User, old), skip_conflicts=True)
+    with factory() as db:
+        assert db.get(Application, moved["application_id"]).job_id == source
+    assert import_for_job(a, ha, source, phone="13900000003")["application_id"] == moved["application_id"]
+
+
 def test_link_requires_same_contact_and_unscoped_maintenance(secure_env):
     a, b, ha, hb, factory, (aid, bid) = secure_env
     def submit(client, headers):

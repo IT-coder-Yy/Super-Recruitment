@@ -1,7 +1,7 @@
 """本机维护命令的部分交接。仅移动选中投递的关联记录，不改变请求的账号权限。"""
 from uuid import uuid4
 
-from sqlalchemy import String, cast, delete, insert, or_, select, update
+from sqlalchemy import String, case, cast, delete, func, insert, or_, select, update
 from sqlalchemy.orm import aliased
 
 from app.models import (Application, ApplicationSource, AuditLog, Candidate, CandidateSource, Evaluation,
@@ -72,12 +72,18 @@ def _import_for_job(job):
     return or_(metadata["job_id"].as_integer() == job.id, metadata["new_job_source_id"].as_string() == job.source_job_id)
 
 
+def _copied_from(job):
+    # 仅交接副本的来源编号采用“原岗位 ID-随机串”。普通岗位即使同名也不匹配。
+    key = job.source_job_id
+    return case((job.platform == "handover", func.substr(key, 1, func.instr(key, "-") - 1)))
+
+
 def transfer_jobs(session, source, target, apps=None):
     """后续批次和整户收尾复用接收方的岗位副本。普通独立岗位直接随账号交接。"""
-    # 旧版副本保留了来源岗位编号和原创建时间。同名、编号重用均不足以认定同一岗位。
     prior = aliased(Job)
-    query = select(Job, prior).outerjoin(prior, (prior.owner_user_id == target.id) & (prior.platform == "handover")
-        & prior.source_job_id.startswith(cast(Job.id, String) + "-") & (prior.created_at == Job.created_at)
+    origin, previous = _copied_from(Job), _copied_from(prior)
+    query = select(Job, prior).outerjoin(prior, (prior.owner_user_id == target.id) & (prior.created_at == Job.created_at)
+        & ((previous == cast(Job.id, String)) | (origin == cast(prior.id, String)) | (origin == previous))
     ).where(Job.owner_user_id == source.id)
     if apps is None:
         session.execute(update(Job).where(Job.id == -1).values(id=Job.id))
@@ -107,7 +113,8 @@ def _copy_job(session, job, source, target, apps, existing):
     whole = apps is None
     if whole:
         apps = list(session.scalars(select(Application.id).where(Application.job_id == job.id, Application.owner_user_id == source.id)))
-    job_id = existing.id if existing else copy(job, platform="handover", source_job_id=f"{job.id}-{uuid4().hex}",
+    origin = job.source_job_id if job.platform == "handover" else f"{job.id}-{uuid4().hex}"
+    job_id = existing.id if existing else copy(job, platform="handover", source_job_id=origin,
         owner=target.username if job.owner == source.username else job.owner)
     previous = existing.versions if existing else []
     known = {v.version_hash: v.id for v in previous}

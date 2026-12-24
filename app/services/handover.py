@@ -67,6 +67,11 @@ def _reconnect_imports(session, source, candidates, apps):
                         .values(confirmed_application_id=aid, updated_at=ImportTask.updated_at))
 
 
+def _import_for_job(job):
+    metadata = ImportTask.summary_json
+    return or_(metadata["job_id"].as_integer() == job.id, metadata["new_job_source_id"].as_string() == job.source_job_id)
+
+
 def transfer_jobs(session, source, target, apps=None):
     """后续批次和整户收尾复用接收方的岗位副本。普通独立岗位直接随账号交接。"""
     # 旧版副本保留了来源岗位编号和原创建时间。同名、编号重用均不足以认定同一岗位。
@@ -79,8 +84,7 @@ def transfer_jobs(session, source, target, apps=None):
         query = query.where(prior.id.is_not(None))
     else:
         pending = select(ImportTask.id).where(ImportTask.owner_user_id == source.id,
-            ImportTask.confirmed_application_id.is_(None), or_(ImportTask.summary_json["job_id"].as_integer() == Job.id,
-            ImportTask.summary_json["new_job_source_id"].as_string() == Job.source_job_id)).exists()
+            ImportTask.confirmed_application_id.is_(None), _import_for_job(Job)).exists()
         query = query.where(Job.applications.any(Application.id.in_(apps)),
             prior.id.is_not(None) | Job.applications.any(Application.id.not_in(apps)) | pending)
     seen = set()
@@ -126,8 +130,7 @@ def _copy_job(session, job, source, target, apps, existing):
     related = ImportTask.confirmed_application_id.in_(
         select(Application.id).where(Application.job_id == job_id, Application.id.in_(apps)))
     if whole:
-        related |= (ImportTask.summary_json["job_id"].as_integer() == job.id) | (
-            ImportTask.summary_json["new_job_source_id"].as_string() == job.source_job_id)
+        related |= _import_for_job(job)
     for task in session.scalars(select(ImportTask).where(ImportTask.owner_user_id == source.id, related)):
         data = task.summary_json or {}
         task.summary_json = {**data, "job_id": job_id, "job_version_id": versions.get(data.get("job_version_id"))}

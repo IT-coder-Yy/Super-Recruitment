@@ -7,10 +7,10 @@ from threading import Event
 import pytest
 from sqlalchemy import event, select
 
-from app import config, main
+from app import accounts, config, main
 from app.db import init_db
 from app.models import (AuditLog, Candidate, ImportTask, ImportTaskStatus, Notification, NotificationStatus,
-                        ResumeParseRun)
+                        ResumeParseRun, User)
 from app.ownership import account_scope
 from app.services import imports, offers, privacy
 from tests.test_account_isolation import csrf, secure_env, upload
@@ -72,6 +72,41 @@ def test_other_owner_notice_survives_local_match_and_contact_correction(secure_e
     assert linked["application_id"] != first["application_id"]
     html = a.get(linked["candidate_url"]).text
     assert "其他经办" in html and "查重已确认" not in html
+
+
+def test_pending_preview_rechecks_identity_after_handover(secure_env):
+    a, b, ha, hb, factory, (aid, bid) = secure_env
+    first = preview(a, ha)
+    person = post(a, ha, f"/api/import/tasks/{first['id']}/confirm", version=1)
+    old, incoming = preview(a, ha), preview(b, hb)
+    assert old["duplicate"]["candidate_id"] == person["candidate_id"]
+    with factory.begin() as db:
+        accounts.assign_data(db, db.get(User, bid), source=db.get(User, aid), skip_conflicts=True)
+    url = f"/api/import/tasks/{old['id']}"
+    fresh = a.get(url).json()
+    assert fresh["duplicate_changed"]
+    current = fresh["duplicate"]
+    assert current["status"] == "other_owner" and "candidate_id" not in current
+    assert a.get("/api/import/tasks").json()[0]["duplicate"] == current
+    assert current["label"] in a.get("/import").text
+    assert b.get(f"/api/import/tasks/{incoming['id']}").json()["duplicate"]["candidate_id"] == person["candidate_id"]
+    assert a.post(url + "/confirm", headers=ha, data={"version": 1}).status_code == 422
+    parsed = post(a, ha, url + "/parse")["task"]
+    assert parsed["duplicate"] == current and not parsed["duplicate_changed"]
+
+
+def test_ambiguous_legacy_phone_blocks_only_its_own_import(secure_env):
+    a, _, ha, _, factory, (aid, _) = secure_env
+    pending = preview(a, ha)
+    with factory.begin() as db:
+        for phone in ("13900009991", "1390000999١"):
+            db.add(Candidate(owner_user_id=aid, normalized_name="虚构新候选人", normalized_phone=phone))
+    unrelated = preview(a, ha, phone="13900009992")
+    url = f"/api/import/tasks/{pending['id']}"
+    assert "人工核对" in a.get("/import").text
+    assert a.get(url).json()["duplicate"]["status"] == "ambiguous"
+    assert a.post(url + "/confirm", headers=ha, data={"version": 1}).status_code == 422
+    post(a, ha, f"/api/import/tasks/{unrelated['id']}/confirm", version=1)
 
 
 def test_rejected_copy_requires_separate_confirmation(secure_env):
@@ -288,4 +323,6 @@ def test_legacy_purge_clears_duplicate_only_not_pending_resume(secure_env, case)
     assert remove(client, headers, f"import/tasks/{record['task_id']}/purge").status_code == 200
     kept = client.get(f"/api/import/tasks/{pending['id']}").json()
     assert kept["duplicate"]["status"] == "unchecked" and kept["preview"] == pending["preview"]
+    rows = {task["id"]: task["duplicate"] for task in client.get("/api/import/tasks").json()}
+    assert rows[pending["id"]] == kept["duplicate"] and rows[newer["id"]] == newer["duplicate"]
     assert client.get(f"/api/import/tasks/{newer['id']}").json()["duplicate"] == newer["duplicate"]

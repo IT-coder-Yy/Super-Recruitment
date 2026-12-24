@@ -93,6 +93,7 @@ from app.services.exporter import export_recruitment_csv, export_recruitment_xls
 from app.services.imports import (
     confirm_import_task,
     create_file_import_task,
+    current_import_previews,
     import_task_rows,
     parse_import_task,
     reject_import_task,
@@ -1642,7 +1643,7 @@ def get_import_task(task_id: int, session: Session = Depends(get_db)) -> dict[st
     task = session.get(ImportTask, task_id)
     if task is None:
         raise HTTPException(404, "导入任务不存在")
-    payload = serialize_import_task(task)
+    payload, = current_import_previews(session, [task])
     if task.confirmed_application_id:
         payload["candidate_id"] = session.scalar(select(Application.candidate_id).where(Application.id == task.confirmed_application_id))
     return payload

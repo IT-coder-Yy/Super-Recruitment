@@ -96,7 +96,7 @@
                 </td>
                 <td data-import-name>{{ task.candidate_name }}</td>
                 <td><span data-import-status class="status {% if task.status == 'failed' %}status-danger{% elif task.status == 'needs_review' %}status-warning{% elif task.status == 'confirmed' %}status-success{% else %}status-primary{% endif %}">{{ task.status_label }}</span></td>
-                <td data-import-duplicate>{{ task.duplicate.label }}</td>
+                <td data-import-duplicate>{{ task.duplicate.label }}{% if task.duplicate_changed and task.duplicate.status != 'ambiguous' %}，请重新解析核对{% endif %}</td>
                 <td class="action-cell">
                   <div class="button-row">
                     {% if task.status in ['uploaded','failed','needs_review'] %}
@@ -216,6 +216,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const renderPreview = (task) => {
     activeTask = task;
+    const recheck = task.duplicate_changed && task.duplicate?.status !== "ambiguous";
     const stepIndex = task.status === "confirmed" ? 3 : task.status === "needs_review" ? 2 : 1;
     document.querySelectorAll('.stepper .step').forEach((step, index) => {
       step.classList.toggle('is-complete', index < stepIndex);
@@ -232,7 +233,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const status = row.querySelector('[data-import-status]');
       if (status) { status.className = `status ${statusClass(task.status)}`; status.textContent = task.status_label; }
       const duplicate = row.querySelector('[data-import-duplicate]');
-      if (duplicate) duplicate.textContent = task.duplicate?.label || '待查重';
+      if (duplicate) duplicate.textContent = (task.duplicate?.label || '待查重') + (recheck ? "，请重新解析核对" : "");
       const parse = row.querySelector('[data-import-action="parse"]');
       if (parse) parse.hidden = !['uploaded', 'failed', 'needs_review'].includes(task.status);
     });
@@ -281,8 +282,9 @@ document.addEventListener("DOMContentLoaded", () => {
         <button class="button" type="button" data-import-action="supplement" data-task-id="${task.id}">保存补充资料</button>
       </form>` : ''}
       <section class="button-row">
-        ${task.status === "uploaded" || task.status === "failed" ? `<button type="button" class="button button-primary" data-import-action="parse-preview" data-task-id="${task.id}">${task.status === "uploaded" ? "解析这份简历" : "重新解析"}</button>` : ""}
-        ${task.status === "needs_review" ? `
+        ${recheck ? '<p role="status">查重结果已变化，请重新解析并核对后再入库。已保存的人工补充会保留。</p>' : ""}
+        ${task.status === "uploaded" || task.status === "failed" || task.duplicate_changed ? `<button type="button" class="button button-primary" data-import-action="parse-preview" data-task-id="${task.id}">${task.status === "uploaded" ? "解析这份简历" : "重新解析"}</button>` : ""}
+        ${task.status === "needs_review" && !task.duplicate_changed && duplicate.status !== "ambiguous" ? `
           <button class="button button-primary" type="button" data-import-action="confirm" data-task-id="${task.id}">确认入库</button>
           {% if ai_enabled %}<button class="button" type="button" data-import-action="confirm-evaluate" data-task-id="${task.id}">入库并启动 AI 评估</button>
           {% else %}<small class="muted">AI 未启用，确认入库后可直接人工初筛。</small>{% endif %}

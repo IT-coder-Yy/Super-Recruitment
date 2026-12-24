@@ -192,7 +192,8 @@ def test_return_to_original_job_reuses_application(secure_env, partial, legacy):
     assert import_for_job(a, ha, source, phone="13900000002")["application_id"] == moved["application_id"]
 
 
-def test_job_copy_keeps_its_origin_through_a_third_owner(secure_env):
+@pytest.mark.parametrize("legacy,finish", [(False, None), (True, None), (True, "first"), (True, "last")])
+def test_job_copy_keeps_its_origin_through_a_third_owner(secure_env, legacy, finish):
     a, b, ha, hb, factory, (aid, bid) = secure_env
     job = dict(title="研发", jd_raw="测试", recruitment_type="autumn")
     source = post(a, ha, "/api/jobs", **job)["job_id"]
@@ -205,11 +206,43 @@ def test_job_copy_keeps_its_origin_through_a_third_owner(secure_env):
         person = db.get(Candidate, duplicate["candidate_id"])
         db.add(Candidate(owner_user_id=third.id, normalized_name=person.normalized_name, normalized_phone=person.normalized_phone))
     for old, new in ((aid, bid), (bid, third.id), (third.id, aid)):
+        if finish and old == third.id:
+            if finish == "last":
+                path = f"/api/candidates/{duplicate['candidate_id']}"
+                post(b, hb, path + "/profile", version=b.get(path).json()["structured_data"]["revision"], phone="13900000004")
+            with factory.begin() as db:
+                target = aid if finish == "first" else third.id
+                accounts.assign_data(db, db.get(User, target), source=db.get(User, bid))
         with factory.begin() as db:
+            previous = db.get(Application, moved["application_id"]).job_id
             accounts.assign_data(db, db.get(User, new), source=db.get(User, old), skip_conflicts=True)
+            if legacy and new == third.id:
+                # 旧版只记上一手的岗位编号，而非最初的岗位编号。
+                db.expire_all()
+                copy = db.get(Application, moved["application_id"]).job
+                copy.source_job_id = f"{previous}-legacy"
     with factory() as db:
         assert db.get(Application, moved["application_id"]).job_id == source
     assert import_for_job(a, ha, source, phone="13900000003")["application_id"] == moved["application_id"]
+
+
+def test_legacy_copies_return_after_both_intermediate_jobs_are_merged(secure_env):
+    _, _, _, _, factory, (aid, bid) = secure_env
+    with factory.begin() as db:
+        cid = accounts.create_account(db, "owner-c", "synthetic-password-123").id
+        did = accounts.create_account(db, "owner-d", "synthetic-password-123").id
+        original = job = Job(owner_user_id=aid, platform="file", source_job_id="original", title="研发")
+        db.add(job)
+        for owner in (bid, cid, did):
+            db.flush()
+            job = Job(owner_user_id=owner, platform="handover", source_job_id=f"{job.id}-legacy",
+                      title=job.title, created_at=job.created_at)
+            db.add(job)
+    for old, new in ((cid, bid), (bid, aid), (did, aid)):
+        with factory.begin() as db:
+            accounts.assign_data(db, db.get(User, new), source=db.get(User, old))
+    with factory() as db:
+        assert db.scalars(select(Job.id)).all() == [original.id]
 
 
 def test_link_requires_same_contact_and_unscoped_maintenance(secure_env):

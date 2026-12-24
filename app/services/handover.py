@@ -74,9 +74,35 @@ def _import_for_job(job):
     return or_(metadata["job_id"].as_integer() == job.id, metadata["new_job_source_id"].as_string() == job.source_job_id)
 
 
-def _copied_from(job):
-    # 仅交接副本的来源编号采用“原岗位 ID-随机串”。普通岗位即使同名也不匹配。
-    key = job.source_job_id
+def _legacy_job_sources(session, source, target):
+    # 旧版副本只记录上一手。按生成顺序追溯同一创建时间的副本，原件已移走时仍保留其编号。
+    origins, legacy = {}, {}
+    # 收尾可能连续合并了多个中间岗位。倒查合并记录，且不把后来复用的编号认成原岗。
+    retired = {}
+    merged = (select(AuditLog.before_data["job_id"].as_integer(), AuditLog.entity_id, Job.created_at, Job.platform, Job.source_job_id)
+              .outerjoin(Job, (Job.id == AuditLog.entity_id) & (sqlite_timestamp(Job.created_at) <= sqlite_timestamp(AuditLog.created_at)))
+              .where(AuditLog.action == "job.linked", AuditLog.entity_type == "job").order_by(AuditLog.id.desc()))
+    for old, key, created, platform, code in session.execute(merged):
+        if created is not None:
+            origin = code.partition("-")[0] if platform == "handover" else str(key)
+        elif key in retired:
+            created, origin = retired[key]
+        else:
+            continue
+        retired[old] = created, origin
+        origins[str(old), created] = origin
+    copies = select(Job.id, Job.created_at, Job.source_job_id, Job.owner_user_id).where(Job.platform == "handover")
+    for key, created, previous, owner in session.execute(copies.order_by(Job.id)):
+        parent, _, suffix = previous.partition("-")
+        origin = origins.get((parent, created), parent)
+        origins[str(key), created] = origin
+        if origin != parent and owner in (source.id, target.id):
+            legacy[key] = f"{origin}-{suffix}"
+    return legacy
+
+
+def _copied_from(job, legacy):
+    key = case(legacy, value=job.id, else_=job.source_job_id) if legacy else job.source_job_id
     return case((job.platform == "handover", func.substr(key, 1, func.instr(key, "-") - 1)))
 
 
@@ -87,8 +113,9 @@ def transfer_jobs(session, source, target, apps=None):
         # 整户交接的唯一约束只能拦截字形完全相同的号码。
         if transfer_conflicts(session, source, target, legacy_only=True):
             raise ValueError("同名同手机的历史档案存在冲突，请先核对交接清单")
+    legacy = _legacy_job_sources(session, source, target)
     prior = aliased(Job)
-    origin, previous = _copied_from(Job), _copied_from(prior)
+    origin, previous = _copied_from(Job, legacy), _copied_from(prior, legacy)
     query = select(Job, prior).outerjoin(prior, (prior.owner_user_id == target.id)
         & (sqlite_timestamp(prior.created_at) == sqlite_timestamp(Job.created_at))
         & ((previous == cast(Job.id, String)) | (origin == cast(prior.id, String)) | (origin == previous))
@@ -105,10 +132,13 @@ def transfer_jobs(session, source, target, apps=None):
         if job.id in seen:
             raise ValueError(f"岗位 #{job.id} 已有多个交接副本，请先核实")
         seen.add(job.id)
-        _copy_job(session, job, source, target, apps, existing)
+        if existing and existing.id in legacy:
+            # 整户收尾会删除中间岗位，接收方的旧副本须先记住原岗。
+            existing.source_job_id = legacy[existing.id]
+        _copy_job(session, job, source, target, apps, existing, legacy.get(job.id, job.source_job_id))
 
 
-def _copy_job(session, job, source, target, apps, existing):
+def _copy_job(session, job, source, target, apps, existing, origin):
     """分批时保留原账号的岗位、JD 和试卷，整户收尾才合并原件。"""
     def copy(row, **changes):
         table = row.__table__
@@ -120,7 +150,8 @@ def _copy_job(session, job, source, target, apps, existing):
     whole = apps is None
     if whole:
         apps = list(session.scalars(select(Application.id).where(Application.job_id == job.id, Application.owner_user_id == source.id)))
-    origin = job.source_job_id if job.platform == "handover" else f"{job.id}-{uuid4().hex}"
+    if job.platform != "handover":
+        origin = f"{job.id}-{uuid4().hex}"
     job_id = existing.id if existing else copy(job, platform="handover", source_job_id=origin,
         owner=target.username if job.owner == source.username else job.owner)
     previous = existing.versions if existing else []

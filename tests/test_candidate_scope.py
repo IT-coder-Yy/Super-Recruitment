@@ -94,7 +94,8 @@ def test_archived_review_stops_reminders_until_restored(secure_env, monkeypatch)
     post(client, headers, path, archived=True)
     assert client.post(f"/api/notifications/{failed_id}/retry", headers=headers).status_code == 409
     assert run_account_followups(factory, now=later) == 0
-    assert client.get("/api/follow-ups").json()[0]["status"] == "resolved"
+    paused, = client.get("/api/follow-ups?archived=true").json()
+    assert paused["status"] == "resolved" and paused["paused"] is True
     assert "已暂停" in client.get("/follow-ups").text.split("<tbody>")[1]
     scan = periodic.scan_followups
 
@@ -107,7 +108,7 @@ def test_archived_review_stops_reminders_until_restored(secure_env, monkeypatch)
     monkeypatch.setattr(periodic, "scan_followups", restore_after_read)
     assert run_account_followups(factory, now=later) == 0
     task, = client.get("/api/follow-ups").json()
-    assert task["status"] == "open"
+    assert task["status"] == "open" and task["paused"] is False
     post(client, headers, path, archived=True)
     later += timedelta(days=1)
     monkeypatch.setattr("app.services.periodic.utc_now", lambda: later)
@@ -119,6 +120,7 @@ def test_archived_review_stops_reminders_until_restored(secure_env, monkeypatch)
     post(client, headers, f"/api/follow-ups/{new['id']}/resolve")
     for archived in (True, False):
         post(client, headers, path, archived=archived)
+        assert not any(t["paused"] for t in client.get("/api/follow-ups").json())
     assert run_account_followups(factory, now=later) == 0
     assert all(row["status"] == "resolved" for row in client.get("/api/follow-ups").json())
 
@@ -141,6 +143,8 @@ def test_first_scan_preserves_unfinished_archived_reviews(secure_env, monkeypatc
         db.add(FollowUpTask(owner_user_id=uid, target_type="application", target_id=latest.target_id,
                             rule_code=latest.rule_code, window_key=(now - timedelta(days=1)).isoformat()))
         failed = db.scalar(select(Notification.id).where(Notification.target_type == "follow_up"))
+    assert all(row["paused"] for row in client.get("/api/follow-ups").json())
+    assert "标记完成" not in client.get("/follow-ups").text.split("<tbody>")[1]
     assert run_account_followups(factory, now=now) == 0
     post(client, headers, f"/api/candidates/{item['candidate_id']}/archive", archived=False)
     for elapsed in (0, 22):

@@ -151,7 +151,8 @@ from app.services.workflow import (
 
 from contextlib import asynccontextmanager
 from apscheduler.schedulers.background import BackgroundScheduler
-from app.services.periodic import REVIEW_STATUSES, archive_review_tasks, recover_inflight, run_account_followups
+from app.services.periodic import (REVIEW_RULES, REVIEW_STATUSES, archive_review_tasks,
+                                   recover_inflight, run_account_followups)
 
 
 @asynccontextmanager
@@ -1389,6 +1390,11 @@ def notifications_page(request: Request, before_id: int | None = None, session: 
     )
 
 
+def _followup_paused(task, archived):
+    return (archived and task.target_type == "application" and task.rule_code in REVIEW_RULES
+            and task.status in (FollowUpStatus.OPEN, FollowUpStatus.RESOLVED) and task.resolved_at is None)
+
+
 def _followup_query(request, archived):
     recruitment_type = _recruitment_type(request)
     is_archived = _followup_scope(select(Application.id).join(Application.candidate).where(Candidate.archived))
@@ -1402,7 +1408,8 @@ def _followup_query(request, archived):
 def followups_page(request: Request, session: Session = Depends(get_db)):
     rows = session.execute(_followup_query(request, None).order_by(FollowUpTask.status, FollowUpTask.due_at)).all()
     return _render(request, session, "follow_ups.html", "follow_ups", tasks=[task for task, _ in rows],
-                   archived_ids={task.id for task, archived in rows if archived})
+                   archived_ids={task.id for task, archived in rows if archived},
+                   paused_ids={task.id for task, archived in rows if _followup_paused(task, archived)})
 
 
 @app.get("/audit")
@@ -2474,6 +2481,7 @@ def followups_api(request: Request, archived: bool | None = None, session: Sessi
             "id": task.id,
             "status": task.status.value,
             "archived": is_archived,
+            "paused": _followup_paused(task, is_archived),
             "owner": task.owner,
             "reason": task.reason,
             "suggested_action": task.suggested_action,

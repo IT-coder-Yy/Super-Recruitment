@@ -14,7 +14,7 @@ from app.models import ApplicationStatus, AuditLog, Interview, InterviewStatus, 
 from app.ownership import account_scope
 from app.services import offers
 from tests.test_account_isolation import login, secure_env
-from tests.test_demo_contracts import application, post
+from tests.test_demo_contracts import application, early_feedback, post
 
 
 def test_configure_approver_on_upgraded_accounts(monkeypatch):
@@ -89,7 +89,7 @@ def test_only_designated_manager_can_review_submitted_terms(secure_env, monkeypa
             db.add(interview)
             db.commit()
         oid = post(client, headers, f"/api/interviews/{interview.id}/feedback",
-                   result="通过", comment="仅经办人可见的反馈", next_action="offer")["offer_id"]
+                   result="通过", comment="仅经办人可见的反馈", next_action="offer", **early_feedback())["offer_id"]
         with factory() as db:
             offer = db.get(Offer, oid)
             assert offer.status == OfferStatus.DRAFT and not offer.approvals

@@ -21,10 +21,12 @@ from app.models import (
     ParseRunStatus,
     ResumeParseRun,
     Job,
+    User,
     utc_now,
 )
 from app.schemas import ApplicationCreate, CandidateCreate, CandidateSourceCreate, JobCreate
-from app.services.candidates import find_duplicate_candidate, ingest_candidate, validate_identity
+from app.services.candidates import (ingest_candidate, matching_candidates, normalize_name, normalize_phone,
+                                     other_owner_notices, validate_identity)
 from app.services.redaction import iter_contacts
 from copy import deepcopy
 from app.services.workflow import create_application, get_or_create_job_version, hash_jd_content, lock_record, write_audit_log
@@ -280,9 +282,11 @@ def confirm_import_task(
     validate_identity(candidate_data)
     previous = task.duplicate_json or {}
     current = _duplicate_preview(session, candidate_data)
-    if (current.get("candidate_id") != previous.get("candidate_id")
-            or current.get("email_conflict", False) != previous.get("email_conflict", False)):
+    if current["status"] == "ambiguous":
+        raise ValueError(current["label"])
+    if _match_changed(previous, current):
         raise ValueError("查重结果已变化，请重新解析并核对候选人和邮箱。已保存的人工补充会保留")
+    task.duplicate_json = current
     name = candidate_data["name"]
     job_data = structured.get("job") or {}
     job_title = (
@@ -358,7 +362,7 @@ def confirm_import_task(
             job_version_id=job_version.id,
             source_id=source.id,
             channel=task.channel or "本地上传",
-            owner=task.owner or "HR",
+            owner=session.get(User, task.owner_user_id).username if task.owner_user_id else task.owner or "HR",
             applied_at=utc_now(),
             extra_data={
                 "import_task_id": task.id,
@@ -433,21 +437,39 @@ def reject_import_task(session: Session, task_id: int) -> ImportTask:
     return task
 
 
-def import_task_rows(session: Session, *, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+def import_task_rows(session: Session, *, limit: int = 50, offset: int = 0, rejected_id: int | None = None) -> list[dict[str, Any]]:
     tasks = session.scalars(
         select(ImportTask).options(
             selectinload(ImportTask.files).defer(ImportFile.raw_text), defer(ImportTask.jd_text)
-        ).order_by(ImportTask.created_at.desc(), ImportTask.id.desc()).offset(offset).limit(limit)
+        ).where((ImportTask.id == rejected_id) & (ImportTask.status == ImportTaskStatus.REJECTED) if rejected_id is not None else True)
+        .order_by(ImportTask.created_at.desc(), ImportTask.id.desc()).offset(offset).limit(limit)
     ).unique().all()
-    return [serialize_import_task(task, include_detail=False) for task in tasks]
+    return current_import_previews(session, tasks, include_detail=False)
+
+
+def current_import_previews(session, tasks, *, include_detail=True):
+    # 清除档案时会同时清除查重快照，此时保留“待查重”，查看页面不重新关联。
+    pending = [task for task in tasks if task.status == ImportTaskStatus.NEEDS_REVIEW and task.duplicate_json]
+    current = _duplicate_previews(session, [(task.preview_json or {}).get("candidate", {}) for task in pending])
+    matches = {task.id: result for task, result in zip(pending, current)}
+    return [serialize_import_task(task, include_detail=include_detail, duplicate=matches.get(task.id)) for task in tasks]
+
+
+def _match_changed(previous, current):
+    return (current.get("candidate_id") != previous.get("candidate_id")
+            or (previous.get("status") == "ambiguous") != (current.get("status") == "ambiguous")
+            or current.get("email_conflict", False) != previous.get("email_conflict", False))
 
 
 def serialize_import_task(
     task: ImportTask,
     *,
     include_detail: bool = True,
+    duplicate: dict | None = None,
 ) -> dict[str, Any]:
     candidate = (task.preview_json or {}).get("candidate", {})
+    # 仅刷新展示。保留上次核对的快照，过时的表单仍须重新确认。
+    duplicate = duplicate or task.duplicate_json or {"status": "unchecked", "label": "待查重"}
     quality = (task.preview_json or {}).get("quality", {})
     row: dict[str, Any] = {
         "id": task.id,
@@ -463,7 +485,8 @@ def serialize_import_task(
         "confidence": quality.get("confidence"),
         "missing_fields": quality.get("missing_fields") or [],
         "warnings": quality.get("warnings") or [],
-        "duplicate": task.duplicate_json or {"status": "unchecked", "label": "待查重"},
+        "duplicate": duplicate,
+        "duplicate_changed": _match_changed(task.duplicate_json or {}, duplicate),
         "files": [
             {
                 "id": item.id,
@@ -675,13 +698,29 @@ def _record_parse_run(
 
 
 def _duplicate_preview(session: Session, fields: dict) -> dict[str, Any]:
-    candidate = find_duplicate_candidate(session, name=fields.get("name"), phone=fields.get("phone"))
-    if candidate is None:
+    return _duplicate_previews(session, [fields])[0]
+
+
+def _duplicate_previews(session, fields):
+    contacts = [(normalize_name(row.get("name")), normalize_phone(row.get("phone"))) for row in fields]
+    keys = {key for key in contacts if all(key)}
+    matches = matching_candidates(session, keys) if keys else {}
+    notices = other_owner_notices(session, keys) if keys else {}
+    return [_match_label(row, matches.get(key, []), notices.get(key, "")) for row, key in zip(fields, contacts)]
+
+
+def _match_label(fields, matches, notice):
+    if len(matches) > 1:
+        return {"status": "ambiguous", "label": "同名同手机对应多份历史档案，请先人工核对"}
+    if not matches:
+        if notice:
+            return {"status": "other_owner", "label": notice + "可以继续投递"}
         return {"status": "none", "label": "未发现重复候选人"}
+    candidate = matches[0]
     conflict = candidate.email != fields.get("email")
     return {
         "status": "matched",
-        "label": "邮箱与已有档案不同，请核对。确认后将沿用原档案邮箱" if conflict else "疑似重复，确认后将复用候选人主记录",
+        "label": notice + ("邮箱与已有档案不同，请核对。确认后将沿用原档案邮箱" if conflict else "疑似重复，确认后将复用候选人主记录"),
         "email_conflict": conflict,
         "candidate_id": candidate.id,
         "name": candidate.name,

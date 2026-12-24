@@ -5,7 +5,7 @@ from sqlalchemy import select
 
 from app.models import Interview, InterviewSlot, InterviewSlotStatus
 from app.services.scheduling import DEFAULT_BUFFER_MINUTES, intervals_conflict
-from tests.test_demo_contracts import env, application, enter_interview, post
+from tests.test_demo_contracts import env, application, enter_interview, post, schedule_online
 
 
 def test_schedule_refresh_regressions_replaces_occupied_slots_and_keeps_round(env):
@@ -15,7 +15,7 @@ def test_schedule_refresh_regressions_replaces_occupied_slots_and_keeps_round(en
     schedules = []
     for record in records:
         enter_interview(client, headers, record.id)
-        schedules.append(post(client, headers, f"/api/applications/{record.id}/schedule"))
+        schedules.append(schedule_online(client, headers, record.id))
     for index, slot_index in [(0, 0), (1, -1)]:
         booking = schedules[index]
         assert client.post(booking["booking_url"] + "/confirm", data={"slot_id": booking["slots"][slot_index]["id"]}).status_code == 200
@@ -45,7 +45,7 @@ def test_schedule_refresh_regressions_releases_expired_slots(env):
     with factory() as session:
         record = application(session)
     enter_interview(client, headers, record.id)
-    original = post(client, headers, f"/api/applications/{record.id}/schedule")
+    original = schedule_online(client, headers, record.id)
     old_id = original["slots"][0]["id"]
     with factory() as session:
         expired = session.get(InterviewSlot, old_id)

@@ -18,6 +18,7 @@ from app import db as app_db  # noqa: E402
 from app.main import app  # noqa: E402
 from app.accounts import create_account
 from tests.workflow_support import install_transports, provision_account
+from tests.test_demo_contracts import early_feedback
 from app.services import imports as import_service  # noqa: E402
 from app.services.scheduling import DEFAULT_TIMEZONE  # noqa: E402
 
@@ -447,7 +448,7 @@ def test_offer_and_onboarding_full_loop(
 
     scheduled = authenticated_client.post(
         f"/api/applications/{application_id}/schedule",
-        headers=_csrf_headers(authenticated_client),
+        headers=_csrf_headers(authenticated_client), data={"meeting_mode": "tencent", "interviewer": "HR-01"},
     )
     assert scheduled.status_code == 200
     schedule_payload = scheduled.json()
@@ -477,6 +478,7 @@ def test_offer_and_onboarding_full_loop(
             "result": "通过",
             "comment": "技术面通过，进入 Offer",
             "next_action": "offer",
+            **early_feedback(),
         },
     )
     assert feedback.status_code == 200

@@ -18,7 +18,7 @@
 {% elif item.target_type == 'interview' %}<a href="/interviews?recruitment_type=all#interview-{{ item.target_id }}">回原业务页面重试</a>
 {% elif dispatch %}<a href="/exams?recruitment_type=all&amp;application_id={{ dispatch.application_id }}&amp;resource_id={{ dispatch.resource_id }}">回原业务页面重试</a>{% endif %}
 {% endif %}
-{% if item.channel == 'wecom' and item.status.value == 'failed' and not (item.provider_response or {}).get('retry_id') %}<form method="post" action="/api/notifications/{{ item.id }}/retry"><button class="button" type="submit" data-confirm="请先核对内部群消息；超时后的重试可能重复提醒。确认重试？">重试内部通知</button></form>{% endif %}</details></td><td><span class="status {% if item.status.value == 'failed' %}status-danger{% elif item.status.value == 'sent' %}status-success{% else %}status-warning{% endif %}">{{ {'failed':'发送失败','sent':'已发送','mocked':'历史模拟发送','unknown':'送达待核实','sending':'发送中'}.get(item.status.value, item.status.value) }}</span></td><td>{{ item.created_at }}</td></tr>
+{% if item.channel == 'wecom' and item.status.value == 'failed' and not (item.provider_response or {}).get('retry_id') %}<form method="post" action="/api/notifications/{{ item.id }}/retry"><button class="button" type="submit" data-confirm="请先核对内部群消息；超时后的重试可能重复提醒。确认重试？">重试内部通知</button></form>{% endif %}</details></td><td><span class="status {% if item.status.value == 'failed' %}status-danger{% elif item.status.value == 'sent' %}status-success{% else %}status-warning{% endif %}">{{ {'failed':'发送失败','sent':'已发送','mocked':'历史模拟发送','unknown':'送达待核实','sending':'发送中'}.get(item.status.value, item.status.value) }}</span></td><td>{{ item.created_at|beijing_label }}</td></tr>
       {% else %}<tr><td colspan="5"><div class="empty-state"><h3>暂无通知记录</h3><p>预约邀请、Offer 与内部提醒的发送结果会显示在这里。</p></div></td></tr>{% endfor %}
     </tbody></table></div>
     {% if before_id is not none or older_id %}<nav class="button-row" aria-label="通知分页">
@@ -32,7 +32,7 @@
       <div class="button-row"><a class="button" href="/api/exports/recruitment.xlsx?recruitment_type={{ recruitment_type }}">下载 XLSX</a><a class="button" href="/api/exports/recruitment.csv?recruitment_type={{ recruitment_type }}">下载 CSV</a></div>
       <div class="table-wrap"><table class="data-table"><thead><tr><th>类型</th><th>状态</th><th>行数</th><th>说明</th><th>时间</th></tr></thead><tbody>
         {% for run in exports %}
-        <tr><td>{{ run.export_type }}</td><td><span class="status {% if run.status.value == 'success' %}status-success{% elif run.status.value == 'failed' %}status-danger{% else %}status-warning{% endif %}">{{ "历史模拟同步" if run.status.value == "mocked" else run.status.value }}</span></td><td>{{ run.row_count }}</td><td>{{ run.message or '—' }}</td><td>{{ run.created_at }}</td></tr>
+        <tr><td>{{ run.export_type }}</td><td><span class="status {% if run.status.value == 'success' %}status-success{% elif run.status.value == 'failed' %}status-danger{% else %}status-warning{% endif %}">{{ "历史模拟同步" if run.status.value == "mocked" else run.status.value }}</span></td><td>{{ run.row_count }}</td><td>{{ run.message or '—' }}</td><td>{{ run.created_at|beijing_label }}</td></tr>
         {% else %}<tr><td colspan="5">暂无导出记录</td></tr>{% endfor %}
       </tbody></table></div>
     </div>

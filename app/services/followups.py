@@ -145,10 +145,8 @@ def scan_followups(
             if due_at is None:
                 continue
             window_start = _window_start(rule, due_at, current)
-            dedupe_key = (
-                f"{target_type}:{target_id}:{rule.code}:"
-                f"{window_start.astimezone(timezone.utc).isoformat()}"
-            )
+            window_key = window_start.astimezone(timezone.utc).isoformat()
+            dedupe_key = f"{target_type}:{target_id}:{rule.code}:{window_key}"
             if dedupe_key in known_keys or dedupe_key in generated_keys:
                 continue
 
@@ -177,6 +175,7 @@ def scan_followups(
                 "triggered_at": current,
                 "overdue_seconds": overdue_seconds,
                 "next_check_at": current + rule.next_check_interval,
+                "window_key": window_key,
                 "dedupe_key": dedupe_key,
             }
             tasks.append(task)

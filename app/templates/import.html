@@ -30,8 +30,9 @@
               <input class="input" id="jobTitle" name="job_title" maxlength="200" required placeholder="例如：AI 应用开发实习生">
             </div>
             <div class="field">
-              <label for="owner">负责人</label>
-              <input class="input" id="owner" name="owner" value="HR">
+              <label for="owner">岗位联系人</label>
+              <input class="input" id="owner" name="owner" value="{{ current_user.username }}">
+              <small class="muted">仅作备注，不会分派投递。经办账号为 {{ current_user.username }}。</small>
             </div>
           </div>
           <details class="workflow-inline-details"><summary>补充岗位 JD（可选）</summary><div class="field">
@@ -95,17 +96,18 @@
                 </td>
                 <td data-import-name>{{ task.candidate_name }}</td>
                 <td><span data-import-status class="status {% if task.status == 'failed' %}status-danger{% elif task.status == 'needs_review' %}status-warning{% elif task.status == 'confirmed' %}status-success{% else %}status-primary{% endif %}">{{ task.status_label }}</span></td>
-                <td data-import-duplicate>{{ task.duplicate.label }}</td>
+                <td data-import-duplicate>{{ task.duplicate.label }}{% if task.duplicate_changed and task.duplicate.status != 'ambiguous' %}，请重新解析核对{% endif %}</td>
                 <td class="action-cell">
                   <div class="button-row">
                     {% if task.status in ['uploaded','failed','needs_review'] %}
                     <button class="button button-sm" type="button" data-import-action="parse" data-task-id="{{ task.id }}">开始解析</button>
                     {% endif %}
                     <button class="button button-sm" type="button" data-import-action="view" data-task-id="{{ task.id }}">查看预览</button>
-                    {% if task.status == 'confirmed' and not task.confirmed_application_id %}
+                    {% if task.status in ['confirmed', 'rejected'] and not task.confirmed_application_id %}
+                    {% set kind = '废弃导入' if task.status == 'rejected' else '遗留导入' %}
                     <form method="post" action="/api/import/tasks/{{ task.id }}/purge">
-                      <input class="input" name="confirm" aria-label="输入 DELETE 清除遗留导入" placeholder="输入 DELETE">
-                      <button class="button button-danger" type="submit" data-confirm="永久清除这次遗留导入的原件、解析结果和关联审计快照？">清除遗留导入</button>
+                      <input class="input" name="confirm" aria-label="输入 DELETE 清除{{ kind }}" placeholder="输入 DELETE" required>
+                      <button class="button button-danger" type="submit" data-confirm="永久清除{{ kind }} #{{ task.id }} 的原件、解析结果和关联审计快照？">清除{{ kind }}</button>
                     </form>{% endif %}
                   </div>
                 </td>
@@ -214,6 +216,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const renderPreview = (task) => {
     activeTask = task;
+    const recheck = task.duplicate_changed && task.duplicate?.status !== "ambiguous";
     const stepIndex = task.status === "confirmed" ? 3 : task.status === "needs_review" ? 2 : 1;
     document.querySelectorAll('.stepper .step').forEach((step, index) => {
       step.classList.toggle('is-complete', index < stepIndex);
@@ -230,7 +233,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const status = row.querySelector('[data-import-status]');
       if (status) { status.className = `status ${statusClass(task.status)}`; status.textContent = task.status_label; }
       const duplicate = row.querySelector('[data-import-duplicate]');
-      if (duplicate) duplicate.textContent = task.duplicate?.label || '待查重';
+      if (duplicate) duplicate.textContent = (task.duplicate?.label || '待查重') + (recheck ? "，请重新解析核对" : "");
       const parse = row.querySelector('[data-import-action="parse"]');
       if (parse) parse.hidden = !['uploaded', 'failed', 'needs_review'].includes(task.status);
     });
@@ -279,13 +282,15 @@ document.addEventListener("DOMContentLoaded", () => {
         <button class="button" type="button" data-import-action="supplement" data-task-id="${task.id}">保存补充资料</button>
       </form>` : ''}
       <section class="button-row">
-        ${task.status === "uploaded" || task.status === "failed" ? `<button type="button" class="button button-primary" data-import-action="parse-preview" data-task-id="${task.id}">${task.status === "uploaded" ? "解析这份简历" : "重新解析"}</button>` : ""}
-        ${task.status === "needs_review" ? `
+        ${recheck ? '<p role="status">查重结果已变化，请重新解析并核对后再入库。已保存的人工补充会保留。</p>' : ""}
+        ${task.status === "uploaded" || task.status === "failed" || task.duplicate_changed ? `<button type="button" class="button button-primary" data-import-action="parse-preview" data-task-id="${task.id}">${task.status === "uploaded" ? "解析这份简历" : "重新解析"}</button>` : ""}
+        ${task.status === "needs_review" && !task.duplicate_changed && duplicate.status !== "ambiguous" ? `
           <button class="button button-primary" type="button" data-import-action="confirm" data-task-id="${task.id}">确认入库</button>
           {% if ai_enabled %}<button class="button" type="button" data-import-action="confirm-evaluate" data-task-id="${task.id}">入库并启动 AI 评估</button>
           {% else %}<small class="muted">AI 未启用，确认入库后可直接人工初筛。</small>{% endif %}
         ` : ""}
         ${task.status !== "confirmed" && task.status !== "rejected" ? `<button class="button button-danger" type="button" data-import-action="reject" data-task-id="${task.id}">废弃导入</button>` : ""}
+        ${task.status === "rejected" ? `<p>原件和预览将保留至手动清除。<a href="/import?rejected_id=${task.id}">核对并清除废弃导入</a></p>` : ""}
         ${task.candidate_id ? `<a class="button" href="/candidates/${task.candidate_id}?application_id=${task.confirmed_application_id}">查看候选人</a>` : ""}
       </section>
       <details class="technical-details">
@@ -415,7 +420,7 @@ document.addEventListener("DOMContentLoaded", () => {
         window.AdminUI?.showToast("已入库", data.message, "success");
         window.location.href = data.candidate_url;
       } else if (action === "reject") {
-        if (!confirm("废弃后不会写入候选人库，是否继续？")) return;
+        if (!confirm("废弃后不会入库，原件和预览将保留至手动清除。确认废弃？")) return;
         const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || "";
         const response = await fetch(`/api/import/tasks/${taskId}/reject`, { method: "POST", headers: { Accept: "application/json", "X-CSRF-Token": csrfToken } });
         const data = await response.json();
@@ -435,7 +440,8 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   document.getElementById("refreshImportTasks")?.addEventListener("click", () => window.location.reload());
-  const initialTaskId = new URLSearchParams(window.location.search).get('task_id');
+  const params = new URLSearchParams(window.location.search);
+  const initialTaskId = params.get('rejected_id') || params.get('task_id');
   const batchErrors = sessionStorage.getItem('importErrors');
   if (batchErrors) { window.AdminUI?.showToast('部分简历需要处理', batchErrors, 'error'); sessionStorage.removeItem('importErrors'); }
   if (initialTaskId && /^\d+$/.test(initialTaskId)) {

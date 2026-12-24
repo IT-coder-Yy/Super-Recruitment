@@ -7,7 +7,7 @@ from uuid import uuid4
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.adapters.tencent_meeting import MeetingError, MeetingQuotaError, TencentMeetingAdapter, verified_meeting
+from app.adapters.tencent_meeting import CLOSED_STATES, MeetingError, MeetingQuotaError, TencentMeetingAdapter, verified_meeting
 from app.config import session_secret
 from app.models import (Application, ApplicationStatus, Candidate, Interview, InterviewSlot, InterviewSlotStatus,
                         InterviewStatus, Notification, NotificationStatus)
@@ -20,6 +20,17 @@ from app.workbench import appointment_time
 CREATION_PENDING = {"real_creating", "real_unknown"}
 CHANGE_PENDING = {"real_updating", "real_update_unknown", "real_cancelling", "real_cancel_unknown"}
 PENDING = CREATION_PENDING | CHANGE_PENDING
+
+
+def meeting_entry(interview: Interview | None) -> tuple[str | None, str | None]:
+    """历史链接只作记录。超过预定时间不代表已核实外部会议结束。"""
+    if not interview or interview.meeting_status != "real_created":
+        return None, None
+    if not interview.meeting_url or (interview.meeting_request or {}).get("ended"):
+        return None, "腾讯会议已结束"
+    if interview.confirmed_end_at and appointment_time(interview.confirmed_end_at) <= datetime.now(timezone.utc):
+        return None, "已过预定时段，请核实会议状态"
+    return interview.meeting_url, None
 
 
 def replace_invitation(session: Session, interview: Interview, *, actor: str = "HR") -> None:
@@ -80,29 +91,50 @@ def configure_interview(session: Session, interview: Interview, meeting_mode: st
     return True
 
 
-def occupied_intervals(session: Session, *, exclude_id: int | None = None) -> list[dict]:
-    rows = session.scalars(select(Interview).where(
-        Interview.id != exclude_id if exclude_id is not None else True,
+def _same_resource(interview: Interview):
+    # 旧记录未填面试官时，保留原有的同账号占用规则。
+    match = Interview.owner_user_id == interview.owner_user_id
+    names = [person["name"].strip() for person in interview.interviewers or [] if person.get("name")]
+    if names:
+        people = func.json_each(Interview.interviewers).table_valued("value")
+        name = func.trim(func.json_extract(people.c.value, "$.name")).collate("NOCASE")
+        match &= func.coalesce(func.json_array_length(Interview.interviewers), 0) == 0
+        match |= select(1).select_from(people).where(name.in_(names)).exists()
+    room = (interview.meeting_request or {}).get("location")
+    if room:
+        match |= func.trim(Interview.meeting_request["location"].as_string()).collate("NOCASE") == room.strip()
+    return match
+
+
+def occupied_intervals(session: Session, interview: Interview | None = None) -> list[dict]:
+    request = Interview.meeting_request
+    query = select(
+        Interview.confirmed_start_at, Interview.confirmed_end_at, Interview.meeting_status,
+        request["start_time"].as_string(), request["end_time"].as_string(),
+        request["change", "start_time"].as_string(), request["change", "end_time"].as_string(),
+    ).where(
         Interview.status != InterviewStatus.CANCELLED,
         (Interview.confirmed_start_at.is_not(None)) | Interview.meeting_status.in_(PENDING),
-    ))
+    )
+    if interview is not None:
+        # 同一部署内只共享相同资源的忙闲，不跨账号加载面试对象、候选人或会议内容。
+        rows = session.connection().execute(query.where(Interview.id != interview.id, _same_resource(interview)))
+    else:
+        rows = session.execute(query)
     intervals = []
-    for item in rows:
-        if item.confirmed_start_at:
-            intervals.append({"start_at": item.confirmed_start_at, "end_at": item.confirmed_end_at})
-        elif item.meeting_request:
-            intervals.append({"start_at": datetime.fromisoformat(item.meeting_request["start_time"]),
-                              "end_at": datetime.fromisoformat(item.meeting_request["end_time"])})
-        change = (item.meeting_request or {}).get("change", {})
-        if item.meeting_status in CHANGE_PENDING and change.get("action") == "update":
-            intervals.append({"start_at": datetime.fromisoformat(change["start_time"]),
-                              "end_at": datetime.fromisoformat(change["end_time"])})
+    for start, end, status, held_start, held_end, new_start, new_end in rows:
+        if start:
+            intervals.append({"start_at": start, "end_at": end})
+        elif held_start:
+            intervals.append({"start_at": datetime.fromisoformat(held_start), "end_at": datetime.fromisoformat(held_end)})
+        if status in CHANGE_PENDING and new_start:
+            intervals.append({"start_at": datetime.fromisoformat(new_start), "end_at": datetime.fromisoformat(new_end)})
     return intervals
 
 
 def available_slots(session: Session, interview: Interview) -> list[InterviewSlot]:
     """打开邀请时排除过期及已占用的时段。正式确认仍会加锁后复查。"""
-    busy = occupied_intervals(session, exclude_id=interview.id)
+    busy = occupied_intervals(session, interview)
     now = datetime.now(timezone.utc)
     return sorted((
         slot for slot in interview.slots
@@ -148,8 +180,8 @@ def create_real_booking(session: Session, interview: Interview, slot: InterviewS
     start, end = appointment_time(slot.start_at), appointment_time(slot.end_at)
     if start <= datetime.now(timezone.utc):
         raise ValueError("预约时段已过期，请重新安排")
-    if not is_slot_available(start, end, occupied_intervals(session, exclude_id=interview.id), buffer_minutes=DEFAULT_BUFFER_MINUTES):
-        raise ValueError("该时段已被占用，请重新安排")
+    if not is_slot_available(start, end, occupied_intervals(session, interview), buffer_minutes=DEFAULT_BUFFER_MINUTES):
+        raise ValueError("该时段已被占用，请重新选择")
     previous = interview.meeting_request or {}
     if previous.get("mode") == "onsite":
         interview.meeting_request = {**previous, "revision": uuid4().hex, "slot_id": slot.id}
@@ -193,7 +225,8 @@ def _accept_result(session, interview_id, snapshot, result, *, remember_id=False
         raise ValueError("建会记录已变化，请重新核实")
     meeting_id, url = None, None
     try:
-        meeting_id, url = verified_meeting(result, snapshot, interview.meeting_id)
+        ended = not remember_id and datetime.fromisoformat(snapshot["end_time"]) <= datetime.now(timezone.utc)
+        meeting_id, url = verified_meeting(result, snapshot, interview.meeting_id, ended=ended)
         if session.scalar(select(Interview.id).where(Interview.meeting_id == meeting_id, Interview.id != interview_id)):
             raise MeetingError("该会议已关联其他面试，请核实")
     except MeetingError:
@@ -215,8 +248,9 @@ def _accept_result(session, interview_id, snapshot, result, *, remember_id=False
     if slot is None or slot.interview_id != interview.id or interview.application.status != ApplicationStatus.SCHEDULING:
         raise ValueError("预约资料已变化，请人工核实")
     interview.meeting_id = meeting_id
-    complete_booking(session, interview, slot, url)
-    _audit(session, interview, "confirmed", meeting_id=meeting_id)
+    # 迟核实的会议只补登记，保留结束状态供审计，不再提供入会入口。
+    complete_booking(session, interview, slot, None if ended else url)
+    _audit(session, interview, "confirmed", meeting_id=meeting_id, ended=ended)
     session.commit()
     return interview
 
@@ -225,13 +259,16 @@ def reconcile_booking(session: Session, interview_id: int, *, meeting_code: str 
     interview = lock_record(session, Interview, interview_id)
     if interview.meeting_status in CHANGE_PENDING:
         return reconcile_change(session, interview)
-    if interview.meeting_status == "real_created":
+    closing = interview.status == InterviewStatus.COMPLETED and interview.meeting_status == "real_created"
+    if interview.meeting_status in {"real_created", "real_closed"} and not closing:
         return interview
-    if interview.meeting_status not in PENDING or not interview.meeting_request:
+    if closing and not interview.meeting_id:
+        raise ValueError("缺少原会议 ID，无法核实结案")
+    if (not closing and interview.meeting_status not in PENDING) or not interview.meeting_request:
         raise ValueError("只有待核实的建会记录可以查询恢复")
     snapshot = dict(interview.meeting_request)
     adapter = TencentMeetingAdapter()
-    if adapter.account_fingerprint != snapshot["account_fingerprint"]:
+    if adapter.account_fingerprint != snapshot.get("account_fingerprint"):
         raise ValueError("会议账号配置已变化，请恢复原配置后核实")
     meeting_id = interview.meeting_id
     if not meeting_id and not meeting_code:
@@ -240,11 +277,24 @@ def reconcile_booking(session: Session, interview_id: int, *, meeting_code: str 
     session.commit()
     try:
         result = adapter.get_meeting(meeting_id=meeting_id, meeting_code=meeting_code)
+        if closing and (str(result.get("meeting_id")) != meeting_id or result.get("status") not in CLOSED_STATES):
+            raise MeetingError("尚未确认本次会议已结束")
     except Exception as exc:
         interview = lock_record(session, Interview, interview_id)
         _audit(session, interview, "query_failed", error_type=type(exc).__name__)
         session.commit()
+        if closing:
+            raise MeetingError("未核实本次会议已结束，继续保留资料，请在腾讯会议核实后重试") from None
         raise MeetingError("查询未确认已有会议，保留占用；请核实，不会自动重建") from None
+    if closing:
+        interview = lock_record(session, Interview, interview_id)
+        if (interview.meeting_status != "real_created" or interview.status != InterviewStatus.COMPLETED
+                or interview.meeting_id != meeting_id or interview.meeting_request != snapshot):
+            raise ValueError("会议记录已变化，请刷新后重新核实")
+        interview.meeting_status = "real_closed"
+        _audit(session, interview, "closed", meeting_id=meeting_id, status=result["status"])
+        session.commit()
+        return interview
     return _accept_result(session, interview_id, snapshot, result)
 
 
@@ -272,7 +322,7 @@ def change_booking(session: Session, interview_id: int, *, action: str, revision
             raise ValueError("改期须为未来时段，结束时间须晚于开始时间")
         if start == appointment_time(interview.confirmed_start_at) and end == appointment_time(interview.confirmed_end_at):
             raise ValueError("新时间与原安排相同，无需改期")
-        if not is_slot_available(start, end, occupied_intervals(session, exclude_id=interview.id), buffer_minutes=DEFAULT_BUFFER_MINUTES):
+        if not is_slot_available(start, end, occupied_intervals(session, interview), buffer_minutes=DEFAULT_BUFFER_MINUTES):
             raise ValueError("新时段已被占用，请重新选择")
         change.update(start_time=start.isoformat(), end_time=end.isoformat())
     if onsite:
@@ -280,12 +330,14 @@ def change_booking(session: Session, interview_id: int, *, action: str, revision
     adapter = TencentMeetingAdapter()
     if adapter.account_fingerprint != snapshot.get("account_fingerprint"):
         raise ValueError("会议账号配置已变化，请恢复原配置后操作")
-    interview.meeting_request = {**snapshot, "change": change}
+    snapshot["change"] = change
+    interview.meeting_request = snapshot
     interview.meeting_status = "real_updating" if action == "update" else "real_cancelling"
     meeting_id = interview.meeting_id
     _audit(session, interview, f"{action}_requested", change=change, previous_revision=revision)
     session.commit()
     accepted = False
+    url = None
     try:
         if action == "update":
             result = adapter.update_meeting(meeting_id, change)
@@ -294,7 +346,7 @@ def change_booking(session: Session, interview_id: int, *, action: str, revision
                 raise MeetingError("改期响应不能确认本场会议")
             # 官方修改响应只保证ID，不保证新时间；额外查询一次核对，不重试。
             result = adapter.get_meeting(meeting_id=meeting_id)
-            verified_meeting(result, {**snapshot, **change}, meeting_id)
+            url = _verify_update(result, snapshot, meeting_id)
         else:
             result = adapter.cancel_meeting(meeting_id)
             if result.get("cancelled") is not True:
@@ -314,18 +366,30 @@ def change_booking(session: Session, interview_id: int, *, action: str, revision
         if not accepted and isinstance(exc, MeetingQuotaError):
             raise
         raise MeetingError("会议变更未完成，请刷新查看；待核实状态不会自动重发") from None
-    return _complete_change(session, interview_id, change, result)
+    return _complete_change(session, interview_id, snapshot, meeting_id, url)
 
 
-def _complete_change(session: Session, interview_id: int, change: dict, result: dict):
+def _verify_update(result, snapshot, meeting_id):
+    change = snapshot["change"]
+    ended = datetime.fromisoformat(change["end_time"]) <= datetime.now(timezone.utc)
+    _, url = verified_meeting(result, {**snapshot, **change}, meeting_id, ended=ended)
+    return None if ended else url
+
+
+def _complete_change(session: Session, interview_id: int, requested: dict, meeting_id: str, url: str | None):
+    change = requested["change"]
     interview = lock_record(session, Interview, interview_id)
     snapshot = dict(interview.meeting_request or {})
     if snapshot.get("revision") == change["id"] and interview.meeting_status not in CHANGE_PENDING:
         return interview
-    if (snapshot.get("change") or {}).get("id") != change["id"] or interview.meeting_status not in CHANGE_PENDING:
+    if snapshot != requested or interview.meeting_id != meeting_id or interview.meeting_status not in CHANGE_PENDING:
         raise ValueError("会议变更已被处理，请刷新")
     if change["action"] == "update":
-        _, interview.meeting_url = verified_meeting(result, {**snapshot, **change}, interview.meeting_id)
+        # 响应已按收到时的时间核实，等待写锁跨过结束时间不应改变结果。
+        if url is None:
+            snapshot["ended"] = True  # 保留历史链接，停止提供入会和改期入口。
+        else:
+            interview.meeting_url = url
         interview.meeting_status = "real_created"
     return _apply_change(session, interview, snapshot, change)
 
@@ -368,16 +432,17 @@ def reconcile_change(session: Session, interview: Interview):
     interview_id, meeting_id = interview.id, interview.meeting_id
     _audit(session, interview, "change_query_requested", change_id=change["id"])
     session.commit()
+    url = None
     try:
         result = adapter.get_meeting(meeting_id=meeting_id)
         if change["action"] == "cancel":
             if str(result.get("meeting_id")) != meeting_id or result.get("status") != "MEETING_STATE_CANCELLED":
                 raise MeetingError("尚未确认取消；保留原占用")
         else:
-            verified_meeting(result, {**snapshot, **change}, meeting_id)
+            url = _verify_update(result, snapshot, meeting_id)
     except Exception as exc:
         interview = lock_record(session, Interview, interview_id)
         _audit(session, interview, "change_query_failed", error_type=type(exc).__name__)
         session.commit()
         raise MeetingError("查询未确认变更，保留占用；不会重发改期或取消请求") from None
-    return _complete_change(session, interview_id, change, result)
+    return _complete_change(session, interview_id, snapshot, meeting_id, url)

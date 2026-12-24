@@ -65,7 +65,8 @@ def handover(secure_env, monkeypatch):
         if kind == "interview":
             monkeypatch.setenv("MEETING_PROVIDER", "tencent_mcp")
             monkeypatch.setenv("TENCENT_MEETING_TOKEN", "handover-test-token")
-            booked = a.post(f"/api/applications/{record.id}/schedule", headers=ha)
+            booked = a.post(f"/api/applications/{record.id}/schedule", headers=ha,
+                            data={"meeting_mode": "tencent", "interviewer": "HR-01"})
             assert booked.status_code == 200, booked.text
             target_id = booked.json()["interview_id"]
             values["booking_token"] = booked.json()["booking_url"].rsplit("/", 1)[-1]

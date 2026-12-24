@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from enum import Enum
 from zoneinfo import ZoneInfo
 import hmac
 import mimetypes
@@ -9,7 +8,6 @@ import secrets
 import re
 import time
 from typing import Annotated, Any, Literal
-from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.exception_handlers import http_exception_handler
@@ -36,6 +34,7 @@ from app.config import (
     save_smtp_settings,
     smtp_settings,
     user_smtp_file,
+    local_link,
     public_url,
 )
 
@@ -46,7 +45,8 @@ SESSION_SECRET = session_secret()
 from app.adapters.tencent_meeting import MeetingError, TencentMeetingAdapter
 from app.api.jobs import jobs_router
 from app.services import meetings
-from app.services.privacy import expire_purged_audits, finish_file_removals, purge_candidate, purge_orphan_import, queue_upload_removals
+from app.services.privacy import (expire_purged_audits, finish_file_removals, purge_candidate, purge_orphan_import,
+                                  queue_upload_removals, rejected_copies)
 from app.ai.service import AIService
 from app.ai.prompts import EVALUATION_VERSION
 from app.db import SessionLocal, get_db, init_db, session_scope
@@ -74,22 +74,26 @@ from app.models import (
     Notification,
     NotificationStatus,
     Offer,
+    OfferApproval,
+    OfferApprovalStatus,
     OfferStatus,
     OnboardingStatus,
     OnboardingTask,
     User,
 )
-from app.schemas import CandidateListParams, EvaluationCreate, EvaluationDimension, InterviewCreate, InterviewSlotCreate
-from app.workbench import STAGES, appointment_time, build_workbench_context, latest_application_record_id
+from app.schemas import (CandidateListParams, EvaluationCreate, EvaluationDimension, ExportParams, InterviewCreate,
+                         InterviewSlotCreate, OfferListParams, OnboardingListParams)
+from app.workbench import STAGES, appointment_time, build_workbench_context, latest_application_record_id, pending_feedback
 from app.interview_calendar import build_interview_calendar
 from app.services.auth import current_actor, current_user_id, normalize_username, verify_password
 from app.ownership import AccountAccessDenied, account_scope
 from app.services.candidates import (application_chat, candidate_for_edit, experience_text, normalize_name, normalize_phone,
-                                     revise_candidate, separate_experiences)
+                                     other_owner_notice, revise_candidate, separate_experiences)
 from app.services.exporter import export_recruitment_csv, export_recruitment_xlsx
 from app.services.imports import (
     confirm_import_task,
     create_file_import_task,
+    current_import_previews,
     import_task_rows,
     parse_import_task,
     reject_import_task,
@@ -99,21 +103,25 @@ from app.services.imports import (
     build_rule_parse,
 )
 from app.services.offers import (
+    FEEDBACK_ACTIONS,
     OFFER_REAPPROVAL_STATUSES,
     authorize_handover_resend,
     approve_offer,
     beijing_time,
+    expired_delivery,
     issue_offer_link,
+    offer_deadline_passed,
     offer_email_template,
     offer_expired,
     offer_reply_status,
     save_offer_terms,
     return_offer,
-    revoke_offer_recipient,
+    revoke_offer_link,
     missing_offer_terms,
     create_offer,
     notify_internal,
     notify_offer_review,
+    retry_offer_message,
     record_export_run,
     respond_offer,
     record_offer_delivery,
@@ -122,12 +130,11 @@ from app.services.offers import (
     submit_interview_feedback,
     confirm_onboarding_task,
 )
+from app.services.onboarding import has_hire_conflict, update_onboarding
 from app.services.scheduling import (
     BookingTokenError,
-    DEFAULT_BUFFER_MINUTES,
     create_booking_token,
     generate_candidate_slots,
-    intervals_conflict,
     verify_booking_token,
 )
 from app.services.workflow import (
@@ -145,7 +152,8 @@ from app.services.workflow import (
 
 from contextlib import asynccontextmanager
 from apscheduler.schedulers.background import BackgroundScheduler
-from app.services.periodic import recover_inflight, run_account_followups
+from app.services.periodic import (REVIEW_RULES, REVIEW_STATUSES, archive_review_tasks, can_retry_followup,
+                                   recover_inflight, run_account_followups)
 
 
 @asynccontextmanager
@@ -175,7 +183,8 @@ app.mount("/static", StaticFiles(directory=ROOT_DIR / "app" / "static"), name="s
 templates = Jinja2Templates(directory=ROOT_DIR / "app" / "templates")
 templates.env.filters["appointment_time"] = appointment_time
 templates.env.filters["beijing_time"] = beijing_time
-templates.env.tests["local_link"] = lambda url: urlsplit(url).hostname in {"localhost", "127.0.0.1", "::1"}
+templates.env.filters["beijing_label"] = lambda value: f"{beijing_time(value):%Y-%m-%d %H:%M:%S}（北京时间）"
+templates.env.tests["local_link"] = local_link
 
 PUBLIC_EXACT_PATHS = {"/health", "/login", "/register", "/favicon.ico"}
 PUBLIC_PATH_PREFIXES = ("/static/", "/schedule/", "/offer/")
@@ -271,8 +280,9 @@ async def account_access_denied(request, exc):
 async def candidate_link_error(request: Request, exc: HTTPException):
     if request.url.path.startswith(("/schedule/", "/offer/")) and "text/html" in request.headers.get("accept", ""):
         message = "在线会议未能确认，请联系招聘负责人核实预约结果。" if exc.status_code == 503 else exc.detail
+        retry = request.url.path.startswith("/schedule/") and exc.status_code == 409
         return templates.TemplateResponse(request=request, name="public_base.html",
-            context={"error": message}, status_code=exc.status_code)
+            context={"error": message, "retry_booking": retry}, status_code=exc.status_code)
     return await http_exception_handler(request, exc)
 
 
@@ -416,14 +426,6 @@ def _ensure_csrf_form(request: Request, csrf_token: str) -> None:
         raise HTTPException(403, "CSRF 校验失败，请刷新页面后重试")
 
 
-def _value(value: Any) -> Any:
-    if isinstance(value, Enum):
-        return value.value
-    if isinstance(value, datetime):
-        return value.isoformat()
-    return value
-
-
 def _latest(items: list[Any]) -> Any | None:
     return max(items, key=lambda item: (item.created_at, item.id), default=None)
 
@@ -448,6 +450,7 @@ def _application_row(application: Application, can_screen_manually: bool) -> dic
 
 
 def _summary_row(application, evaluation, attempt, interview, can_screen_manually=False) -> dict[str, Any]:
+    meeting_url, meeting_notice = meetings.meeting_entry(interview)
     return {
         "id": application.id,
         "candidate_id": application.candidate_id,
@@ -474,7 +477,8 @@ def _summary_row(application, evaluation, attempt, interview, can_screen_manuall
         "missing_information": evaluation.missing_information if evaluation else [],
         "interview_id": interview.id if interview else None,
         "interview_time": interview.confirmed_start_at if interview else None,
-        "meeting_url": interview.meeting_url if interview else None,
+        "meeting_url": meeting_url,
+        "meeting_notice": meeting_notice,
         "meeting_status": interview.meeting_status if interview else None,
         "updated_at": application.updated_at,
         "created_at": application.created_at,
@@ -490,7 +494,8 @@ def _applications_query(ids):
         .options(joinedload(Application.candidate).load_only(Candidate.name, Candidate.email, Candidate.phone),
                  joinedload(Application.job).load_only(Job.title, Job.recruitment_type),
                  defer(Evaluation.input_snapshot), defer(EvaluationAttempt.input_snapshot),
-                 load_only(Interview.id, Interview.confirmed_start_at, Interview.meeting_url, Interview.meeting_status))
+                 load_only(Interview.id, Interview.confirmed_start_at, Interview.confirmed_end_at, Interview.meeting_url,
+                           Interview.meeting_status, Interview.meeting_request))
         .order_by(Application.updated_at.desc(), Application.id.desc()))
 
 
@@ -500,9 +505,10 @@ def _application_rows(session: Session, recruitment_type: str = "all", *, ids=No
     return [_summary_row(*row) for row in session.execute(query)]
 
 
-def _candidate_page(session: Session, kind: str, params: CandidateListParams, *, board: bool = False):
-    query = select(Application.id).select_from(Application).join(Application.job).join(Application.candidate).where(
-        Candidate.archived.is_(False if board else params.archived))
+def _candidate_query(kind: str, params: CandidateListParams, *, board: bool = False):
+    query = select(Application.id).select_from(Application).join(Application.job).join(Application.candidate)
+    if board or params.archived != "all":
+        query = query.where(Candidate.archived.is_(False if board else params.archived))
     if kind != "all":
         query = query.where(Job.recruitment_type == kind)
     if board:
@@ -518,6 +524,11 @@ def _candidate_page(session: Session, kind: str, params: CandidateListParams, *,
     if keyword:
         query = query.where(or_(*(column.icontains(keyword, autoescape=True)
                                   for column in (Candidate.name, Candidate.phone, Job.title, Application.owner))))
+    return query, jobs
+
+
+def _candidate_page(session: Session, kind: str, params: CandidateListParams, *, board: bool = False):
+    query, jobs = _candidate_query(kind, params, board=board)
     counts = dict(session.execute(query.with_only_columns(Application.status, func.count()).group_by(Application.status)).all())
     total = sum(counts.values())
     ids = query.order_by(Application.updated_at.desc(), Application.id.desc()).offset((params.page - 1) * params.limit).limit(params.limit)
@@ -643,8 +654,8 @@ def _profile_experiences(value: Any) -> list[dict[str, str]]:
 
 def _navigation_counts(session: Session, recruitment_type: str) -> dict[str, int]:
     ids = _application_ids(recruitment_type)
-    pending = select(func.count(Application.id)).where(Application.id.in_(ids),
-        Application.status.in_([ApplicationStatus.CAPTURED, ApplicationStatus.NEEDS_REVIEW, ApplicationStatus.EVALUATION_REVIEW]))
+    pending = select(func.count(Application.id)).join(Application.candidate).where(
+        Candidate.archived.is_(False), Application.id.in_(ids), Application.status.in_(REVIEW_STATUSES))
     overdue = select(func.count(FollowUpTask.id)).where(FollowUpTask.status == FollowUpStatus.OPEN,
         FollowUpTask.due_at <= datetime.now(timezone.utc))
     if recruitment_type != "all":
@@ -678,10 +689,24 @@ def _dashboard_data(session: Session, recruitment_type: str = "all", *, breakdow
     funnel = dict(session.execute(select(*(func.count(reached.c.app_id.distinct()).filter(
         reached.c.state.in_(states)).label(name) for name, states in stages.items()))).mappings().one())
     funnel.update(applications=total, onboarded=statuses.get("joined", 0))
-    offer_counts = dict(session.execute(select(Offer.status, func.count()).where(Offer.application_id.in_(ids)).group_by(Offer.status)).all())
-    total_offers = sum(offer_counts.values())
-    accepted = offer_counts.get(OfferStatus.ACCEPTED, 0)
-    sent = accepted + offer_counts.get(OfferStatus.SENT, 0) + offer_counts.get(OfferStatus.DECLINED, 0)
+    # 旧版创建空草稿时也会生成待审记录，正式送审才有条款快照。
+    submitted_once = Offer.approvals.any((OfferApproval.status == OfferApprovalStatus.PENDING)
+                                         & (OfferApproval.snapshot["terms"]["revision"].as_integer() > 0))
+    # 发放事实不随条款过期、撤销或新建草稿消失。旧单也可能只有送达时间或答复。
+    # 一封已送达邮件只算一次，撤销链接后才核实的邮件也有回执，但没有 offer.sent 审计。
+    releases = select(Notification.target_id.label("offer_id"), Notification.created_at).where(
+        Notification.target_type == "offer", Notification.channel == "email", Notification.status == NotificationStatus.SENT
+    ).union_all(select(AuditLog.entity_id, AuditLog.created_at).where(
+        AuditLog.entity_type == "offer", AuditLog.action == "offer.link_issued")).subquery()
+    issued = releases.c.offer_id.is_not(None) | Offer.sent_at.is_not(None) | Offer.status.in_(
+        [OfferStatus.ACCEPTED, OfferStatus.SENT, OfferStatus.DECLINED])
+    applications = func.count(Offer.application_id.distinct())
+    total_offers, submitted, accepted, sent, resends = session.execute(select(
+        func.count(Offer.id.distinct()), applications.filter(submitted_once),
+        applications.filter(Offer.status == OfferStatus.ACCEPTED), applications.filter(issued),
+        func.count().filter(issued) - applications.filter(issued),
+    ).select_from(Offer).outerjoin(releases, (releases.c.offer_id == Offer.id) & (releases.c.created_at >= Offer.created_at))
+        .where(Offer.application_id.in_(ids))).one()
     latest_delivery = select(Notification.status).where(Notification.target_type == "exam_dispatch",
         Notification.target_id == ExamDispatch.id).order_by(Notification.id.desc()).limit(1).scalar_subquery()
     delivered = dict(session.execute(select(ExamDispatch.kind, func.count(ExamDispatch.application_id.distinct())).where(
@@ -705,10 +730,11 @@ def _dashboard_data(session: Session, recruitment_type: str = "all", *, breakdow
         "recruitment_type": recruitment_type, "exam_counts": exam_counts,
         "total_candidates": session.scalar(candidate_count), "new_today": new_today,
         "pending_schedule": statuses.get("interview_pending", 0) + statuses.get("scheduling", 0),
-        "pending_feedback": statuses.get("feedback_pending", 0),
-        "total_offers": total_offers, "accepted_offers": accepted,
+        "pending_feedback": session.scalar(select(func.count(Interview.id)).join(Interview.application)
+                                            .where(scope, pending_feedback(datetime.now(timezone.utc)))),
+        "total_offers": total_offers, "accepted_offers": accepted, "offer_resends": resends,
         "offer_acceptance_rate": round(accepted * 100 / sent, 1) if sent else 0,
-        "offer_conversion_rate": round(total_offers * 100 / total, 1) if total else 0,
+        "offer_conversion_rate": round(submitted * 100 / total, 1) if total else 0,
         "onboarding_open": session.scalar(select(func.count(OnboardingTask.id)).where(
             OnboardingTask.status == OnboardingStatus.OPEN, OnboardingTask.application_id.in_(ids))),
         "joined_rate": round(statuses.get("joined", 0) * 100 / accepted, 1) if accepted else 0,
@@ -718,6 +744,14 @@ def _dashboard_data(session: Session, recruitment_type: str = "all", *, breakdow
     if breakdown and recruitment_type == "all":
         result["by_recruitment_type"] = {kind: _dashboard_data(session, kind) for kind in ("autumn", "internship")}
     return result
+
+
+def _preview_link(path: str) -> str | None:
+    """配置不完整时，后台仍可核对历史记录，不能复制无效链接。"""
+    try:
+        return public_url(path)
+    except ValueError:
+        return None
 
 
 def _offer_detail(session: Session, offer: Offer | None) -> dict[str, Any] | None:
@@ -739,15 +773,19 @@ def _offer_detail(session: Session, offer: Offer | None) -> dict[str, Any] | Non
         .limit(20)
     ).all()
     pending_terms = missing_offer_terms(offer)
+    expired = expired_delivery(session, offer)
     approval_summary = (
         f"{offer.candidate_name} 已完成面试反馈流程，拟录用岗位为 {offer.job_title}。"
         f"当前条款版本：{(offer.terms or {}).get('revision', 0)}，修改后需重新审批。"
     )
     return {
         "pending_terms": pending_terms,
+        "expired_delivery": expired,
+        "replacement_id": session.scalar(select(func.max(Offer.id)).where(
+            Offer.application_id == offer.application_id, Offer.id > offer.id)) if expired else None,
         "can_record_signature": offer.status == OfferStatus.ACCEPTED and offer.application.status in {
             ApplicationStatus.ONBOARDING, ApplicationStatus.JOINED},
-        "reply_url": public_url(f"/offer/{offer.candidate_token}") if offer.candidate_token and offer_reply_status(session, offer) == OfferStatus.SENT else None,
+        "reply_url": _preview_link(f"/offer/{offer.candidate_token}") if offer.candidate_token and offer_reply_status(session, offer) == OfferStatus.SENT else None,
         "approval_summary": approval_summary,
         "email_draft": offer.content,
         "notifications": notifications,
@@ -1036,6 +1074,8 @@ def candidate_detail(
         "candidate_detail.html",
         "candidate_detail",
         candidate=candidate,
+        other_owner_notice=other_owner_notice(session, candidate.name, candidate.phone),
+        rejected_tasks=rejected_copies(session, candidate),
         profile=profile,
         exam_receipt=exam_receipt,
         rows=rows,
@@ -1077,9 +1117,11 @@ def supplement_candidate_api(
                 Application.candidate_id == candidate.id, or_(Offer.candidate_token.is_not(None),
                     Offer.status.in_(OFFER_REAPPROVAL_STATUSES)))).all()
             for offer in offers:
-                revoke_offer_recipient(session, offer)
+                revoke_offer_link(session, offer, recipient_changed=True)
             if offers:
                 message += "。原 Offer 链接已撤销，待答复的 Offer 需重新提交审批"
+        if changed & {"name", "phone"} and (notice := other_owner_notice(session, candidate.name, candidate.phone)):
+            message += "。" + notice
         session.commit()
     except ValueError as exc:
         session.rollback()
@@ -1094,6 +1136,8 @@ def archive_candidate(candidate_id: int, archived: bool = Form(...), session: Se
         raise HTTPException(404, "候选人不存在")
     if candidate.archived != archived:
         candidate.archived = archived
+        session.flush()
+        archive_review_tasks(session, candidate.id, archived)
         write_audit_log(session, actor="HR", action="candidate.archived" if archived else "candidate.restored",
                         entity_type="candidate", entity_id=candidate.id)
         session.commit()
@@ -1133,7 +1177,7 @@ def _delete_candidate(
         raise HTTPException(422, "请输入 DELETE 确认删除")
     if any(i.meeting_status in meetings.PENDING or i.meeting_status == "real_created"
            for a in candidate.applications for i in a.interviews):
-        raise HTTPException(409, "候选人存在真实会议或待核实建会记录，请先保留资料并处理会议")
+        raise HTTPException(409, "请先在面试排期核实会议。已完成的线上面试需核实腾讯会议已结束并结案")
     try:
         filenames = purge_candidate(session, candidate)
     except ValueError as exc:
@@ -1150,10 +1194,10 @@ def _purge_response(session: Session, filenames: set[str], redirect: str):
 
 @app.get("/import")
 def import_page(request: Request, job_id: int | None = None, page: int = Query(1, ge=1, le=2_147_483_647),
-                session: Session = Depends(get_db)):
+                rejected_id: int | None = None, session: Session = Depends(get_db)):
     if job_id is not None and session.get(Job, job_id) is None:
         raise HTTPException(404, "所选岗位不存在")
-    tasks = import_task_rows(session, limit=51, offset=(page - 1) * 50)
+    tasks = import_task_rows(session, limit=51, offset=(page - 1) * 50, rejected_id=rejected_id)
     return _render(
         request,
         session,
@@ -1167,21 +1211,25 @@ def import_page(request: Request, job_id: int | None = None, page: int = Query(1
 
 @app.get("/evaluations")
 def evaluations_page(request: Request, session: Session = Depends(get_db)):
+    ids, _ = _candidate_query(_recruitment_type(request), CandidateListParams())
     rows = [
         row
-        for row in _application_rows(session, _recruitment_type(request))
+        for row in _application_rows(session, ids=ids)
         if row["evaluation_id"] or row["status"] in {"captured", "parsed", "deduplicated", "evaluation_review", "on_hold"}
     ]
     return _render(request, session, "evaluations.html", "evaluations", rows=rows)
 
 
 @app.get("/interviews")
-def interviews_page(request: Request, session: Session = Depends(get_db)):
-    interviews = session.scalars(
-        select(Interview).where(Interview.application_id.in_(_application_ids(_recruitment_type(request)))).order_by(desc(Interview.created_at))
-    ).unique().all()
+def interviews_page(request: Request, only_pending: bool = Query(False, alias="pending_feedback"),
+                    session: Session = Depends(get_db)):
+    now = datetime.now(timezone.utc)
+    query = select(Interview).where(Interview.application_id.in_(_application_ids(_recruitment_type(request))))
+    if only_pending:
+        query = query.join(Interview.application).where(pending_feedback(now))
+    interviews = session.scalars(query.order_by(desc(Interview.created_at))).all()
     booking_urls = {
-        item.id: public_url(f"/schedule/{item.booking_token}")
+        item.id: _preview_link(f"/schedule/{item.booking_token}")
         for item in interviews
         if item.booking_token
     }
@@ -1190,7 +1238,9 @@ def interviews_page(request: Request, session: Session = Depends(get_db)):
         session,
         "interviews.html",
         "interviews",
+        now=now, only_pending=only_pending, feedback_actions=FEEDBACK_ACTIONS,
         interviews=interviews,
+        meeting_entry=meetings.meeting_entry,
         booking_urls=booking_urls,
     )
 
@@ -1201,11 +1251,53 @@ def _active_reviewer_id(user_id: int):
                                  User.is_admin | User.can_approve_offers).correlate(None).scalar_subquery()
 
 
-def _team_offers(session: Session, request: Request, *, count: bool = False):
+def _set_web_limit(request: Request, filters: OfferListParams | OnboardingListParams):
+    # 网页默认每页 20 条，接口保留原有的 200 条。
+    if "limit" not in request.query_params:
+        filters.limit = 20
+
+
+def _queue_page(db, query, params, *, team=False):
+    page = params.team_page if team else params.page
+    total = db.scalar(select(func.count()).select_from(query.order_by(None).subquery()))
+    result = db.execute(query.offset((page - 1) * params.limit).limit(params.limit))
+    return {"params": params, "total": total, "pages": max(1, (total + params.limit - 1) // params.limit),
+            "rows": result.all() if team else result.scalars().all()}
+
+
+def _filter_offers(query, params: OfferListParams):
+    if name := params.q.strip():
+        query = query.where(Offer.candidate_name.icontains(name, autoescape=True)
+                            | Offer.job_title.icontains(name, autoescape=True))
+    if owner := params.owner.strip():
+        query = query.where(User.username.icontains(owner, autoescape=True))
+    if params.created_on:
+        start = datetime.combine(params.created_on, datetime.min.time(), ZoneInfo("Asia/Shanghai")).astimezone(timezone.utc)
+        query = query.where(Offer.created_at >= start, Offer.created_at < start + timedelta(days=1))
+    return query
+
+
+def _offer_page(session, kind, params):
+    query = select(Offer).join(User, User.id == Offer.owner_user_id).where(Offer.application_id.in_(_application_ids(kind)))
+    query = _filter_offers(query, params)
+    expired = ((Offer.status == OfferStatus.EXPIRED) |
+               (Offer.status.not_in((OfferStatus.ACCEPTED, OfferStatus.DECLINED))
+                & Offer.expires_at.is_not(None) & (Offer.expires_at <= datetime.now(timezone.utc))))
+    pending = (Offer.status == OfferStatus.PENDING_APPROVAL) & ~expired
+    pending_count = session.scalar(query.with_only_columns(func.count(Offer.id)).where(pending))
+    if params.status:
+        query = query.where(expired if params.status == OfferStatus.EXPIRED else (Offer.status == params.status) & ~expired)
+    query = query.options(joinedload(Offer.application).joinedload(Application.job))
+    pager = _queue_page(session, query.order_by(pending.desc(), Offer.created_at.desc(), Offer.id.desc()), params)
+    pager["pending"] = pending_count
+    return pager
+
+
+def _team_offers(session: Session, request: Request, params: OfferListParams | None = None, *, count: bool = False):
     """跨账号只投影指定经办人已提交的审批材料，不加载候选人档案和发放凭证。"""
     user = request.state.current_user
-    if not user["can_approve_offers"]:
-        return 0 if count else []
+    if not user["can_approve_offers"] or (params and params.status not in ("", OfferStatus.PENDING_APPROVAL)):
+        return 0 if count else None
     query = select(Offer.id, User.username, Offer.candidate_name, Offer.candidate_email, Offer.terms, Offer.content).join(
         User, User.id == Offer.owner_user_id).join(Offer.application).join(Application.job).where(
         User.offer_approver_id == _active_reviewer_id(user["id"]), User.is_active,
@@ -1216,41 +1308,62 @@ def _team_offers(session: Session, request: Request, *, count: bool = False):
         query = query.where(Job.recruitment_type == kind)
     if count:
         return session.connection().scalar(query.with_only_columns(func.count(Offer.id)))
-    return session.connection().execute(query.order_by(Offer.updated_at)).all()
+    query = _filter_offers(query, params).order_by(Offer.updated_at, Offer.id)
+    return _queue_page(session.connection(), query, params, team=True)
 
 
 @app.get("/offers")
 def offers_page(
     request: Request,
-    offer_id: int | None = None,
+    filters: Annotated[OfferListParams, Query()],
     session: Session = Depends(get_db),
 ):
-    offers = session.scalars(select(Offer).where(Offer.application_id.in_(
-        _application_ids(_recruitment_type(request)))).order_by(desc(Offer.created_at)).limit(200)).all()
-    selected_offer = session.get(Offer, offer_id) if offer_id is not None else next(iter(offers), None)
+    _set_web_limit(request, filters)
+    pager = _offer_page(session, _recruitment_type(request), filters)
+    offers = pager["rows"]
+    team = _team_offers(session, request, filters)
+    selected_offer = session.get(Offer, filters.offer_id) if filters.offer_id else next(iter(offers), None)
     return _render(
         request,
         session,
         "offers.html",
         "offers",
-        offers=offers,
-        team_offers=_team_offers(session, request),
+        offers=offers, pager=pager,
+        team=team, team_offers=team["rows"] if team else [],
         expired_offer_ids={item.id for item in [*offers, selected_offer] if item and offer_expired(item)},
         selected_offer=selected_offer,
         offer_detail=_offer_detail(session, selected_offer) if selected_offer else None,
     )
 
 
+def _onboarding_page(session, kind, params):
+    query = (select(OnboardingTask).join(OnboardingTask.offer).join(Offer.application)
+             .where(OnboardingTask.application_id.in_(_application_ids(kind))))
+    if params.application_id:
+        query = query.where(OnboardingTask.application_id == params.application_id)
+    if params.status:
+        query = query.where(OnboardingTask.status == params.status)
+    if keyword := params.q.strip():
+        query = query.where(or_(*(column.icontains(keyword, autoescape=True)
+                                  for column in (Offer.candidate_name, Offer.job_title, OnboardingTask.title))))
+    query = query.options(joinedload(OnboardingTask.offer).joinedload(Offer.application).joinedload(Application.job))
+    return _queue_page(session, query.order_by((OnboardingTask.status == OnboardingStatus.OPEN).desc(),
+                                              Application.status != ApplicationStatus.ONBOARDING,
+                                              OnboardingTask.due_at, OnboardingTask.id), params)
+
+
 @app.get("/onboarding")
-def onboarding_page(request: Request, session: Session = Depends(get_db)):
-    application_ids = _application_ids(_recruitment_type(request))
+def onboarding_page(request: Request, filters: Annotated[OnboardingListParams, Query()], session: Session = Depends(get_db)):
+    _set_web_limit(request, filters)
+    pager = _onboarding_page(session, _recruitment_type(request), filters)
+    applications = {task.offer.application for task in pager["rows"]}
     return _render(
         request,
         session,
         "onboarding.html",
         "onboarding",
-        tasks=session.scalars(select(OnboardingTask).where(OnboardingTask.application_id.in_(application_ids)).order_by(OnboardingTask.due_at).limit(200)).all(),
-        applications=session.scalars(select(Application).where(Application.id.in_(application_ids), Application.status.in_([ApplicationStatus.ONBOARDING, ApplicationStatus.JOINED, ApplicationStatus.ONBOARDING_WITHDRAWN]))).all(),
+        tasks=pager["rows"], pager=pager,
+        applications=applications if len(applications) == 1 else [],
     )
 
 
@@ -1282,15 +1395,26 @@ def notifications_page(request: Request, before_id: int | None = None, session: 
     )
 
 
+def _followup_paused(task, archived):
+    return (archived and task.target_type == "application" and task.rule_code in REVIEW_RULES
+            and task.status in (FollowUpStatus.OPEN, FollowUpStatus.RESOLVED) and task.resolved_at is None)
+
+
+def _followup_query(request, archived):
+    recruitment_type = _recruitment_type(request)
+    is_archived = _followup_scope(select(Application.id).join(Application.candidate).where(Candidate.archived))
+    query = select(FollowUpTask, is_archived.label("archived"))
+    if recruitment_type != "all":
+        query = query.where(_followup_scope(_application_ids(recruitment_type)))
+    return query if archived is None else query.where(is_archived == archived)
+
+
 @app.get("/follow-ups")
 def followups_page(request: Request, session: Session = Depends(get_db)):
-    recruitment_type = _recruitment_type(request)
-    tasks = session.scalars(
-        select(FollowUpTask).where(_followup_scope(_application_ids(recruitment_type)) if recruitment_type != "all" else True).order_by(FollowUpTask.status, FollowUpTask.due_at)
-    ).all()
-    return _render(
-        request, session, "follow_ups.html", "follow_ups", tasks=tasks
-    )
+    rows = session.execute(_followup_query(request, None).order_by(FollowUpTask.status, FollowUpTask.due_at)).all()
+    return _render(request, session, "follow_ups.html", "follow_ups", tasks=[task for task, _ in rows],
+                   archived_ids={task.id for task, archived in rows if archived},
+                   paused_ids={task.id for task, archived in rows if _followup_paused(task, archived)})
 
 
 @app.get("/audit")
@@ -1523,7 +1647,7 @@ def get_import_task(task_id: int, session: Session = Depends(get_db)) -> dict[st
     task = session.get(ImportTask, task_id)
     if task is None:
         raise HTTPException(404, "导入任务不存在")
-    payload = serialize_import_task(task)
+    payload, = current_import_previews(session, [task])
     if task.confirmed_application_id:
         payload["candidate_id"] = session.scalar(select(Application.candidate_id).where(Application.id == task.confirmed_application_id))
     return payload
@@ -1549,7 +1673,7 @@ def parse_import_task_api(
 @app.post("/api/import/tasks/{task_id}/purge")
 def purge_legacy_import(task_id: int, confirm: str = Form(""), session: Session = Depends(get_db)):
     if confirm != "DELETE":
-        raise HTTPException(422, "请输入 DELETE 确认清除遗留导入")
+        raise HTTPException(422, "请输入 DELETE 确认清除导入任务")
     try:
         task = lock_record(session, ImportTask, task_id)
         filenames = purge_orphan_import(session, task)
@@ -1586,6 +1710,7 @@ def confirm_import_task_api(
             start_evaluation=start_evaluation,
             version=version,
         )
+        notice = other_owner_notice(session, application.candidate.name, application.candidate.phone)
         session.commit()
         evaluation_result, evaluation_error = None, None
         if start_evaluation:
@@ -1596,6 +1721,7 @@ def confirm_import_task_api(
         return {
             "ok": True,
             "message": "已确认入库，候选人和投递记录已创建。"
+            + notice
             + ("AI 评估已完成，等待人工审核。" if evaluation_result else evaluation_error or ""),
             "candidate_id": application.candidate_id,
             "application_id": application.id,
@@ -1782,6 +1908,8 @@ def schedule_application(
             raise HTTPException(409, "预约安排已变化，请刷新后再修改")
     is_new = interview is None
     if is_new:
+        if not interviewer.strip():
+            raise HTTPException(409, "首次排期请填写面试官")
         token = create_booking_token(
             {"application_id": application.id},
             SESSION_SECRET,
@@ -1821,7 +1949,7 @@ def schedule_application(
             for old_slot in interview.slots:
                 old_slot.status = InterviewSlotStatus.RELEASED
             write_audit_log(session, actor="HR", action="interview.booking_reissued", entity_type="interview", entity_id=interview.id)
-    busy = meetings.occupied_intervals(session)
+    busy = meetings.occupied_intervals(session, interview)
     # 其他候选人可能已占用旧时段；检查时段时按最新忙闲重新生成。
     for old_slot in interview.slots:
         if old_slot.status == InterviewSlotStatus.AVAILABLE:
@@ -1846,12 +1974,17 @@ def schedule_application(
         if saved_slot.status == InterviewSlotStatus.RELEASED:
             saved_slot.status = InterviewSlotStatus.AVAILABLE
     interview.status = InterviewStatus.INVITED
+    try:
+        booking_url = public_url(f"/schedule/{token}")
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(409, str(exc)) from exc
     session.commit()
     session.expire(interview, ["slots"])
     return {
         "ok": True,
         "interview_id": interview.id,
-        "booking_url": public_url(f"/schedule/{token}"),
+        "booking_url": booking_url,
         "redirect": f"/interviews?recruitment_type={application.job.recruitment_type}#interview-{interview.id}",
         "slots": [
             {
@@ -1867,9 +2000,12 @@ def schedule_application(
 @app.post("/api/interviews/{interview_id}/feedback")
 def submit_interview_feedback_api(
     interview_id: int,
-    result: str = Form("通过"),
+    result: str = Form(...),
     comment: str = Form(""),
-    next_action: str = Form("offer"),
+    next_action: str = Form(...),
+    actual_end_at: datetime | Literal[""] = Form(""),
+    actual_reason: str = Form("", max_length=300),
+    actual_confirmed: bool = Form(False),
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
@@ -1879,6 +2015,9 @@ def submit_interview_feedback_api(
             result=result,
             comment=comment,
             next_action=next_action,
+            actual_end_at=actual_end_at or None,
+            actual_reason=actual_reason,
+            actual_confirmed=actual_confirmed,
         )
         if payload.get("offer_id"):
             payload["redirect"] = f"/offers?offer_id={payload['offer_id']}"
@@ -1958,8 +2097,8 @@ def send_interview_invite_api(
         Notification.target_type == "interview", Notification.target_id == interview.id,
         Notification.channel == "email", Notification.status != NotificationStatus.MOCKED,
     )
-    booking_url = public_url(f"/schedule/{token}")
     try:
+        booking_url = public_url(f"/schedule/{token}")
         booking = interview.meeting_request or {}
         if booking.get("mode") == "onsite":
             instructions = f"面试地点：{booking['location']}。"
@@ -2039,7 +2178,7 @@ def create_offer_api(
             )
         offer = create_offer(session, application_id)
         session.commit()
-        return {"ok": True, "offer_id": offer.id, "status": offer.status.value}
+        return {"ok": True, "offer_id": offer.id, "status": offer.status.value, "redirect": f"/offers?offer_id={offer.id}"}
     except ValueError as exc:
         session.rollback()
         raise HTTPException(422, str(exc)) from exc
@@ -2137,33 +2276,53 @@ def send_offer_api(
         if not notification:
             raise ValueError("本版 Offer 已结束，未发送邮件，请刷新后核对")
         session.commit()
+        url = public_url(f"/offer/{offer.candidate_token}")
+        if notification.status == NotificationStatus.SENT and url not in notification.content:
+            raise ValueError("原邮件使用了其他访问地址，未重复发送。请撤销原链接并重新审批后补发")
         return {**notification_result(notification),
                 "offer_id": offer.id, "status": offer.status.value, "candidate_email": offer.candidate_email,
-                "offer_url": public_url(f"/offer/{offer.candidate_token}")}
+                "offer_url": url}
     except ValueError as exc:
         session.rollback()
         raise HTTPException(422, str(exc)) from exc
 
 
+@app.post("/api/offers/{offer_id}/revoke")
+def revoke_sent_offer(offer_id: int, version: int = Form(...), session: Session = Depends(get_db)):
+    try:
+        offer = lock_record(session, Offer, offer_id)
+        if (offer.status != OfferStatus.SENT or offer.application.status != ApplicationStatus.OFFER_SENT
+                or offer_expired(offer) or (offer.terms or {}).get("revision") != version):
+            raise ValueError("仅能撤销当前版本已发出且等待答复的链接，请刷新后核对")
+        revoke_offer_link(session, offer, recipient_changed=False)
+        session.commit()
+        return {"ok": True, "message": "原链接已撤销，请核对访问地址并重新提交条款审批"}
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(409, str(exc)) from exc
+
+
 @app.get("/api/offers")
-def offers_api(request: Request, session: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    offers = session.scalars(select(Offer).where(Offer.application_id.in_(
-        _application_ids(_recruitment_type(request)))).order_by(desc(Offer.created_at)).limit(200)).all()
+def offers_api(request: Request, response: Response, filters: Annotated[OfferListParams, Query()],
+               session: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    pager = _offer_page(session, _recruitment_type(request), filters)
+    response.headers["X-Total-Count"] = str(pager["total"])
+    response.headers["X-Pending-Count"] = str(pager["pending"])
     return [
         {
             "id": offer.id,
             "application_id": offer.application_id,
-            "status": offer.status.value,
+            "status": OfferStatus.EXPIRED.value if offer_expired(offer) else offer.status.value,
             "version": (offer.terms or {}).get("revision", 0),
             "candidate_name": offer.candidate_name,
             "candidate_email": offer.candidate_email,
             "job_title": offer.job_title,
             "recruitment_type": offer.application.job.recruitment_type,
-            "sent_at": offer.sent_at.isoformat() if offer.sent_at else None,
+            "sent_at": beijing_time(offer.sent_at).isoformat() if offer.sent_at else None,
             "candidate_token": offer.candidate_token,
-            "created_at": offer.created_at.isoformat(),
+            "created_at": beijing_time(offer.created_at).isoformat(),
         }
-        for offer in offers
+        for offer in pager["rows"]
     ]
 
 
@@ -2178,7 +2337,9 @@ def public_offer_page(token: str, request: Request, session: Session = Depends(g
     return templates.TemplateResponse(
         request=request,
         name="offer_public.html",
-        context={"offer": offer, "token": token, "public_status": (reply_status or offer.status).value},
+        context={"offer": offer, "token": token, "public_status": (reply_status or offer.status).value,
+                 "deadline_passed": offer_deadline_passed(offer),
+                 "hire_conflict": reply_status == OfferStatus.SENT and has_hire_conflict(session, offer.application, offer.report_time)},
     )
 
 
@@ -2221,9 +2382,10 @@ def complete_onboarding_task_api(
 
 
 @app.get("/api/onboarding")
-def onboarding_api(request: Request, session: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    tasks = session.scalars(select(OnboardingTask).where(OnboardingTask.application_id.in_(
-        _application_ids(_recruitment_type(request)))).order_by(OnboardingTask.due_at).limit(200)).all()
+def onboarding_api(request: Request, response: Response, filters: Annotated[OnboardingListParams, Query()],
+                   session: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    pager = _onboarding_page(session, _recruitment_type(request), filters)
+    response.headers["X-Total-Count"] = str(pager["total"])
     return [
         {
             "id": task.id,
@@ -2233,10 +2395,10 @@ def onboarding_api(request: Request, session: Session = Depends(get_db)) -> list
             "recruitment_type": task.offer.application.job.recruitment_type,
             "title": task.title,
             "status": task.status.value,
-            "due_at": task.due_at.isoformat() if task.due_at else None,
-            "completed_at": task.completed_at.isoformat() if task.completed_at else None,
+            "due_at": beijing_time(task.due_at).isoformat() if task.due_at else None,
+            "completed_at": beijing_time(task.completed_at).isoformat() if task.completed_at else None,
         }
-        for task in tasks
+        for task in pager["rows"]
     ]
 
 
@@ -2282,7 +2444,7 @@ def confirm_booking(
     slot_id: int = Form(...),
     session: Session = Depends(get_db),
 ):
-    # 所有预约争用同一 SQLite 写锁，再重新检查全局时段占用。
+    # 先获取 SQLite 写锁，再按面试官和地点复查时段占用。
     from sqlalchemy import update
     session.execute(update(Interview).where(Interview.id == -1).values(id=Interview.id))
     try:
@@ -2306,16 +2468,6 @@ def confirm_booking(
         raise HTTPException(409, "预约时段已过期")
     if slot.status != InterviewSlotStatus.AVAILABLE:
         raise HTTPException(409, "该时段已不可用")
-    for other in meetings.occupied_intervals(session, exclude_id=interview.id):
-        if intervals_conflict(
-            slot.start_at,
-            slot.end_at,
-            other["start_at"],
-            other["end_at"],
-            buffer_minutes=DEFAULT_BUFFER_MINUTES,
-        ):
-            raise HTTPException(409, "该时段刚被占用，请重新选择")
-
     try:
         meetings.create_real_booking(session, interview, slot)
     except MeetingError as exc:
@@ -2327,19 +2479,20 @@ def confirm_booking(
 
 
 @app.get("/api/follow-ups")
-def followups_api(request: Request, session: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    recruitment_type = _recruitment_type(request)
-    tasks = session.scalars(select(FollowUpTask).where(_followup_scope(_application_ids(recruitment_type)) if recruitment_type != "all" else True).order_by(FollowUpTask.due_at)).all()
+def followups_api(request: Request, archived: bool | None = None, session: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    tasks = session.execute(_followup_query(request, archived).order_by(FollowUpTask.due_at))
     return [
         {
             "id": task.id,
             "status": task.status.value,
+            "archived": is_archived,
+            "paused": _followup_paused(task, is_archived),
             "owner": task.owner,
             "reason": task.reason,
             "suggested_action": task.suggested_action,
-            "due_at": _value(task.due_at),
+            "due_at": beijing_time(task.due_at).isoformat() if task.due_at else None,
         }
-        for task in tasks
+        for task, is_archived in tasks
     ]
 
 
@@ -2353,9 +2506,10 @@ def resolve_followup(task_id: int, session: Session = Depends(get_db)) -> dict[s
     return {"ok": True, "id": task.id, "status": task.status.value}
 
 
-def _export_rows(session: Session, recruitment_type: str = "all") -> list[dict[str, Any]]:
+def _export_rows(session: Session, recruitment_type: str, filters: CandidateListParams) -> list[dict[str, Any]]:
+    ids, _ = _candidate_query(recruitment_type, filters)
     records = []
-    for application, evaluation, attempt, interview in session.execute(_applications_query(_application_ids(recruitment_type))):
+    for application, evaluation, attempt, interview in session.execute(_applications_query(ids)):
         row = _summary_row(application, evaluation, attempt, interview)
         records.append({
             "candidate_name": row["candidate_name"],
@@ -2364,19 +2518,19 @@ def _export_rows(session: Session, recruitment_type: str = "all") -> list[dict[s
             "status": row["status_label"],
             "total_score": row["score"],
             "owner": row["owner"],
-            "interview_time": row["interview_time"],
+            "interview_time": appointment_time(row["interview_time"]) if row["interview_time"] else None,
             "assessment": row["exam_decisions"].get("assessment", {}).get("result", "历史未记录 / 未办理"),
             "written": row["exam_decisions"].get("written", {}).get("result", "历史未记录 / 未办理"),
             "onboarding_state": (application.extra_data or {}).get("onboarding", {}).get("state", ""),
             "actual_date": (application.extra_data or {}).get("onboarding", {}).get("actual_date", ""),
-            "updated_at": row["updated_at"],
+            "updated_at": beijing_time(row["updated_at"]),
         })
     return records
 
 
 @app.get("/api/exports/recruitment.xlsx")
-def export_xlsx_api(request: Request, session: Session = Depends(get_db)) -> Response:
-    rows = _export_rows(session, _recruitment_type(request))
+def export_xlsx_api(request: Request, filters: Annotated[ExportParams, Query()], session: Session = Depends(get_db)) -> Response:
+    rows = _export_rows(session, _recruitment_type(request), filters)
     content = export_recruitment_xlsx(rows)
     record_export_run(
         session,
@@ -2395,8 +2549,8 @@ def export_xlsx_api(request: Request, session: Session = Depends(get_db)) -> Res
 
 
 @app.get("/api/exports/recruitment.csv")
-def export_csv_api(request: Request, session: Session = Depends(get_db)) -> Response:
-    rows = _export_rows(session, _recruitment_type(request))
+def export_csv_api(request: Request, filters: Annotated[ExportParams, Query()], session: Session = Depends(get_db)) -> Response:
+    rows = _export_rows(session, _recruitment_type(request), filters)
     content = export_recruitment_csv(rows)
     record_export_run(
         session,
@@ -2436,7 +2590,7 @@ def audit_api(session: Session = Depends(get_db)) -> list[dict[str, Any]]:
             "entity_type": log.entity_type,
             "entity_id": log.entity_id,
             "details": log.details,
-            "created_at": log.created_at.isoformat(),
+            "created_at": beijing_time(log.created_at).isoformat(),
         }
         for log in logs
     ]
@@ -2627,7 +2781,6 @@ def return_offer_api(offer_id: int, version: int = Form(...), reason: str = Form
 
 @app.post("/api/applications/{application_id}/onboarding")
 async def onboarding_registration_api(application_id: int, request: Request, session: Session = Depends(get_db)):
-    from app.services.onboarding import update_onboarding
     try:
         form = dict(await request.form())
         application = update_onboarding(session, application_id, action=form.pop("action"), version=int(form.pop("version")), values=form)
@@ -2665,8 +2818,16 @@ def retry_internal_notification(notification_id: int, session: Session = Depends
         retry_id = (previous.provider_response or {}).get("retry_id")
         if retry_id:
             return notification_result(session.get(Notification, retry_id))
-        notification = notify_internal(session, title=previous.subject or "内部提醒", content=previous.content,
+        template, content = previous.template, previous.content
+        if previous.target_type == "offer":
+            template, content = retry_offer_message(session, previous)
+        elif previous.target_type == "follow_up":
+            task = session.get(FollowUpTask, previous.target_id)
+            if not can_retry_followup(session, task):
+                raise ValueError("该跟进事项已关闭或已不在提醒期内，无需重发提醒")
+        notification = notify_internal(session, title=previous.subject or "内部提醒", content=content,
                                        target_type=previous.target_type, target_id=previous.target_id)
+        notification.template = template
         previous.provider_response = {**(previous.provider_response or {}), "retry_id": notification.id}
         notification.provider_response = {**(notification.provider_response or {}), "retry_of": previous.id}
         write_audit_log(session, actor="HR", action="notification.retried", entity_type="notification", entity_id=notification.id,

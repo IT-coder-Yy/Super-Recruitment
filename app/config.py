@@ -3,7 +3,10 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+from ipaddress import ip_address
 from pathlib import Path
+from socket import inet_aton
+from urllib.parse import urlsplit
 
 from dotenv import dotenv_values, load_dotenv, set_key
 
@@ -69,12 +72,25 @@ def session_secret() -> str:
     return key
 
 
+def local_link(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").rstrip(".")
+    try:
+        # 浏览器也会把 127.1 等缩写识别为本机地址。
+        address = ip_address(host if ":" in host else inet_aton(host))
+    except (ValueError, OSError):
+        return host == "localhost" or host.endswith(".localhost")
+    address = getattr(address, "ipv4_mapped", None) or address
+    return address.is_loopback or address.is_unspecified
+
+
 def public_url(path: str) -> str:
-    from urllib.parse import urlsplit
-    base = get_setting("APP_PUBLIC_BASE_URL") or "http://127.0.0.1:8000"
+    base = get_setting("APP_PUBLIC_BASE_URL").strip() or "http://127.0.0.1:8000"
     parsed = urlsplit(base)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+    if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.port == 0
+            or parsed.username is not None or parsed.query or parsed.fragment or re.search(r"[\s\\]", base)):
         raise ValueError("APP_PUBLIC_BASE_URL 必须是完整的 http(s) 地址")
+    if get_setting("APP_ENV", "production").strip().lower() == "production" and local_link(base):
+        raise ValueError("请先将 APP_PUBLIC_BASE_URL 配置为候选人可访问的地址，生产环境不能使用本机地址")
     return base.rstrip("/") + "/" + path.lstrip("/")
 
 

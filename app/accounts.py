@@ -9,13 +9,14 @@ from app.config import ensure_runtime_dirs, reload_env
 ensure_runtime_dirs()
 reload_env()
 
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import case, delete, insert, select, update
 from sqlalchemy.orm import load_only
 from app.db import Base, SessionLocal, engine, init_db
 from app.migrations import backup_database
-from app.models import AuditLog, LoginSession, Notification, NotificationStatus, User
-from app.ownership import account_scope
+from app.models import Application, AuditLog, FollowUpTask, Job, LoginSession, Notification, NotificationStatus, OnboardingTask, User
+from app.ownership import account_scope, session_account
 from app.services.auth import hash_password, normalize_username
+from app.services.handover import transfer_conflicts, transfer_jobs, transfer_scope
 
 
 def create_account(session, username: str, password: str, *, admin=False, approve_offers=False) -> User:
@@ -47,13 +48,24 @@ def reset_password(session, username: str, password: str) -> None:
 
 
 def assign_data(session, target: User, *, source: User | None = None,
-                confirmed_mail_ids: list[int] | None = None) -> dict[str, int]:
-    """不合并跨账号重名记录；唯一约束冲突时整个交接事务回滚。"""
+                confirmed_mail_ids: list[int] | None = None, skip_conflicts: bool = False,
+                links: dict[int, int] | None = None) -> dict[str, int]:
+    """默认整户交接，冲突时回滚。部分交接只关联操作者明确核对的档案。"""
+    if session_account(session) is not None:
+        raise ValueError("账号交接仅可通过本机维护命令执行")
     if source and source.id == target.id:
         raise ValueError("来源与接收账号不能相同")
+    scope = None
+    if skip_conflicts or links is not None:
+        if not source or confirmed_mail_ids:
+            raise ValueError("仅账号间交接可以按投递处理")
+        scope = transfer_scope(session, source, target, skip_conflicts=skip_conflicts, links=links or {})
+    elif source and not confirmed_mail_ids:
+        transfer_jobs(session, source, target)
     confirmed_mail_ids = sorted(set(confirmed_mail_ids or []))
     mails = [] if confirmed_mail_ids else session.execute(select(Notification.id, Notification.provider_response).where(
         Notification.owner_user_id == (source.id if source else None), Notification.channel == "email",
+        scope[Notification.__table__] if scope is not None else True,
     )).all()
     for notification_id in confirmed_mail_ids:
         mail = session.get(Notification, notification_id)
@@ -66,7 +78,17 @@ def assign_data(session, target: User, *, source: User | None = None,
         if confirmed_mail_ids or "owner_user_id" not in table.c:
             continue
         condition = table.c.owner_user_id == source.id if source else table.c.owner_user_id.is_(None)
+        if scope is not None:
+            if table not in scope:
+                continue
+            condition &= scope[table]
         values = {"owner_user_id": target.id}
+        if table is Application.__table__:
+            values["owner"] = target.username
+        elif table in (FollowUpTask.__table__, OnboardingTask.__table__):
+            values["owner"] = case((table.c.status == "open", target.username), else_=table.c.owner)
+        elif source and table is Job.__table__:
+            values["owner"] = case((table.c.owner == source.username, target.username), else_=table.c.owner)
         if not source and table is AuditLog.__table__:
             values["purged_at"] = None
         if "updated_at" in table.c:
@@ -75,6 +97,7 @@ def assign_data(session, target: User, *, source: User | None = None,
         counts[table.name] = result.rowcount
     audit = AuditLog(owner_user_id=target.id, actor="本机账号管理", action="account.data_transferred" if source else "account.legacy_assigned",
                          entity_type="user", entity_id=target.id,
+                         details={"skip_conflicts": skip_conflicts, "links": links} if scope is not None else None,
                          after_data={"source_user_id": source.id if source else None, "counts": counts,
                                      "confirmed_notification_ids": confirmed_mail_ids})
     session.add(audit)
@@ -117,10 +140,15 @@ def main() -> None:
     transfer = commands.add_parser("transfer", help="将一个账号的全部招聘数据交接给另一账号")
     transfer.add_argument("source_username")
     transfer.add_argument("username")
+    mode = transfer.add_mutually_exclusive_group()
+    mode.add_argument("--preview", action="store_true", help="仅列出同名同手机的来源和接收档案编号")
+    mode.add_argument("--skip-conflicts", action="store_true", help="只移交无冲突投递，冲突档案留在原账号")
+    mode.add_argument("--link", type=int, nargs=2, action="append", metavar=("来源档案", "接收档案"),
+                      help="仅关联已逐一核实的档案，沿用接收方资料；可重复，未选档案留在原账号")
     args = parser.parse_args()
     password = _password() if args.command in {"create", "reset-password"} else None
     backup = None
-    if args.command != "logout-all":
+    if args.command != "logout-all" and not (args.command == "transfer" and args.preview):
         backup = backup_database(engine)
         init_db()
     counts = None
@@ -136,14 +164,25 @@ def main() -> None:
             user = session.scalar(query)
             if user is None:
                 raise ValueError("指定账号不存在")
-            if args.command in {"assign-legacy", "transfer"}:
-                source = None
-                if args.command == "transfer":
-                    source = session.scalar(select(User).where(User.normalized_username == normalize_username(args.source_username)))
-                    if source is None:
-                        raise ValueError("来源账号不存在")
-                counts = assign_data(session, user, source=source,
-                                     confirmed_mail_ids=args.confirm_assigned_mail if args.command == "assign-legacy" else None)
+            if args.command == "assign-legacy":
+                counts = assign_data(session, user, confirmed_mail_ids=args.confirm_assigned_mail)
+            elif args.command == "transfer":
+                source = session.scalar(select(User).where(User.normalized_username == normalize_username(args.source_username)))
+                if source is None:
+                    raise ValueError("来源账号不存在")
+                if args.preview or not (args.skip_conflicts or args.link):
+                    conflicts = transfer_conflicts(session, source, user)
+                    print(f"同名同手机的档案共 {len(conflicts)} 对（来源 → 接收）")
+                    for old, new in conflicts:
+                        print(f"#{old} → #{new}")
+                    if args.preview:
+                        return
+                    if conflicts:
+                        parser.error("未交接。可先用 --skip-conflicts 移交无冲突投递，核实同一人后用 --link 来源档案 接收档案")
+                links = dict(args.link) if args.link else None
+                if links and len(links) != len(args.link):
+                    parser.error("同一来源档案不能重复关联")
+                counts = assign_data(session, user, source=source, skip_conflicts=args.skip_conflicts, links=links)
             elif args.command == "logout-all":
                 session.execute(delete(LoginSession).where(LoginSession.user_id == user.id))
                 session.execute(insert(AuditLog).values(owner_user_id=user.id, actor="本机账号管理",

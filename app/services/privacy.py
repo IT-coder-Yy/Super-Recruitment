@@ -1,5 +1,5 @@
 """按本账号的业务关联清除个人资料，保留不含快照的审计事件。"""
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from sqlalchemy import and_, delete, func, or_, select, union_all, update
@@ -11,6 +11,7 @@ from app.models import (AuditLog, Candidate, CandidateSource, Evaluation, ExamDi
                         ImportFile, ImportTask, ImportTaskStatus, InterviewSlot, Notification, NotificationStatus,
                         OnboardingTask, PendingPurgeAudit, PendingPurgeFile, PendingUploadRemoval, sqlite_timestamp, utc_now)
 from app.services import imports
+from app.services.candidates import normalize_name, normalize_phone
 from app.services.workflow import write_audit_log
 
 
@@ -18,9 +19,23 @@ def _identities(records, *kinds):
     return [(kind, record.id, record.created_at) for record in records for kind in kinds]
 
 
+def linked_candidate_targets(session, candidate_ids):
+    """已确认关联的旧主档仍保留原始审计编号。"""
+    links = select(AuditLog.after_data).where(AuditLog.action == "candidate.linked",
+        AuditLog.entity_type == "candidate", AuditLog.entity_id.in_(candidate_ids))
+    return [("candidate", key, datetime.fromisoformat(born)) for data in session.scalars(links) if data
+            for key, born in data["origins"]]
+
+
 def _import_events(task):
     return select(AuditLog).where(AuditLog.owner_user_id == task.owner_user_id, AuditLog.entity_type == "import_task",
                                   AuditLog.entity_id == task.id, AuditLog.created_at >= sqlite_timestamp(task.created_at))
+
+
+def latest_import_confirmation(session, task):
+    last = session.scalar(_import_events(task).where(AuditLog.action.in_(["import_task.created", "import_task.confirmed"]))
+                          .order_by(AuditLog.id.desc()).limit(1))
+    return last if last and last.action == "import_task.confirmed" else None
 
 
 def _import_creation_id(task):
@@ -142,9 +157,8 @@ def _candidate_imports(session, candidate, app_ids):
             source_time = sources[task.id]
             if task.created_at > source_time:
                 continue
-            last = session.scalar(_import_events(task).where(AuditLog.action.in_(["import_task.created", "import_task.confirmed"]))
-                                  .order_by(AuditLog.id.desc()).limit(1))
-            link = (last.after_data or {}) if last and last.action == "import_task.confirmed" else {}
+            last = latest_import_confirmation(session, task)
+            link = (last.after_data or {}) if last else {}
             if link.get("candidate_id") is not None and link["candidate_id"] != candidate.id:
                 continue
             if task.created_at == source_time and not (last and last.created_at >= source_time
@@ -178,6 +192,8 @@ def _current_targets(session, candidate_id, targets):
     previous = starts.get(("candidate.deleted", candidate_id), 0)
     if previous > birth:
         raise ValueError(f"候选人 #{candidate_id} 的创建记录不完整，请先核对删除审计 #{previous}")
+    # 手工关联前，原账号的投递和审批可能早于接收方建档。
+    birth = min(starts.get(("candidate.created", key), 0) for name, key, _ in targets if name == "candidate")
     return [(name, number, born, max(birth, starts.get((name + ".created", number), 0)))
             for name, number, born in targets]
 
@@ -209,6 +225,7 @@ def purge_candidate(session: Session, candidate: Candidate) -> set[str]:
     ):
         targets.extend(_identities(session.execute(select(model.id, model.created_at).where(condition)), *kinds))
     cleared_at = utc_now()
+    targets.extend(linked_candidate_targets(session, [candidate.id]))
     cleared = _clear_history(session, import_targets + _current_targets(session, candidate.id, targets), cleared_at)
     filenames = _remove_import_tasks(session, tasks)
     _record_purge(session, "candidate.deleted", "candidate", candidate.id, cleared_at, filenames, cleared)
@@ -245,18 +262,48 @@ def queue_upload_removals(session, files):
     return filenames
 
 
+def rejected_copies(session: Session, candidate: Candidate) -> list[int]:
+    """仅提示可能的副本，不把独立导入纳入候选人清除范围。"""
+    original = aliased(ImportFile)
+    unparsed = (ImportFile.raw_text_hash.is_(None) & (ImportFile.original_filename == original.original_filename)
+                & (ImportFile.size_bytes == original.size_bytes))
+    matched = select(1).select_from(original).join(original.task).where(
+        ImportTask.confirmed_application_id.in_([a.id for a in candidate.applications]),
+        (original.raw_text_hash == ImportFile.raw_text_hash) | unparsed).correlate(ImportFile).exists()
+    known = matched | (ImportTask.duplicate_json["candidate_id"].as_integer() == candidate.id)
+    # 更早废弃的版本还没有档案编号，只取预览中的姓名和手机核对。
+    fields = ImportTask.preview_json["candidate"]
+    rows = select(ImportTask.id, known, fields["name"].as_string(), fields["phone"].as_string()).join(
+        ImportTask.files).where(ImportTask.status == ImportTaskStatus.REJECTED,
+                                ImportTask.confirmed_application_id.is_(None))
+    return sorted({key for key, linked, name, phone in session.execute(rows)
+                   if linked or (candidate.normalized_name and candidate.normalized_phone
+                                 and normalize_name(name) == candidate.normalized_name
+                                 and normalize_phone(phone) == normalize_phone(candidate.normalized_phone))})
+
+
 def purge_orphan_import(session: Session, task: ImportTask) -> set[str]:
     """通过确认与删除事件界定旧投递的生命周期，在清除快照前提取关联编号。"""
     live_source = select(CandidateSource.id).where(CandidateSource.platform == "file",
         CandidateSource.created_at >= sqlite_timestamp(task.created_at),
         CandidateSource.raw_payload["import_task_id"].as_integer() == task.id)
-    if task.status != ImportTaskStatus.CONFIRMED or task.confirmed_application_id or session.scalar(live_source.limit(1)):
-        raise ValueError("只有候选人已删除的遗留导入可在这里清除")
+    if (task.status not in {ImportTaskStatus.CONFIRMED, ImportTaskStatus.REJECTED}
+            or task.confirmed_application_id or session.scalar(live_source.limit(1))):
+        raise ValueError("仅可单独清除已废弃的任务或候选人已删除的遗留导入")
     birth_id = session.scalar(_import_creation_id(task))
     if birth_id is None:
         raise ValueError(f"缺少导入 #{task.id} 的创建记录，已保留遗留导入")
     events = _import_events(task).where(AuditLog.id > birth_id, AuditLog.action == "import_task.confirmed")
     confirmed = session.scalar(events.order_by(AuditLog.id.desc()).limit(1))
+    if task.status == ImportTaskStatus.REJECTED:
+        if confirmed:
+            raise ValueError("该任务曾确认入库，请先核对关联档案")
+        cleared_at = utc_now()
+        cleared = _clear_history(session, [("import_task", task.id, task.created_at, birth_id)], cleared_at)
+        filenames = _remove_import_tasks(session, [task])
+        _record_purge(session, "import_task.purged", "import_task", task.id, cleared_at, filenames, cleared)
+        session.commit()
+        return filenames
     link = (confirmed.after_data or {}) if confirmed else {}
     cid, aid = link.get("candidate_id"), link.get("application_id")
     if type(cid) is not int or type(aid) is not int:

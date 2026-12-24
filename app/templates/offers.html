@@ -11,9 +11,20 @@
 {% endmacro %}
 {% block content %}
 {% set self_review = current_user.can_approve_offers and not current_user.offer_approver_id %}
-{% if team_offers %}
+{% set offer_labels = {'draft':'草稿','pending_approval':'待审批','approved':'已审批','sent':'已发送','accepted':'已接受','declined':'已拒绝','expired':'已过期'} %}
+{% set filters = pager.params %}
+<form method="get" class="toolbar workflow-toolbar" aria-label="筛选 Offer">
+  <input type="hidden" name="recruitment_type" value="{{ recruitment_type }}">
+  <input type="hidden" name="limit" value="{{ filters.limit }}">
+  <div class="search-field"><svg class="icon search-icon" aria-hidden="true"><use href="/static/icons.svg#search"/></svg><input class="input" type="search" name="q" value="{{ filters.q }}" aria-label="搜索 Offer" placeholder="搜索候选人或岗位"></div>
+  <label>经办账号<input class="input" type="search" name="owner" value="{{ filters.owner }}"></label>
+  <label>创建日期（北京）<input class="input" type="date" name="created_on" value="{{ filters.created_on }}"></label>
+  <select class="select" name="status" aria-label="Offer 状态"><option value="">全部状态</option>{% for key,label in offer_labels.items() %}<option value="{{ key }}" {% if filters.status == key %}selected{% endif %}>{{ label }}</option>{% endfor %}</select>
+  <button class="button button-primary">筛选</button><a class="button" href="/offers?recruitment_type={{ recruitment_type }}">重置</a>
+</form>
+{% if team and (team.total or filters.team_page > 1) %}
 <section class="work-surface">
-  <header class="surface-header"><h2 class="surface-title">团队待审批 <span class="count-badge">{{ team_offers|length }}</span></h2></header>
+  <header class="surface-header"><h2 class="surface-title">团队待审批 <span class="count-badge">{{ team.total }}</span></h2></header>
   <div class="surface-body stack-sm">
     {% for item in team_offers %}
     <details class="workflow-inline-details">
@@ -33,18 +44,18 @@
       </div>
     </details>
     {% endfor %}
+    {% with pager=team, page_key='team_page', page_label='团队待审批' %}{% include "_candidate_pager.html" %}{% endwith %}
   </div>
 </section>
 {% endif %}
 {% set selected_status = selected_offer and ('expired' if selected_offer.id in expired_offer_ids else selected_offer.status.value) %}
 {% set link_issued = selected_status == 'approved' and offer_detail.reply_url %}
-{% set offer_labels = {'draft':'草稿','pending_approval':'待审批','approved':'已审批','sent':'已发送','accepted':'已接受','declined':'已拒绝','expired':'已过期'} %}
 <div class="workflow-page offer-layout">
   <section class="work-surface">
     <header class="surface-header">
-      <div><h2 class="surface-title">Offer 队列 <span class="count-badge">{{ offers|length }}</span></h2><p class="card-subtitle">选择记录，在右侧查看条款与处理进度。</p></div>
+      <div><h2 class="surface-title">Offer 队列 <span class="count-badge">{{ pager.total }}</span></h2><p class="card-subtitle">选择记录，在右侧查看条款与处理进度。</p></div>
+      <a class="button button-sm" href="{{ request.url.remove_query_params(['offer_id', 'page', 'team_page']).include_query_params(status='pending_approval') }}">本人经办待审批 {{ pager.pending }}</a>
     </header>
-    <div class="toolbar workflow-toolbar"><div class="search-field"><svg class="icon search-icon" aria-hidden="true"><use href="/static/icons.svg#search"/></svg><input class="input" aria-label="搜索 Offer" placeholder="搜索候选人或岗位" data-filter-table="#offerTable"></div></div>
     <div class="table-wrap">
       <table class="data-table" id="offerTable">
         <thead><tr><th>候选人 / 岗位</th><th>状态</th><th class="action-cell">操作</th></tr></thead>
@@ -52,11 +63,11 @@
           {% for offer in offers %}
           {% set status = 'expired' if offer.id in expired_offer_ids else offer.status.value %}
           <tr {% if selected_offer and offer.id == selected_offer.id %}class="is-selected"{% endif %}>
-            <td class="workflow-description"><a href="/offers?offer_id={{ offer.id }}&recruitment_type={{ offer.application.job.recruitment_type }}" {% if selected_offer and offer.id == selected_offer.id %}aria-current="true"{% endif %}>{{ offer.candidate_name }}</a><small>{{ offer.job_title }} · {{ recruitment_types[offer.application.job.recruitment_type] }}</small><small>{{ offer.candidate_email or '邮箱缺失' }}</small></td>
+            <td class="workflow-description"><a href="{{ request.url.include_query_params(offer_id=offer.id) }}" {% if selected_offer and offer.id == selected_offer.id %}aria-current="true"{% endif %}>{{ offer.candidate_name }}</a><small>{{ offer.job_title }} · {{ recruitment_types[offer.application.job.recruitment_type] }}</small><small>{{ offer.candidate_email or '邮箱缺失' }}</small></td>
             <td><span class="status {% if status in ['accepted','approved','sent'] %}status-success{% elif status in ['declined','expired'] %}status-danger{% else %}status-warning{% endif %}">{{ '链接已签发' if link_issued and selected_offer.id == offer.id else offer_labels.get(status, status) }}</span></td>
             <td class="action-cell">
               <div class="button-row">
-                <a class="button button-sm" href="/offers?offer_id={{ offer.id }}&recruitment_type={{ offer.application.job.recruitment_type }}">查看</a>
+                <a class="button button-sm" href="{{ request.url.include_query_params(offer_id=offer.id) }}">查看</a>
                 {% if self_review and status == 'pending_approval' %}
                 <form method="post" action="/api/offers/{{ offer.id }}/approve"><input type="hidden" name="version" value="{{ (offer.terms or {}).get('revision',0) }}"><button class="button button-sm" type="submit">审批通过</button></form>
                 {% endif %}
@@ -73,6 +84,7 @@
         </tbody>
       </table>
     </div>
+    {% with page_label='Offer' %}{% include "_candidate_pager.html" %}{% endwith %}
   </section>
 
   <aside class="work-surface">
@@ -90,7 +102,16 @@
 
       <section class="tab-panel is-active" data-tab-panel="terms">
         {% set candidate = selected_offer.application.candidate %}
-        {% if selected_offer.status.value in ['draft','pending_approval','approved'] or (selected_offer.status.value == 'sent' and not selected_offer.recipient_matches) %}
+        {% if offer_detail.expired_delivery %}
+        <p class="notice notice-warning">原链接已过期，候选人无法查看条款或答复。</p>
+        {% if offer_detail.replacement_id %}
+        <a class="button" href="/offers?offer_id={{ offer_detail.replacement_id }}">查看最新 Offer</a>
+        {% elif selected_offer.application.status.value in ['offer_sent','offer_pending'] %}
+        <form method="post" action="/api/applications/{{ selected_offer.application_id }}/offer">
+          <button class="button button-primary" type="submit" data-confirm="保留原件并创建新草稿？新版须重新审批后才能发放。">创建新版并重新审批</button>
+        </form>
+        {% endif %}
+        {% elif selected_offer.status.value in ['draft','pending_approval','approved'] or (selected_offer.status.value == 'sent' and not selected_offer.recipient_matches) %}
         {% if not selected_offer.recipient_matches %}
         <p class="notice notice-warning">收件人已从 {{ selected_offer.candidate_name }}（{{ selected_offer.candidate_email }}）变更为 {{ candidate.name }}（{{ candidate.email }}）。原链接已失效，请核对后重新提交审批。</p>
         {% endif %}
@@ -127,6 +148,12 @@
         {% if offer_detail.pending_terms %}<p class="notice notice-warning">缺失条款：{{ offer_detail.pending_terms|join("、") }}</p>{% endif %}
         <div class="button-row">
           <form method="post" action="/api/offers/{{ selected_offer.id }}/generate-draft"><button class="button" type="submit">生成邮件草稿 / 审批摘要</button></form>
+          {% if selected_status == 'sent' and selected_offer.application.status.value == 'offer_sent' %}
+          <form method="post" action="/api/offers/{{ selected_offer.id }}/revoke">
+            <input type="hidden" name="version" value="{{ selected_offer.terms.revision }}">
+            <button class="button" type="submit" data-confirm="邮件中的访问地址有误？撤销后旧链接立即失效，须核对地址并重新审批才能补发。">撤销链接并退回草稿</button>
+          </form>
+          {% endif %}
           {% if self_review and selected_status == 'pending_approval' %}<form method="post" action="/api/offers/{{ selected_offer.id }}/approve"><input type="hidden" name="version" value="{{ (selected_offer.terms or {}).get('revision',0) }}"><button class="button" type="submit">审批通过</button></form>{% endif %}
           {% if selected_status == 'approved' %}
           {{ send_form(selected_offer, '邮件发送 Offer') }}
@@ -158,7 +185,7 @@
           <button class="button" type="submit" data-confirm="{{ '撤销本次线下签署记录？' if signed else '已核对线下签署的录用通知，确认登记？' }}">{{ '撤销签署登记' if signed else '登记已线下签署' }}</button>
         </form>
         {% endif %}
-        <a class="button button-primary" href="/onboarding?recruitment_type={{ selected_offer.application.job.recruitment_type }}#onboarding-{{ selected_offer.application_id }}">办理入职</a>
+        <a class="button button-primary" href="/onboarding?recruitment_type={{ selected_offer.application.job.recruitment_type }}&amp;application_id={{ selected_offer.application_id }}#onboarding-{{ selected_offer.application_id }}">办理入职</a>
         {% endif %}
       </section>
 
@@ -174,16 +201,16 @@
       <section class="tab-panel" data-tab-panel="delivery">
         <div class="stack-sm">
           <h3 class="section-title">审批记录</h3>
-          <div class="activity-list">{% for approval in selected_offer.approvals %}<div class="activity-item"><span class="activity-dot"></span><span>{{ approval.approver or '待指定审批人' }} · {{ approval.status.value }}{% if approval.snapshot and approval.snapshot.terms %} · 第 {{ approval.snapshot.terms.revision }} 版{% endif %}{% if approval.decision_reason %}<br>{{ approval.decision_reason }}{% endif %}</span><time class="activity-time">{{ approval.decided_at or approval.created_at }}</time></div>{% else %}<p class="muted">暂无审批记录</p>{% endfor %}</div>
+          <div class="activity-list">{% for approval in selected_offer.approvals %}<div class="activity-item"><span class="activity-dot"></span><span>{{ approval.approver or '待指定审批人' }} · {{ approval.status.value }}{% if approval.snapshot and approval.snapshot.terms %} · 第 {{ approval.snapshot.terms.revision }} 版{% endif %}{% if approval.decision_reason %}<br>{{ approval.decision_reason }}{% endif %}</span><time class="activity-time">{{ (approval.decided_at or approval.created_at)|beijing_label }}</time></div>{% else %}<p class="muted">暂无审批记录</p>{% endfor %}</div>
           <h3 class="section-title">发放记录</h3>
-          <div class="activity-list">{% for item in offer_detail.notifications %}<div class="activity-item"><span class="activity-dot"></span><span>{{ item.channel }} · {{ item.status.value }}<br>{{ item.subject or item.content }}</span><time class="activity-time">{{ item.created_at }}</time></div>{% else %}<p class="muted">尚未发放</p>{% endfor %}</div>
+          <div class="activity-list">{% for item in offer_detail.notifications %}<div class="activity-item"><span class="activity-dot"></span><span>{{ item.channel }} · {{ item.status.value }}<br>{{ item.subject or item.content }}</span><time class="activity-time">{{ item.created_at|beijing_label }}</time></div>{% else %}<p class="muted">尚未发放</p>{% endfor %}</div>
           <h3 class="section-title">候选人回复</h3>
           <p>{{ '链接已签发' if link_issued else offer_labels.get(selected_status, selected_status) }}{% if selected_offer.response_note %} · {{ selected_offer.response_note }}{% endif %}</p>
         </div>
       </section>
 
       <section class="tab-panel" data-tab-panel="audit">
-        <div class="activity-list">{% for log in offer_detail.audits %}<div class="activity-item"><span class="activity-dot"></span><span>{{ log.actor }} · {{ log.action }}</span><time class="activity-time">{{ log.created_at }}</time></div>{% else %}<p class="muted">暂无审计记录</p>{% endfor %}</div>
+        <div class="activity-list">{% for log in offer_detail.audits %}<div class="activity-item"><span class="activity-dot"></span><span>{{ log.actor }} · {{ log.action }}</span><time class="activity-time">{{ log.created_at|beijing_label }}</time></div>{% else %}<p class="muted">暂无审计记录</p>{% endfor %}</div>
       </section>
       {% else %}
       <div class="empty-state"><h3>选择一个 Offer</h3><p>创建 Offer 后，这里会显示条款、审批、发放记录和候选人回复。</p></div>

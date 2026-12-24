@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import os
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 from sqlalchemy import Engine, create_engine, event
@@ -19,6 +21,14 @@ class Base(DeclarativeBase):
     pass
 
 
+def _calendar_year(value):
+    # 旧记录可能是 ISO 周日期，周所属的年份与实际公历年份并不总是一致。
+    try:
+        return datetime.fromisoformat(value).year
+    except (TypeError, ValueError):
+        return None
+
+
 def create_db_engine(database_url: str = DATABASE_URL) -> Engine:
     kwargs: dict[str, object] = {}
     if database_url.startswith("sqlite"):
@@ -31,7 +41,15 @@ def create_db_engine(database_url: str = DATABASE_URL) -> Engine:
     if database_url.startswith("sqlite"):
 
         @event.listens_for(db_engine, "connect")
-        def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
+        def _configure_sqlite(dbapi_connection, _connection_record) -> None:
+            from app.services.candidates import normalize_phone
+
+            # 旧档案可能含其他字形的十进制数字。比较时统一，保留原记录供人工核对。
+            dbapi_connection.create_function("normalize_phone", 1, normalize_phone, deterministic=True)
+            dbapi_connection.create_function("calendar_year", 1, _calendar_year, deterministic=True)
+            # 在库内核对签发指纹，跨账号判断录用冲突只需返回是否存在。
+            dbapi_connection.create_function("sha256_hex", 1, lambda s: hashlib.sha256(s.encode()).hexdigest() if s else None,
+                                             deterministic=True)
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.close()

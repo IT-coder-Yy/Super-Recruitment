@@ -146,7 +146,9 @@ docker compose up
 | **公开地址** | `APP_PUBLIC_BASE_URL` | 默认仅限本机。跨设备使用时填候选人可访问的 HTTPS 地址。 |
 | **存储与会话** | `DATABASE_URL`、`APP_SECRET_KEY` | 默认使用 SQLite。会话密钥至少 32 个字符，需随机生成。 |
 
-对外部署请设置 `APP_ENV=production` 并启用 HTTPS。更换公开地址时，请同步修改 `data/runtime.env` 并重启。
+生产部署请设置 `APP_ENV=production`。默认启动脚本只监听本机，可由同机反向代理提供内网 HTTPS 管理入口。候选人入口使用 `APP_PUBLIC_BASE_URL` 指定的 HTTPS 域名，只需转发 `/schedule/`、`/offer/` 和 `/static/`。更换公开地址时，同步修改 `data/runtime.env` 并重启。上线前用另一台内网设备登录后台，再从候选人使用的网络打开测试预约和答复链接。
+
+已发邮件中的访问地址有误时，先在 Offer 详情选择 **撤销链接并退回草稿**。修正配置后重新提交审批并发放。链接已过期时选择 **创建新版并重新审批**，原件保留，旧链接不再展示条款。
 
 ## 项目结构
 

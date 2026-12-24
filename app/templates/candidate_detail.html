@@ -9,13 +9,15 @@
 <div class="workflow-page detail-layout">
   <div class="stack">
     {% if exam_receipt %}<p class="notice" role="status">{{ exam_receipt }}</p>{% endif %}
+    {% if other_owner_notice %}<p class="notice notice-warning" role="status">{{ other_owner_notice }}可以继续投递。</p>{% endif %}
     <section class="work-surface">
       <div class="surface-body profile-hero">
         <span class="profile-avatar">{{ (candidate.name or '待')[:1] }}</span>
         <div class="profile-main">
           <div class="profile-title">
             <h2>{{ candidate.name or '待补充姓名' }}</h2>
-            <span class="status {% if candidate.dedup_status.value == 'needs_review' %}status-warning{% else %}status-success{% endif %}">{{ '待确认重复信息' if candidate.dedup_status.value == 'needs_review' else '查重已确认' }}</span>
+            {% set needs_review = candidate.dedup_status.value == 'needs_review' or other_owner_notice %}
+            <span class="status {{ 'status-warning' if needs_review else 'status-success' }}">{{ '待确认重复信息' if needs_review else '查重已确认' }}</span>
           </div>
           <div class="profile-meta">
             <span>电话：{{ candidate.phone or '未提供' }}</span>
@@ -149,7 +151,7 @@
 
         <section class="tab-panel" data-tab-panel="evaluation">
           {% for e in evaluation_history if current and e.application_id == current.id %}
-          <details class="technical-details"><summary>评估 #{{ e.id }} · {{ e.model }} · 规则 {{ e.evaluation_version }} · {{ e.total_score }} 分 · {{ '已过期' if e.is_stale else '已保存' }} · {{ e.created_at }}</summary><p>{{ e.reason }}</p><pre>{{ e.input_snapshot|default({'说明':'历史输入版本未记录'},true)|tojson(indent=2) }}</pre></details>
+          <details class="technical-details"><summary>评估 #{{ e.id }} · {{ e.model }} · 规则 {{ e.evaluation_version }} · {{ e.total_score }} 分 · {{ '已过期' if e.is_stale else '已保存' }} · {{ e.created_at|beijing_label }}</summary><p>{{ e.reason }}</p><pre>{{ e.input_snapshot|default({'说明':'历史输入版本未记录'},true)|tojson(indent=2) }}</pre></details>
           {% endfor %}
           {% if current and current.dimensions %}
           <div class="stack">
@@ -200,7 +202,7 @@
         <section class="tab-panel" data-tab-panel="interview">
           <div class="info-grid">
             <div class="info-item"><span>面试时间（北京）</span><strong>{{ (current.interview_time|appointment_time).strftime('%Y-%m-%d %H:%M') if current and current.interview_time else '未确认' }}</strong></div>
-            <div class="info-item"><span>面试方式</span><strong>{% if current and current.meeting_status == "mock_created" %}历史模拟会议{% elif current and current.meeting_url %}<a href="{{ current.meeting_url }}">打开腾讯会议</a>{% elif current and current.meeting_status == 'onsite_confirmed' %}线下面试已确认{% elif current and current.meeting_status == 'onsite_cancelled' %}线下面试已取消{% else %}待确认{% endif %}</strong></div>
+            <div class="info-item"><span>面试方式</span><strong>{% if current and current.meeting_status == "mock_created" %}历史模拟会议{% elif current and current.meeting_status == 'real_closed' %}腾讯会议已结案{% elif current and current.meeting_url %}<a href="{{ current.meeting_url }}">打开腾讯会议</a>{% elif current and current.meeting_notice %}{{ current.meeting_notice }}{% elif current and current.meeting_status == 'onsite_confirmed' %}线下面试已确认{% elif current and current.meeting_status == 'onsite_cancelled' %}线下面试已取消{% else %}待确认{% endif %}</strong></div>
             <div class="info-item"><span>面试安排</span><strong><a href="/interviews?recruitment_type={{ current.recruitment_type if current else recruitment_type }}">查看排期与反馈</a></strong></div>
           </div>
         </section>
@@ -211,7 +213,7 @@
             <div class="activity-item">
               <span class="activity-dot"></span>
               <span>{{ log.actor }} · {{ log.action }}</span>
-              <time class="activity-time">{{ log.created_at }}</time>
+              <time class="activity-time">{{ log.created_at|beijing_label }}</time>
             </div>
             {% else %}
             <p class="muted">暂无操作记录</p>
@@ -259,7 +261,7 @@
             {% elif row.status in ['scheduling','interview_confirmed','feedback_pending'] %}
             <a class="button button-primary" href="/interviews?recruitment_type={{ row.recruitment_type }}#interview-{{ row.interview_id }}">查看预约和反馈</a>
             {% elif row.status in ['onboarding','joined','onboarding_withdrawn'] %}
-            <a class="button button-primary" href="/onboarding?recruitment_type={{ row.recruitment_type }}#onboarding-{{ row.id }}">查看入职办理</a>
+            <a class="button button-primary" href="/onboarding?recruitment_type={{ row.recruitment_type }}&amp;application_id={{ row.id }}#onboarding-{{ row.id }}">查看入职办理</a>
             {% elif row.offer_id %}
             <a class="button button-primary" href="/offers?offer_id={{ row.offer_id }}&amp;recruitment_type={{ row.recruitment_type }}">查看 Offer</a>
             {% endif %}
@@ -287,6 +289,11 @@
         <p>归档会把候选人移出当前列表和工作台，资料及历史流程保留，可在已归档列表恢复。</p>
       </form>
       <form method="post" action="/api/candidates/{{ candidate.id }}/delete" class="danger-zone">
+        {% if rejected_tasks %}
+        <p class="notice notice-warning">另有疑似重复的废弃导入，清除档案后仍会保留。未解析的文件仅按文件名和大小提示，请逐份核对后单独清除。
+          {% for id in rejected_tasks %}<a href="/import?rejected_id={{ id }}">查看任务 #{{ id }}</a> {% endfor %}
+        </p>
+        {% endif %}
         <div class="field"><label for="delete-confirm">清除个人资料、简历原件和导入记录</label><input class="input" id="delete-confirm" name="confirm" placeholder="输入 DELETE 确认"></div>
         <button class="button button-danger" type="submit" data-confirm="永久清除候选人的个人资料、投递和关联原件？审计仅留操作记录，备份按保留期清理。">永久清除个人资料</button>
       </form></details>

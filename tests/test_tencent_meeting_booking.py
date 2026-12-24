@@ -12,7 +12,7 @@ from app.adapters import tencent_meeting as adapter
 from app.models import Application, ApplicationStatus, AuditLog, Interview, InterviewSlot, InterviewStatus, Notification
 from app.services import meetings
 from app.services.periodic import recover_inflight
-from tests.test_demo_contracts import env, application, enter_interview, post
+from tests.test_demo_contracts import env, application, enter_interview, post, schedule_online
 
 
 def reply(snapshot, **changes):
@@ -90,7 +90,7 @@ def invite(env):
     with factory() as session:
         record = application(session)
     enter_interview(client, headers, record.id)
-    booking = post(client, headers, f"/api/applications/{record.id}/schedule")
+    booking = schedule_online(client, headers, record.id)
     return record, booking
 
 
@@ -261,7 +261,7 @@ def test_recovery_rejects_wrong_meeting_and_keeps_original_account(env, wire, mo
         row = session.get(Interview, booking["interview_id"])
         snapshot = dict(row.meeting_request)
     endpoint = f"/api/interviews/{row.id}/meeting/reconcile"
-    for changes in [{"subject": "other meeting"}, {"join_url": "https://evil.example.test/"},
+    for changes in [{"meeting_code": "987654321"}, {"subject": "other meeting"}, {"join_url": "https://evil.example.test/"},
                     {"start_time": "2000-01-01T10:00:00+08:00"}]:
         responses.append(httpx.Response(200, json=reply(snapshot, **changes)))
         assert client.post(endpoint, headers=headers, data={"meeting_code": "123456789"}).status_code == 503
@@ -293,6 +293,45 @@ def test_partial_create_keeps_id_and_query_does_not_create_again(env, wire):
     responses.append(httpx.Response(200, json=reply(snapshot)))
     assert client.post(f"/api/interviews/{row.id}/meeting/reconcile", headers=headers).status_code == 200
     assert [p["name"] for p in calls] == ["schedule_meeting", "get_meeting"]
+
+
+@pytest.mark.parametrize("state, url", [("已结束", None), ("MEETING_STATE_ENDED", "https://meeting.tencent.com/dm/test")])
+def test_partial_creation_verified_after_end_allows_feedback_then_closure(env, wire, monkeypatch, state, url):
+    client, headers, factory = env
+    calls, responses = wire
+    record, booking = invite(env)
+    responses.append(lambda params: httpx.Response(200, json=reply(params["arguments"], join_url="")))
+    assert confirm(env, booking).status_code == 503
+    ident = booking["interview_id"]
+    path = f"/api/interviews/{ident}/meeting/reconcile"
+    with factory() as session:
+        snapshot = session.get(Interview, ident).meeting_request
+    end = datetime.fromisoformat(snapshot["end_time"])
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return end.astimezone(tz)
+
+    monkeypatch.setattr(meetings, "datetime", Later)
+    monkeypatch.setattr("app.services.offers.utc_now", lambda: end.astimezone(timezone.utc))
+    for mismatch in ({"meeting_id": "777"}, {"subject": "其他会议"}, {"end_time": snapshot["start_time"]},
+                     {"status": "MEETING_STATE_NULL"}, {"status": "已取消"}, {"join_url": "https://example.test/"}):
+        responses.append(httpx.Response(200, json=reply(snapshot, **{"status": state, **mismatch})))
+        assert client.post(path, headers=headers).status_code == 503
+    responses.append(httpx.Response(200, json=reply(snapshot, status=state, join_url=url)))
+    assert client.post(path, headers=headers).status_code == client.post(path, headers=headers).status_code == 200
+    for page in ("/interviews", f"/candidates/{record.candidate_id}"):
+        html = client.get(page).text
+        assert "腾讯会议已结束" in html and "打开腾讯会议" not in html and 'href="None"' not in html
+        assert "改期或取消本次面试" not in html
+    post(client, headers, f"/api/interviews/{ident}/feedback", result="不通过", next_action="reject", comment="岗位不符")
+    purge = f"/api/candidates/{record.candidate_id}/delete"
+    assert client.post(purge, headers=headers, data={"confirm": "DELETE"}).status_code == 409
+    responses.append(httpx.Response(200, json=reply(snapshot, status=state)))
+    post(client, headers, path)
+    post(client, headers, purge, confirm="DELETE")
+    assert sum(c["name"] == "schedule_meeting" for c in calls) == 1
 
 
 @pytest.mark.parametrize("provider", [None, "mock", "typo"])

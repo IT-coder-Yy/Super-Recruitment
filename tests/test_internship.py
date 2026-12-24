@@ -8,7 +8,7 @@ import pytest
 from openpyxl import load_workbook
 from sqlalchemy import func, select
 
-from tests.test_demo_contracts import env, application, post
+from tests.test_demo_contracts import env, application, early_feedback, post, schedule_online
 from app.models import Application, ApplicationStatus, AuditLog, ExamDispatch, Interview, Job, Offer, OfferStatus, OnboardingTask, utc_now
 from app.schemas import JobCreate
 from app.services import exams
@@ -153,7 +153,7 @@ def test_internship_page_filter_survives_api_polling_and_blocks_other_exam_detai
     for suffix in ("csv", "xlsx"):
         assert f'href="/api/exports/recruitment.{suffix}?recruitment_type=internship"' in page.text
     dashboard = client.get("/dashboard")
-    assert 'href="/api/exports/recruitment.xlsx?recruitment_type=internship"' in dashboard.text
+    assert 'href="/api/exports/recruitment.xlsx?recruitment_type=internship&amp;archived=all"' in dashboard.text
     exams_page = client.get(f"/exams?recruitment_type=internship&application_id={autumn.id}&resource_id={resource_id}")
     assert exams_page.status_code == 200
     assert "虚构后端岗位" not in exams_page.text and "秋招专属试卷" not in exams_page.text
@@ -178,12 +178,12 @@ def test_internship_two_interviews_offer_approval_and_onboarding(env):
         skips = session.get(Application, app_id).extra_data["exams"]
         assert [skips[kind]["result"] for kind in ("assessment", "written")] == ["skipped", "skipped"]
     for action in ("next_round", "offer"):
-        booking = post(client, headers, f"/api/applications/{app_id}/schedule")
+        booking = schedule_online(client, headers, app_id)
         assert post(client, headers, f"/api/interviews/{booking['interview_id']}/send-invite",
                     recipient="flow@example.test", booking_token=booking["booking_url"].rsplit("/", 1)[-1])["status"] == "sent"
         confirmed = client.post(booking["booking_url"] + "/confirm", data={"slot_id": booking["slots"][0]["id"]})
         assert confirmed.status_code == 200 and "打开腾讯会议" in confirmed.text
-        post(client, headers, f"/api/interviews/{booking['interview_id']}/feedback", next_action=action, result="通过", comment="虚构面试证据")
+        post(client, headers, f"/api/interviews/{booking['interview_id']}/feedback", next_action=action, result="通过", comment="虚构面试证据", **early_feedback())
     with factory() as session:
         assert session.scalars(select(Interview.round).where(Interview.application_id == app_id).order_by(Interview.round)).all() == [1, 2]
         offer = session.scalar(select(Offer).where(Offer.application_id == app_id))

@@ -3,11 +3,77 @@ from copy import deepcopy
 from datetime import date
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
-from app.models import Application, ApplicationStatus, FollowUpTask, FollowUpStatus, OfferStatus, OnboardingStatus, OnboardingTask, utc_now
+from app.models import (Application, ApplicationStatus, AuditLog, Candidate, FollowUpTask, FollowUpStatus, Job,
+                        Notification, NotificationStatus, Offer, OfferStatus, OnboardingStatus, OnboardingTask, utc_now)
+from app.services.candidates import normalize_phone
 from app.services.workflow import lock_record, transition_application, write_audit_log
 from app.services.scheduling import DEFAULT_TIMEZONE
+
+
+def issued_link():
+    """手工签发不改变 approved 状态，只有最近一次签发的当前链接有效。"""
+    latest = select(AuditLog.id).where(
+        AuditLog.entity_type == "offer", AuditLog.entity_id == Offer.id,
+        AuditLog.action.in_(("offer.link_issued", "offer.delivery_corrected", "offer.terms_revised", "offer.returned"))
+    ).order_by(AuditLog.id.desc()).limit(1).correlate(Offer).scalar_subquery()
+    # 已执行过 v8 迁移的库没有链接指纹，旧版模拟邮件末尾保留了当时的链接。
+    suffix = "/offer/" + Offer.candidate_token
+    legacy = select(1).where(
+        Notification.target_type == "offer", Notification.target_id == Offer.id, Notification.channel == "email",
+        Notification.status == NotificationStatus.MOCKED, func.substr(Notification.content, -func.length(suffix)) == suffix
+    ).correlate(Offer).exists()
+    matches = AuditLog.after_data["candidate_link_sha256"].as_string() == func.sha256_hex(Offer.candidate_token)
+    event = select(1).where(AuditLog.id == latest, AuditLog.action.in_(("offer.link_issued", "offer.delivery_corrected")),
+        matches | (func.json_type(AuditLog.after_data, "$.candidate_link_sha256").is_(None) & legacy)).correlate(Offer).exists()
+    return ((Offer.status == OfferStatus.APPROVED) & (Application.status == ApplicationStatus.OFFER_PENDING)
+            & (Offer.candidate_token != "") & event)
+
+
+def _active_hires():
+    registration = Application.extra_data["onboarding"]
+    day = func.coalesce(registration["actual_date"].as_string(), registration["expected_date"].as_string(), Offer.report_time, "")
+    # SMTP 发送中或待核实也要占位，明确失败的邮件不占位。
+    mail = select(Notification.id).where(
+        Notification.target_type == "offer", Notification.target_id == Offer.id, Notification.channel == "email",
+        Notification.template == "offer_email_v" + Offer.terms["revision"].as_string(),
+        Notification.status.in_((NotificationStatus.SENDING, NotificationStatus.UNKNOWN, NotificationStatus.SENT))
+    ).exists()
+    issued = ((Offer.status == OfferStatus.SENT) | issued_link()
+              | ((Offer.status == OfferStatus.APPROVED) & Offer.candidate_token.is_not(None) & mail))
+    hired = (Application.status.in_((ApplicationStatus.OFFER_ACCEPTED, ApplicationStatus.ONBOARDING, ApplicationStatus.JOINED))
+             & ((Offer.status == OfferStatus.ACCEPTED) | Offer.id.is_(None)))
+    return (select(Application.id, day.label("report_day")).select_from(Application)
+            .join(Application.candidate).join(Application.job).outerjoin(Application.offers)
+            .where(hired | (issued & (Offer.expires_at.is_(None) | (Offer.expires_at > utc_now())))))
+
+
+def has_hire_conflict(session, application, report_date):
+    """跨账号只查有无冲突，不读取其他档案。"""
+    candidate = application.candidate
+    same_person = Candidate.id == candidate.id
+    if candidate.normalized_name and candidate.normalized_phone:
+        same_person |= ((Candidate.normalized_name == candidate.normalized_name)
+                        & (func.normalize_phone(Candidate.normalized_phone) == normalize_phone(candidate.normalized_phone)))
+    conflict = _active_hires().where(Application.id != application.id, same_person,
+                                     Job.recruitment_type == application.job.recruitment_type)
+    # 旧单缺少报到日期时，仍允许唯一一份录用办理；同类多份需先核实年份。
+    year = func.calendar_year(report_date)
+    other_year = func.calendar_year(conflict.selected_columns.report_day)
+    conflict = conflict.where(year.is_(None) | other_year.is_(None) | (year == other_year))
+    return session.connection().scalar(select(conflict.exists()))
+
+
+def ensure_single_hire(session, application, report_date):
+    if has_hire_conflict(session, application, report_date):
+        raise ValueError("该候选人在相同招聘类型下已有录用或正在发放，请联系招聘负责人核实报到年份")
+
+
+def check_candidate_hires(session, candidate):
+    """只复核本人已经生效的录用，未发放的其他投递仍允许保留。"""
+    for app_id, day in session.execute(_active_hires().where(Application.candidate_id == candidate.id)):
+        ensure_single_hire(session, session.get(Application, app_id), day)
 
 
 def update_onboarding(session, application_id: int, *, action: str, version: int, values: dict):
@@ -15,8 +81,11 @@ def update_onboarding(session, application_id: int, *, action: str, version: int
     data = deepcopy(application.extra_data or {})
     before = data.get("onboarding", {})
     note = values.get("note", "").strip()
-    if application.status == ApplicationStatus.JOINED and action == "join" and before.get("actual_date") == values.get("actual_date"):
-        return application
+    if action == "join":
+        actual = date.fromisoformat(values["actual_date"]) if values.get("actual_date") else None
+        if (application.status == ApplicationStatus.JOINED and before.get("actual_date")
+                and actual == date.fromisoformat(before["actual_date"])):
+            return application
     signature = action in {"sign", "unsign"}
     allowed = application.status == ApplicationStatus.ONBOARDING or (signature and application.status == ApplicationStatus.JOINED)
     if not allowed or before.get("revision", 0) != version:
@@ -33,11 +102,14 @@ def update_onboarding(session, application_id: int, *, action: str, version: int
         registration["signed_offer_id"] = offer_id if action == "sign" else None
     elif action in {"update", "defer"}:
         expected = values.get("expected_date") or before.get("expected_date")
-        if not expected or date.fromisoformat(expected) < today:
+        expected = date.fromisoformat(expected) if expected else None
+        if not expected or expected < today:
             raise ValueError("请填写今天或未来的预计到岗日期")
         location = values.get("location") or before.get("location")
         if not location:
             raise ValueError("请填写实际办理的报到地点")
+        expected = expected.isoformat()
+        ensure_single_hire(session, application, expected)
         registration.update(expected_date=expected, location=location, state="deferred" if action == "defer" else "preparing")
     elif action == "needs_supplement":
         registration["state"] = "needs_supplement"
@@ -45,21 +117,27 @@ def update_onboarding(session, application_id: int, *, action: str, version: int
         registration["state"] = "withdrawn"
         for task in session.scalars(select(OnboardingTask).where(OnboardingTask.application_id == application.id, OnboardingTask.status == OnboardingStatus.OPEN)):
             task.status, task.note = OnboardingStatus.CANCELLED, note
-        for task in session.scalars(select(FollowUpTask).where(FollowUpTask.target_type == "application", FollowUpTask.target_id == application.id, FollowUpTask.status == FollowUpStatus.OPEN)):
-            task.status = FollowUpStatus.CANCELLED
         transition_application(session, application.id, ApplicationStatus.ONBOARDING_WITHDRAWN, actor="HR", is_human_action=True, reason=note)
     elif action == "join":
-        actual = values.get("actual_date")
-        if not actual or date.fromisoformat(actual) > today:
+        if not actual or actual > today:
             raise ValueError("请核实已实际到岗的日期，不能填写未来日期")
         if not before.get("expected_date") or before.get("state") == "needs_supplement":
             raise ValueError("请先补齐入职登记和待补材料")
         if session.scalar(select(OnboardingTask.id).where(OnboardingTask.application_id == application.id, OnboardingTask.status != OnboardingStatus.DONE).limit(1)):
             raise ValueError("请先完成材料核对、账号和工位等准备事项")
+        actual = actual.isoformat()
+        ensure_single_hire(session, application, actual)
         registration.update(actual_date=actual, state="joined")
         transition_application(session, application.id, ApplicationStatus.JOINED, actor="HR", is_human_action=True, reason=note)
     else:
         raise ValueError("未知入职操作")
+    if action in {"withdraw", "join"}:
+        for task in session.scalars(select(FollowUpTask).where(FollowUpTask.target_type == "application",
+                FollowUpTask.target_id == application.id, FollowUpTask.status == FollowUpStatus.OPEN)):
+            if action == "withdraw":
+                task.status = FollowUpStatus.CANCELLED
+            else:
+                task.status, task.resolved_at = FollowUpStatus.RESOLVED, now
     if not signature:
         registration["note"] = note
     data["onboarding"] = registration

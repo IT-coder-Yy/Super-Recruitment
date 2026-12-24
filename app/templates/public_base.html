@@ -32,7 +32,9 @@
     <article class="public-document">
       <header class="public-document-header"><h1>暂时无法办理</h1></header>
       <div class="public-document-body" role="alert" tabindex="-1" data-error-summary>
-        <p>{{ error }}</p><p>请重新打开最新的链接，如仍有问题请联系招聘负责人。</p>
+        <p>{{ error }}</p>
+        {% if retry_booking %}<a class="button button-primary" href="/schedule/{{ request.path_params.token }}">重新选择时段</a>
+        {% else %}<p>请重新打开最新的链接，如仍有问题请联系招聘负责人。</p>{% endif %}
       </div>
     </article>
   </main>

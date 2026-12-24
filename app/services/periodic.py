@@ -1,15 +1,18 @@
 """单进程 Demo 定时扫描入口，无需打开业务页面。"""
 from datetime import timedelta, timezone
 
-from sqlalchemy import select, update
-from sqlalchemy.orm import load_only
+from sqlalchemy import case, select, update
+from sqlalchemy.orm import aliased, load_only
 
-from app.models import Application, ApplicationStatus, Candidate, EvaluationAttempt, FollowUpStatus, FollowUpTask, Notification, NotificationStatus, Offer, OfferStatus, OnboardingTask, OnboardingStatus, InterviewStatus, utc_now
+from app.models import Application, ApplicationStatus, Candidate, EvaluationAttempt, FollowUpStatus, FollowUpTask, Notification, NotificationStatus, Offer, OfferStatus, OnboardingTask, OnboardingStatus, Interview, utc_now
 from app.services.followups import DEFAULT_FOLLOWUP_RULES, FollowUpRule, scan_followups
 from app.services.meetings import renew_invitations
 from app.services.offers import notify_internal, offer_expired, record_offer_delivery
 from app.services.workflow import get_or_create_follow_up, write_audit_log
-from app.workbench import appointment_time, latest_application_record_id
+from app.workbench import appointment_time, latest_application_record_id, pending_feedback
+
+REVIEW_STATUSES = (ApplicationStatus.CAPTURED, ApplicationStatus.NEEDS_REVIEW, ApplicationStatus.EVALUATION_REVIEW)
+REVIEW_RULES = {r.code: r for r in DEFAULT_FOLLOWUP_RULES if set(r.statuses).intersection(REVIEW_STATUSES)}
 
 RULES = DEFAULT_FOLLOWUP_RULES + (
     FollowUpRule("exam_pending", ("assessment_pending", "written_pending"), ("status_changed_at",), timedelta(hours=48),
@@ -21,6 +24,42 @@ RULES = DEFAULT_FOLLOWUP_RULES + (
     FollowUpRule("onboarding_pending", ("onboarding",), ("status_changed_at",), timedelta(days=2),
                  "入职办理待跟进", "核对材料、准备状态与到岗日期", "{candidate_name} 的入职准备需要核实"),
 )
+
+
+def archive_review_tasks(session, candidate_id, archived):
+    # 归档暂停的任务没有完成时间。人工完成或已转入下一阶段的任务不能重新打开。
+    rows = (select(FollowUpTask, Application.status, Application.owner)
+            .join(Application, Application.id == FollowUpTask.target_id)
+            .where(Application.candidate_id == candidate_id, FollowUpTask.target_type == "application",
+                   FollowUpTask.rule_code.in_(REVIEW_RULES), FollowUpTask.resolved_at.is_(None),
+                   FollowUpTask.status == (FollowUpStatus.OPEN if archived else FollowUpStatus.RESOLVED)))
+    if not archived:
+        # 旧库会同时保留多天的提醒，只恢复最后一期，最后一期已人工完成时不重开前一期。
+        newer = aliased(FollowUpTask)
+        rows = rows.where(~select(newer.id).where(
+            newer.target_type == FollowUpTask.target_type, newer.target_id == FollowUpTask.target_id,
+            newer.rule_code == FollowUpTask.rule_code, newer.window_key > FollowUpTask.window_key).exists())
+    for task, status, owner in session.execute(rows):
+        if archived:
+            task.status = FollowUpStatus.RESOLVED
+        elif status.value in REVIEW_RULES[task.rule_code].statuses:
+            task.status, task.owner = FollowUpStatus.OPEN, owner
+
+
+def can_retry_followup(session, task):
+    if not task or task.status != FollowUpStatus.OPEN:
+        return False
+    if task.target_type != "application" or (task.rule_code not in REVIEW_RULES and task.rule_code != "onboarding_approaching"):
+        return True
+    app = session.get(Application, task.target_id)
+    if not app:
+        return False
+    if task.rule_code in REVIEW_RULES:
+        return not app.candidate.archived and app.status.value in REVIEW_RULES[task.rule_code].statuses
+    # 报到日可能在两次扫描之间变化，重试时复用扫描规则。
+    record = {"id": app.id, "status": app.status.value,
+              "onboarding_date": (app.extra_data or {}).get("onboarding", {}).get("expected_date")}
+    return any(item["rule_code"] == task.rule_code for item in scan_followups([record], now=utc_now()))
 
 
 def run_account_followups(session_factory, *, now=None):
@@ -41,7 +80,6 @@ def run_account_followups(session_factory, *, now=None):
 
 
 def recover_inflight(session):
-    from app.models import Interview
     renew_invitations(session)
     for item in session.scalars(select(Interview).where(Interview.meeting_status == "real_creating")):
         item.meeting_status = "real_unknown"
@@ -64,18 +102,22 @@ def recover_inflight(session):
 
 
 def run_followups(session_factory, *, now=None):
-    now = now or utc_now()
+    started_at = utc_now()
+    now = now or started_at
     with session_factory() as session:
         rows = []
         sources = {}
         # 保留已结束的最新单据，避免过期后退回到仅按投递时间催审批。
         latest_offer = latest_application_record_id(Offer, Offer.created_at.desc(), Offer.id.desc())
-        query = select(Application, Candidate.name, Offer).join(Application.candidate).outerjoin(
-            Offer, Offer.id == latest_offer).options(load_only(Offer.status, Offer.updated_at, Offer.expires_at))
-        for application, name, offer in session.execute(query):
+        # 归档后停止初筛和评估催办，仍需办理的面试、签发和入职不受影响。
+        trackable = Candidate.archived.is_(False) | Application.status.not_in(REVIEW_STATUSES)
+        query = (select(Application, Candidate.name, Offer, Interview.confirmed_end_at).join(Application.candidate)
+                 .where(trackable)
+                 .outerjoin(Offer, Offer.id == latest_offer)
+                 .outerjoin(Interview, pending_feedback(now))
+                 .options(load_only(Offer.status, Offer.updated_at, Offer.expires_at)))
+        for application, name, offer, end in session.execute(query):
             extra = (application.extra_data or {}).get("onboarding", {})
-            latest = max(application.interviews, key=lambda i: i.round) if application.interviews else None
-            interview_end = None
             status = application.status.value
             if (offer and application.status in {ApplicationStatus.OFFER_PENDING, ApplicationStatus.OFFER_SENT}
                     and offer_expired(offer, now=now)):
@@ -85,29 +127,41 @@ def run_followups(session_factory, *, now=None):
                     continue
                 if offer.status == OfferStatus.APPROVED:
                     status = "offer_approved"
-            if latest and latest.status == InterviewStatus.CONFIRMED and latest.confirmed_end_at and not latest.feedback:
-                interview_end = appointment_time(latest.confirmed_end_at)
-                if interview_end <= now:
-                    status = "feedback_pending"
+            if end:
+                status = "feedback_pending"
             sources[application.id] = (application.created_at, application.updated_at, application.candidate_id, name)
             rows.append({"id": application.id, "status": status, "candidate_name": name,
                          "offer_updated_at": _utc(offer.updated_at) if offer else None,
                          "owner": application.owner, "created_at": _utc(application.created_at), "applied_at": _utc(application.applied_at),
-                         "status_changed_at": _utc(application.status_changed_at), "onboarding_date": extra.get("expected_date"), "interview_end_at": interview_end})
+                         "status_changed_at": _utc(application.status_changed_at), "onboarding_date": extra.get("expected_date"),
+                         "interview_end_at": appointment_time(end) if end else None})
         close_legacy_followups(session, now=now)
         desired = scan_followups(rows, rules=RULES, now=now)
-        active = {(d["target_id"], d["rule_code"]) for d in desired}
+        active = {(d["target_id"], d["rule_code"]): d["window_key"] for d in desired}
         codes = {r.code for r in RULES}
-        for task in session.scalars(select(FollowUpTask).where(FollowUpTask.target_type == "application", FollowUpTask.status == FollowUpStatus.OPEN)):
-            if task.rule_code in codes and (task.target_id, task.rule_code) not in active:
-                task.status, task.resolved_at = FollowUpStatus.RESOLVED, now
+        closing = []
+        open_tasks = select(FollowUpTask.id, FollowUpTask.target_id, FollowUpTask.rule_code, FollowUpTask.window_key).where(
+            FollowUpTask.target_type == "application", FollowUpTask.status == FollowUpStatus.OPEN)
+        for task in session.execute(open_tasks):
+            window = active.get((task.target_id, task.rule_code))
+            if task.rule_code in codes and (window is None or (task.rule_code in REVIEW_RULES and window != task.window_key)):
+                closing.append(task.id)
+        if closing:
+            # 旧库归档后仍有未办提醒。与直接归档一样只暂停，不写完成时间。
+            archived = select(Application.id).join(Application.candidate).where(
+                Candidate.archived, Application.status.in_(REVIEW_STATUSES))
+            paused = FollowUpTask.rule_code.in_(REVIEW_RULES) & FollowUpTask.target_id.in_(archived)
+            # 只关闭扫描开始后未变动的任务，避免覆盖刚恢复的提醒或人工处理结果。
+            close = update(FollowUpTask).where(FollowUpTask.id.in_(closing),
+                FollowUpTask.status == FollowUpStatus.OPEN, FollowUpTask.updated_at <= started_at
+            ).values(status=FollowUpStatus.RESOLVED, resolved_at=case((paused, None), else_=now))
+            session.execute(close.execution_options(synchronize_session="fetch"))
         session.commit()
         new = 0
         for entry in desired:
-            prefix = f"application:{entry['target_id']}:{entry['rule_code']}:"
             task, created = get_or_create_follow_up(session, {
                 "target_type": "application", "target_id": entry["target_id"], "rule_code": entry["rule_code"],
-                "window_key": entry["dedupe_key"].removeprefix(prefix), "owner": entry["owner"],
+                "window_key": entry["window_key"], "owner": entry["owner"],
                 "due_at": entry["due_at"].astimezone(timezone.utc), "reason": entry["reason"],
                 "suggested_action": entry["suggested_action"], "reminder_draft": entry["message_draft"],
                 "next_check_at": entry["next_check_at"].astimezone(timezone.utc),
@@ -115,7 +169,7 @@ def run_followups(session_factory, *, now=None):
             if created:
                 # 新提醒已取得写锁。重新核对扫描来源，避免发送上一条期间投递已被清除或换人。
                 current = session.execute(select(Application.created_at, Application.updated_at, Application.candidate_id,
-                    Candidate.name).join(Application.candidate).where(Application.id == task.target_id)).first()
+                    Candidate.name).join(Application.candidate).where(Application.id == task.target_id, trackable)).first()
                 if current != sources[task.target_id]:
                     session.rollback()
                     continue

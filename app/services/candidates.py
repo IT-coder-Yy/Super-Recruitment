@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections import defaultdict
 from collections.abc import Mapping
 from typing import Any
 
-from sqlalchemy import select, or_
+from sqlalchemy import func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import Application, AuditLog, Candidate, CandidateSource, DedupStatus
+from app.ownership import session_account
 from app.services.auth import current_actor
 from copy import deepcopy
 from app.schemas import CandidateCreate, CandidateSourceCreate
@@ -27,13 +29,37 @@ def normalize_name(name: str | None) -> str | None:
 def normalize_phone(phone: str | None) -> str | None:
     if not phone:
         return None
-    normalized = unicodedata.normalize("NFKC", phone)
-    digits = re.sub(r"\D", "", normalized)
+    digits = unicodedata.normalize("NFKC", phone)
+    if not (digits.isascii() and digits.isdecimal()):
+        digits = "".join(str(unicodedata.decimal(c)) for c in digits if c.isdecimal())
     if digits.startswith("0086") and len(digits) == 15:
         digits = digits[4:]
     elif digits.startswith("86") and len(digits) == 13:
         digits = digits[2:]
     return digits or None
+
+
+def _contact_filter(keys):
+    return tuple_(Candidate.normalized_name, func.normalize_phone(Candidate.normalized_phone)).in_(keys)
+
+
+def matching_candidates(session, keys):
+    matches = defaultdict(list)
+    for candidate in session.scalars(select(Candidate).where(_contact_filter(keys))):
+        matches[candidate.normalized_name, normalize_phone(candidate.normalized_phone)].append(candidate)
+    return matches
+
+
+def other_owner_notices(session, keys):
+    """跨账号只核实传入的姓名、手机号组合，不返回对方的档案或账号。"""
+    query = select(Candidate.normalized_name, func.normalize_phone(Candidate.normalized_phone)).where(
+        Candidate.owner_user_id != session_account(session), _contact_filter(keys)).distinct()
+    return {tuple(key): "已有其他经办人，请联系主管核实。" for key in session.connection().execute(query)}
+
+
+def other_owner_notice(session: Session, name: str | None, phone: str | None) -> str:
+    key = normalize_name(name), normalize_phone(phone)
+    return other_owner_notices(session, [key]).get(key, "") if all(key) else ""
 
 
 def find_duplicate_candidate(
@@ -46,12 +72,11 @@ def find_duplicate_candidate(
     normalized_phone = normalize_phone(phone)
     if not normalized_name or not normalized_phone:
         return None
-    return session.scalar(
-        select(Candidate).where(
-            Candidate.normalized_name == normalized_name,
-            Candidate.normalized_phone == normalized_phone,
-        )
-    )
+    key = normalized_name, normalized_phone
+    matches = matching_candidates(session, [key])[key]
+    if len(matches) > 1:
+        raise ValueError("姓名与手机号对应多份历史档案，请先人工核对")
+    return matches[0] if matches else None
 
 
 def get_or_create_candidate(
@@ -65,17 +90,12 @@ def get_or_create_candidate(
     normalized_phone = normalize_phone(values.get("phone"))
 
     if normalized_name and normalized_phone:
-        existing = session.scalar(
-            select(Candidate).where(
-                Candidate.normalized_name == normalized_name,
-                Candidate.normalized_phone == normalized_phone,
-            )
-        )
+        existing = find_duplicate_candidate(session, name=normalized_name, phone=normalized_phone)
         if existing:
             return existing, False
 
     weak_match = session.scalar(select(Candidate).where(or_(
-        Candidate.normalized_name == normalized_name, Candidate.normalized_phone == normalized_phone
+        Candidate.normalized_name == normalized_name, func.normalize_phone(Candidate.normalized_phone) == normalized_phone
     )).limit(1)) if normalized_name and normalized_phone else None
     if weak_match:
         structured = deepcopy(values.get("structured_data") or {})
@@ -102,12 +122,7 @@ def get_or_create_candidate(
     except IntegrityError:
         if not normalized_name or not normalized_phone:
             raise
-        existing = session.scalar(
-            select(Candidate).where(
-                Candidate.normalized_name == normalized_name,
-                Candidate.normalized_phone == normalized_phone,
-            )
-        )
+        existing = find_duplicate_candidate(session, name=normalized_name, phone=normalized_phone)
         if existing is None:
             raise
         return existing, False
@@ -372,6 +387,7 @@ def _edited_projects(projects: list[dict], text: str, items: list[str] | None) -
 def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, Any], *, version: int, application_id: int | None = None) -> set[str]:
     from app.services.workflow import write_audit_log
     from app.services.imports import build_human_summary
+    from app.services.onboarding import check_candidate_hires
 
     from sqlalchemy import update
     session.execute(update(Candidate).where(Candidate.id == candidate.id).values(id=Candidate.id))
@@ -442,4 +458,6 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
     write_audit_log(session, actor="HR", action="candidate.supplemented", entity_type="candidate", entity_id=candidate.id,
                     before_data=before, after_data=structured, details={"revision": revision + 1})
     session.flush()
+    if changed & {"name", "phone"}:
+        check_candidate_hires(session, candidate)
     return changed

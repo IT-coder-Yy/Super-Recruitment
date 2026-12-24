@@ -6,7 +6,7 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from app.models import Interview, InterviewStatus, ApplicationStatus, Notification
+from app.models import AuditLog, Interview, InterviewStatus, ApplicationStatus, Notification
 from app.services import meetings
 from app.services.periodic import recover_inflight
 from app.workbench import appointment_time
@@ -42,6 +42,36 @@ def ack_cancel(body=''):
         {'type': 'text', 'text': json.dumps({'status_code': 200, 'body': body})}]}})
 
 
+def test_completed_interview_needs_verified_closure_before_purge(env, wire):
+    client, headers, factory = env
+    calls, responses = wire
+    record, ident, snapshot, _ = prepared(env)
+    with factory.begin() as db:
+        row = db.get(Interview, ident)
+        row.confirmed_start_at -= timedelta(days=10)
+        row.confirmed_end_at -= timedelta(days=10)
+    feedback = client.post(f"/api/interviews/{ident}/feedback", headers=headers,
+                           data={"result": "不通过", "next_action": "reject", "comment": "岗位不符",
+                                 "actual_end_at": "", "actual_reason": ""})
+    assert feedback.status_code == 200 and "核实腾讯会议已结束并结案" in client.get("/interviews").text
+    path = f"/api/candidates/{record.candidate_id}/delete"
+    assert client.post(path, headers=headers, data={"confirm": "DELETE"}).status_code == 409
+    for result in (httpx.ReadTimeout("timeout"), httpx.Response(200, json=reply(snapshot, status="MEETING_STATE_STARTED")),
+                   httpx.Response(200, json=reply(snapshot, status="MEETING_STATE_NULL")),
+                   httpx.Response(200, json=reply(snapshot, status="MEETING_STATE_ENDED", meeting_id="987654321"))):
+        responses.append(result)
+        assert query(env, ident).status_code == 503
+        assert client.post(path, headers=headers, data={"confirm": "DELETE"}).status_code == 409
+    responses.append(httpx.Response(200, json=reply(snapshot, status="MEETING_STATE_ENDED")))
+    assert query(env, ident).status_code == query(env, ident).status_code == 200
+    assert [call["name"] for call in calls] == ["schedule_meeting"] + ["get_meeting"] * 5
+    with factory() as db:
+        assert db.get(Interview, ident).meeting_status == "real_closed"
+        audit = db.scalars(select(AuditLog).where(AuditLog.action == "interview.meeting_closed")).one()
+        assert "demo-hr" in audit.actor and audit.details["status"] == "MEETING_STATE_ENDED"
+    assert client.post(path, headers=headers, data={"confirm": "DELETE"}).status_code == 200
+
+
 def test_reschedule_query_cancel_and_stale_submit_never_repeat(env, wire):
     calls, responses = wire
     record, ident, snapshot, data = prepared(env)
@@ -72,11 +102,55 @@ def test_reschedule_query_cancel_and_stale_submit_never_repeat(env, wire):
         assert meetings.occupied_intervals(session) == []
         assert list(session.scalars(select(Notification))) == []
     assert '本次会议已取消' in env[0].get('/interviews').text
-    assert env[0].post(f'/api/applications/{record.id}/schedule', headers=env[1]).status_code == 200
+    assert env[0].post(f'/api/applications/{record.id}/schedule', headers=env[1],
+                       data={"meeting_mode": "tencent", "interviewer": "HR-01"}).status_code == 200
     assert len(calls) == 4
 
 
-def test_update_timeout_preserves_both_intervals_and_query_recovers_without_resend(env, wire):
+@pytest.mark.parametrize("state", ["已结束", "MEETING_STATE_ENDED"])
+@pytest.mark.parametrize("with_link", [False, True])
+def test_update_timeout_can_be_verified_after_end_then_closed(env, wire, monkeypatch, state, with_link):
+    client, headers, _ = env
+    calls, responses = wire
+    record, ident, snapshot, data = prepared(env)
+    responses.append(httpx.ReadTimeout("timeout"))
+    assert change(env, ident, data).status_code == 503
+    with env[2]() as session:
+        original_url = session.get(Interview, ident).meeting_url
+    changed = {**snapshot, "start_time": data["start_at"], "end_time": data["end_at"]}
+    end = datetime.fromisoformat(data["end_at"]) + timedelta(hours=20)
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return end.astimezone(tz)
+
+    monkeypatch.setattr(meetings, "datetime", Later)
+    monkeypatch.setattr("app.services.offers.utc_now", lambda: end.astimezone(timezone.utc))
+    for mismatch in ({"meeting_id": "777"}, {"subject": "其他会议"}, {"end_time": snapshot["end_time"]},
+                     {"status": "MEETING_STATE_NULL"}, {"status": "已删除"}, {"status": "已取消"}):
+        responses.append(httpx.Response(200, json=reply(changed, **{"status": state, **mismatch})))
+        assert query(env, ident).status_code == 503
+    url = original_url if with_link else None
+    responses.append(httpx.Response(200, json=reply(changed, status=state, join_url=url)))
+    assert query(env, ident).status_code == query(env, ident).status_code == 200
+    with env[2]() as session:
+        assert session.get(Interview, ident).meeting_url == original_url
+    for page in ("/interviews", f"/candidates/{record.candidate_id}"):
+        html = client.get(page).text
+        assert "腾讯会议已结束" in html and "打开腾讯会议" not in html
+        assert "改期或取消本次面试" not in html
+    assert client.post(f"/api/interviews/{ident}/feedback", headers=headers,
+                       data={"result": "不通过", "next_action": "reject", "comment": "岗位不符"}).status_code == 200
+    path = f"/api/candidates/{record.candidate_id}/delete"
+    assert client.post(path, headers=headers, data={"confirm": "DELETE"}).status_code == 409
+    responses.append(httpx.Response(200, json=reply(changed, status=state)))
+    assert query(env, ident).status_code == 200
+    assert client.post(path, headers=headers, data={"confirm": "DELETE"}).status_code == 200
+    assert sum(call["name"] == "update_meeting" for call in calls) == 1
+
+
+def test_update_timeout_preserves_both_intervals_and_query_recovers_without_resend(env, wire, monkeypatch):
     calls, responses = wire
     _, ident, snapshot, data = prepared(env)
     responses.append(httpx.ReadTimeout('private value'))
@@ -93,6 +167,15 @@ def test_update_timeout_preserves_both_intervals_and_query_recovers_without_rese
     assert '查询并核实变更' in page and 'name="next_action"' not in page
     responses.append(httpx.Response(200, json=reply(snapshot)))  # 旧时间不证明改期失败。
     assert query(env, ident).status_code == 503
+    # 接收核实结果时会议尚未结束，取得写锁时恰好跨过了结束时间。
+    seconds = iter([-1, 1])
+
+    class Crossing(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(data["end_at"]).astimezone(tz) + timedelta(seconds=next(seconds, 1))
+
+    monkeypatch.setattr(meetings, "datetime", Crossing)
     responses.append(updated(snapshot, data))
     assert query(env, ident).status_code == 200
     with env[2]() as session:

@@ -83,7 +83,7 @@ def test_booking_normalizes_display_time_without_shifting_sqlite_local_values(st
 def test_offer_response_contract_and_content_escaping(status, show_actions):
     html = templates.get_template("offer_public.html").render(token="offer-token", offer=make_offer(status))
     assert '<script>bad()</script>' not in html
-    assert '&lt;script&gt;bad()&lt;/script&gt;' in html
+    assert ('&lt;script&gt;bad()&lt;/script&gt;' in html) is (status != "expired")
     assert ('action="/offer/offer-token/respond"' in html) is show_actions
     if show_actions:
         assert 'name="accepted" value="true"' in html

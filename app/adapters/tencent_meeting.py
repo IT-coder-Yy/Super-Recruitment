@@ -15,6 +15,9 @@ from app.config import get_setting
 
 ENDPOINT = "https://mcp.meeting.tencent.com/mcp/wemeet-open/v1"
 VERSION = "v1.1.0"
+# 只认明确终态。MEETING_STATE_NULL 只表示过期后无状态。
+ENDED_STATES = {"MEETING_STATE_ENDED", "已结束"}
+CLOSED_STATES = ENDED_STATES | {"MEETING_STATE_CANCELLED", "MEETING_STATE_RECYCLED", "已删除"}
 
 
 class MeetingError(ValueError):
@@ -96,7 +99,8 @@ class TencentMeetingAdapter:
                 "meeting_id", "meeting_code", "join_url", "subject", "start_time", "end_time", "status",
             )}
             # 个人MCP实际返回中文状态（2026-11-07真实查询证据）；REST枚举保持兼容。
-            result["status"] = {"待开始": "MEETING_STATE_INIT", "已取消": "MEETING_STATE_CANCELLED"}.get(result["status"], result["status"])
+            result["status"] = {"待开始": "MEETING_STATE_INIT", "已取消": "MEETING_STATE_CANCELLED",
+                                "已回收": "MEETING_STATE_RECYCLED"}.get(result["status"], result["status"])
             return result
         except MeetingError:
             raise
@@ -116,7 +120,10 @@ class TencentMeetingAdapter:
             raise MeetingError("请填写正确的会议号", uncertain=False)
         if meeting_id:
             return self._call("get_meeting", {"meeting_id": value})
-        return self._call("get_meeting_by_code", {"meeting_code": value})
+        result = self._call("get_meeting_by_code", {"meeting_code": value})
+        if result.get("meeting_code") and str(result["meeting_code"]).replace(" ", "") != value:
+            raise MeetingError("返回的会议号与查询不一致")
+        return result
 
     def update_meeting(self, meeting_id: str, snapshot: dict) -> dict:
         return self._call("update_meeting", {
@@ -128,24 +135,27 @@ class TencentMeetingAdapter:
         return self._call("cancel_meeting", {"meeting_id": meeting_id})
 
 
-def verified_meeting(result: dict, snapshot: dict, known_id: str | None = None) -> tuple[str, str]:
-    """不以 HTTP 成功代替建会成功；绑定本次独有主题、时间与官方入会地址。"""
+def verified_meeting(result: dict, snapshot: dict, known_id: str | None = None, *, ended: bool = False) -> tuple[str, str | None]:
+    """核对会议身份、独有主题和时间。已结束的会议可能不再提供入会地址。"""
     try:
-        meeting_id, url = str(result["meeting_id"] or ""), result["join_url"]
-        parsed = urlsplit(url)
+        meeting_id, url = str(result["meeting_id"] or ""), result.get("join_url")
         if (not meeting_id.isascii() or not meeting_id.isdigit() or len(meeting_id) > 20
                 or (known_id and meeting_id != known_id)
-                or parsed.scheme != "https" or parsed.hostname != "meeting.tencent.com"
-                or parsed.username or parsed.password or parsed.port not in (None, 443)
-                or not parsed.path.startswith("/dm/") or parsed.path.startswith("/dm/mock-")
-                or not parsed.path.removeprefix("/dm/") or any(c.isspace() for c in url)
                 or result["subject"] != snapshot["subject"]
-                or result.get("status") in {"MEETING_STATE_CANCELLED", "MEETING_STATE_ENDED", "MEETING_STATE_RECYCLED"}):
+                or (result.get("status") not in ENDED_STATES if ended else result.get("status") in CLOSED_STATES)):
             raise ValueError
         for field in ("start_time", "end_time"):
             actual = datetime.fromisoformat(result[field].replace("Z", "+00:00"))
             if actual.tzinfo is None or actual != datetime.fromisoformat(snapshot[field]):
                 raise ValueError
+        if ended and (known_id or result.get("meeting_code")) and url in (None, ""):
+            return meeting_id, None
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" or parsed.hostname != "meeting.tencent.com"
+                or parsed.username or parsed.password or parsed.port not in (None, 443)
+                or not parsed.path.startswith("/dm/") or parsed.path.startswith("/dm/mock-")
+                or not parsed.path.removeprefix("/dm/") or any(c.isspace() for c in url)):
+            raise ValueError
         return meeting_id, url
     except (ValueError, KeyError, TypeError, AttributeError):
         raise MeetingError("会议与本次预约不一致或链接无效，请核实后再关联") from None

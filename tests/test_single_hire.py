@@ -1,6 +1,6 @@
 """同名同手机号允许多投，同一报到年和招聘类型只发放一份有效录用。"""
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import date, timedelta
 from threading import Barrier
 
 import pytest
@@ -48,6 +48,33 @@ def test_phone_correction_rejects_a_conflict_without_disabling_either_link(secur
     assert a.post(urls[0] + "/respond", data={"accepted": "false"}).status_code == 200
     assert b.post(path, headers=hb, data=change).status_code == 200
     assert b.post(urls[1] + "/respond", data={"accepted": "true"}).status_code == 200
+
+
+def test_week_date_uses_calendar_year_for_registration_and_existing_hires(secure_env, monkeypatch):
+    a, b, ha, hb, factory, _ = secure_env
+    year = next(y for y in range(utc_now().year + 1, utc_now().year + 12) if date(y, 1, 1).isocalendar().year != y)
+    day = date(year, 1, 1)
+    week = "%04d-W%02d-%d" % day.isocalendar()
+    first, other = prepare(secure_env, 0, "甲", year=year), prepare(secure_env, 1, "乙", year=year)
+    url = post(a, ha, f"/api/offers/{first.id}/share", version=1)["offer_url"]
+    assert a.post(url + "/respond", data={"accepted": "true"}).status_code == 200
+    path = f"/api/applications/{first.application_id}/onboarding"
+    for version, action in enumerate(("update", "defer")):
+        post(a, ha, path, action=action, version=version, expected_date=week, location="一楼", note="本人确认")
+        with factory() as db:
+            assert db.get(Application, first.application_id).extra_data["onboarding"]["expected_date"] == day.isoformat()
+        assert b.post(f"/api/offers/{other.id}/share", headers=hb, data={"version": 1}).status_code == 409
+    for task in a.get("/api/onboarding").json():
+        post(a, ha, f"/api/onboarding/{task['id']}/complete")
+    now = utc_now().replace(year=year, month=1, day=1, hour=2)
+    monkeypatch.setattr("app.services.onboarding.utc_now", lambda: now)
+    for actual in (week, day.isoformat()):
+        assert post(a, ha, path, action="join", version=2, actual_date=actual, note="现场确认")["status"] == "joined"
+    with factory.begin() as db:
+        row = db.get(Application, first.application_id)
+        assert row.extra_data["onboarding"]["actual_date"] == day.isoformat()
+        row.extra_data = {"onboarding": {"actual_date": week}}  # 旧版直接保存周日期
+    assert b.post(f"/api/offers/{other.id}/share", headers=hb, data={"version": 1}).status_code == 409
 
 
 def test_link_checks_legacy_joined_records_before_moving_anything(secure_env):

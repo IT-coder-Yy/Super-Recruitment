@@ -58,8 +58,9 @@ def has_hire_conflict(session, application, report_date):
     conflict = _active_hires().where(Application.id != application.id, same_person,
                                      Job.recruitment_type == application.job.recruitment_type)
     # 旧单缺少报到日期时，仍允许唯一一份录用办理；同类多份需先核实年份。
-    if report_date and report_date[:4].isdigit():
-        conflict = conflict.where(func.substr(conflict.selected_columns.report_day, 1, 4).in_([report_date[:4], ""]))
+    year = func.calendar_year(report_date)
+    other_year = func.calendar_year(conflict.selected_columns.report_day)
+    conflict = conflict.where(year.is_(None) | other_year.is_(None) | (year == other_year))
     return session.connection().scalar(select(conflict.exists()))
 
 
@@ -79,8 +80,11 @@ def update_onboarding(session, application_id: int, *, action: str, version: int
     data = deepcopy(application.extra_data or {})
     before = data.get("onboarding", {})
     note = values.get("note", "").strip()
-    if application.status == ApplicationStatus.JOINED and action == "join" and before.get("actual_date") == values.get("actual_date"):
-        return application
+    if action == "join":
+        actual = date.fromisoformat(values["actual_date"]) if values.get("actual_date") else None
+        if (application.status == ApplicationStatus.JOINED and before.get("actual_date")
+                and actual == date.fromisoformat(before["actual_date"])):
+            return application
     signature = action in {"sign", "unsign"}
     allowed = application.status == ApplicationStatus.ONBOARDING or (signature and application.status == ApplicationStatus.JOINED)
     if not allowed or before.get("revision", 0) != version:
@@ -97,11 +101,13 @@ def update_onboarding(session, application_id: int, *, action: str, version: int
         registration["signed_offer_id"] = offer_id if action == "sign" else None
     elif action in {"update", "defer"}:
         expected = values.get("expected_date") or before.get("expected_date")
-        if not expected or date.fromisoformat(expected) < today:
+        expected = date.fromisoformat(expected) if expected else None
+        if not expected or expected < today:
             raise ValueError("请填写今天或未来的预计到岗日期")
         location = values.get("location") or before.get("location")
         if not location:
             raise ValueError("请填写实际办理的报到地点")
+        expected = expected.isoformat()
         ensure_single_hire(session, application, expected)
         registration.update(expected_date=expected, location=location, state="deferred" if action == "defer" else "preparing")
     elif action == "needs_supplement":
@@ -114,13 +120,13 @@ def update_onboarding(session, application_id: int, *, action: str, version: int
             task.status = FollowUpStatus.CANCELLED
         transition_application(session, application.id, ApplicationStatus.ONBOARDING_WITHDRAWN, actor="HR", is_human_action=True, reason=note)
     elif action == "join":
-        actual = values.get("actual_date")
-        if not actual or date.fromisoformat(actual) > today:
+        if not actual or actual > today:
             raise ValueError("请核实已实际到岗的日期，不能填写未来日期")
         if not before.get("expected_date") or before.get("state") == "needs_supplement":
             raise ValueError("请先补齐入职登记和待补材料")
         if session.scalar(select(OnboardingTask.id).where(OnboardingTask.application_id == application.id, OnboardingTask.status != OnboardingStatus.DONE).limit(1)):
             raise ValueError("请先完成材料核对、账号和工位等准备事项")
+        actual = actual.isoformat()
         ensure_single_hire(session, application, actual)
         registration.update(actual_date=actual, state="joined")
         transition_application(session, application.id, ApplicationStatus.JOINED, actor="HR", is_human_action=True, reason=note)

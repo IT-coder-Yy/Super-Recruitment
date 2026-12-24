@@ -4,6 +4,7 @@ import hashlib
 import os
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 from sqlalchemy import Engine, create_engine, event
@@ -20,6 +21,14 @@ class Base(DeclarativeBase):
     pass
 
 
+def _calendar_year(value):
+    # 旧记录可能是 ISO 周日期，周所属的年份与实际公历年份并不总是一致。
+    try:
+        return datetime.fromisoformat(value).year
+    except (TypeError, ValueError):
+        return None
+
+
 def create_db_engine(database_url: str = DATABASE_URL) -> Engine:
     kwargs: dict[str, object] = {}
     if database_url.startswith("sqlite"):
@@ -33,6 +42,7 @@ def create_db_engine(database_url: str = DATABASE_URL) -> Engine:
 
         @event.listens_for(db_engine, "connect")
         def _configure_sqlite(dbapi_connection, _connection_record) -> None:
+            dbapi_connection.create_function("calendar_year", 1, _calendar_year, deterministic=True)
             # 在库内核对签发指纹，跨账号判断录用冲突只需返回是否存在。
             dbapi_connection.create_function("sha256_hex", 1, lambda s: hashlib.sha256(s.encode()).hexdigest() if s else None,
                                              deterministic=True)

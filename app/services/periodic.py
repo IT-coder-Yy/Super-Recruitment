@@ -111,11 +111,13 @@ def run_followups(session_factory, *, now=None):
         latest_offer = latest_application_record_id(Offer, Offer.created_at.desc(), Offer.id.desc())
         # 归档后停止初筛和评估催办，仍需办理的面试、签发和入职不受影响。
         trackable = Candidate.archived.is_(False) | Application.status.not_in(REVIEW_STATUSES)
+        statuses = [s for s in ApplicationStatus if any(s.value in rule.statuses for rule in RULES)]
         query = (select(Application, Candidate.name, Offer, Interview.confirmed_end_at).join(Application.candidate)
-                 .where(trackable)
                  .outerjoin(Offer, Offer.id == latest_offer)
                  .outerjoin(Interview, pending_feedback(now))
-                 .options(load_only(Offer.status, Offer.updated_at, Offer.expires_at)))
+                 .where(trackable, Application.status.in_(statuses) | Interview.id.is_not(None))
+                 .options(load_only(Offer.status, Offer.updated_at, Offer.expires_at))
+                 .execution_options(yield_per=500))
         for application, name, offer, end in session.execute(query):
             extra = (application.extra_data or {}).get("onboarding", {})
             status = application.status.value
@@ -140,11 +142,19 @@ def run_followups(session_factory, *, now=None):
         active = {(d["target_id"], d["rule_code"]): d["window_key"] for d in desired}
         codes = {r.code for r in RULES}
         closing = []
-        open_tasks = select(FollowUpTask.id, FollowUpTask.target_id, FollowUpTask.rule_code, FollowUpTask.window_key).where(
-            FollowUpTask.target_type == "application", FollowUpTask.status == FollowUpStatus.OPEN)
-        for task in session.execute(open_tasks):
-            window = active.get((task.target_id, task.rule_code))
-            if task.rule_code in codes and (window is None or (task.rule_code in REVIEW_RULES and window != task.window_key)):
+        # 一次读取待关闭的任务和本期已提醒的记录，手工完成的同一期也不重发。
+        existing = set()
+        relevant = FollowUpTask.status == FollowUpStatus.OPEN
+        if active:
+            relevant |= FollowUpTask.window_key.between(min(active.values()), max(active.values()))
+        tasks = select(FollowUpTask.id, FollowUpTask.target_id, FollowUpTask.rule_code,
+                       FollowUpTask.window_key, FollowUpTask.status).where(FollowUpTask.target_type == "application", relevant)
+        for task in session.execute(tasks):
+            key = (task.target_id, task.rule_code)
+            window = active.get(key)
+            if window == task.window_key:
+                existing.add(key)
+            elif task.status == FollowUpStatus.OPEN and task.rule_code in codes and (window is None or task.rule_code in REVIEW_RULES):
                 closing.append(task.id)
         if closing:
             # 旧库归档后仍有未办提醒。与直接归档一样只暂停，不写完成时间。
@@ -159,6 +169,8 @@ def run_followups(session_factory, *, now=None):
         session.commit()
         new = 0
         for entry in desired:
+            if (entry["target_id"], entry["rule_code"]) in existing:
+                continue
             task, created = get_or_create_follow_up(session, {
                 "target_type": "application", "target_id": entry["target_id"], "rule_code": entry["rule_code"],
                 "window_key": entry["window_key"], "owner": entry["owner"],

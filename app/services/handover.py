@@ -13,13 +13,15 @@ from app.services.onboarding import check_candidate_hires
 from app.services.privacy import _identities, _matches, latest_import_confirmation, linked_candidate_targets
 
 
-def transfer_conflicts(session, source, target):
+def transfer_conflicts(session, source, target, *, legacy_only=False):
     if session_account(session) is not None or source.id == target.id:
         raise ValueError("请在本机维护命令中指定不同的来源与接收账号")
     other = aliased(Candidate)
-    return dict(session.execute(select(Candidate.id, other.id).join(other,
-        (other.normalized_name == Candidate.normalized_name) & (other.normalized_phone == Candidate.normalized_phone)
-    ).where(Candidate.owner_user_id == source.id, other.owner_user_id == target.id).order_by(Candidate.id)).all())
+    return session.execute(select(Candidate.id, other.id).join(other,
+        (other.normalized_name == Candidate.normalized_name)
+        & (func.normalize_phone(other.normalized_phone) == func.normalize_phone(Candidate.normalized_phone))
+    ).where(Candidate.owner_user_id == source.id, other.owner_user_id == target.id,
+            Candidate.normalized_phone != other.normalized_phone if legacy_only else True).order_by(Candidate.id, other.id)).all()
 
 
 def _link_candidate(session, old, new):
@@ -80,13 +82,17 @@ def _copied_from(job):
 
 def transfer_jobs(session, source, target, apps=None):
     """后续批次和整户收尾复用接收方的岗位副本。普通独立岗位直接随账号交接。"""
+    if apps is None:
+        session.execute(update(Job).where(Job.id == -1).values(id=Job.id))
+        # 整户交接的唯一约束只能拦截字形完全相同的号码。
+        if transfer_conflicts(session, source, target, legacy_only=True):
+            raise ValueError("同名同手机的历史档案存在冲突，请先核对交接清单")
     prior = aliased(Job)
     origin, previous = _copied_from(Job), _copied_from(prior)
     query = select(Job, prior).outerjoin(prior, (prior.owner_user_id == target.id) & (prior.created_at == Job.created_at)
         & ((previous == cast(Job.id, String)) | (origin == cast(prior.id, String)) | (origin == previous))
     ).where(Job.owner_user_id == source.id)
     if apps is None:
-        session.execute(update(Job).where(Job.id == -1).values(id=Job.id))
         query = query.where(prior.id.is_not(None))
     else:
         pending = select(ImportTask.id).where(ImportTask.owner_user_id == source.id,
@@ -180,12 +186,12 @@ def transfer_scope(session, source, target, *, skip_conflicts, links):
     """在写事务中复核每一对档案，先固定关联记录的编号再交接，避免更新归属改变查询范围。"""
     session.execute(update(Candidate).where(Candidate.id == -1).values(id=Candidate.id))
     conflicts = transfer_conflicts(session, source, target)
-    if any(conflicts.get(old) != new for old, new in links.items()):
+    if not set(links.items()).issubset(conflicts):
         raise ValueError("指定的档案不在当前冲突清单中，请重新预览")
     candidates = set(links)
     if skip_conflicts:
         candidates.update(session.scalars(select(Application.candidate_id).where(
-            Application.owner_user_id == source.id, Application.candidate_id.not_in(conflicts))))
+            Application.owner_user_id == source.id, Application.candidate_id.not_in({old for old, _ in conflicts}))))
     if not candidates:
         raise ValueError("没有可移交的投递，冲突档案仍归原账号")
     scope, events = {}, []

@@ -279,7 +279,7 @@ def rejected_copies(session: Session, candidate: Candidate) -> list[int]:
     return sorted({key for key, linked, name, phone in session.execute(rows)
                    if linked or (candidate.normalized_name and candidate.normalized_phone
                                  and normalize_name(name) == candidate.normalized_name
-                                 and normalize_phone(phone) == candidate.normalized_phone)})
+                                 and normalize_phone(phone) == normalize_phone(candidate.normalized_phone))})
 
 
 def purge_orphan_import(session: Session, task: ImportTask) -> set[str]:

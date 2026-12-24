@@ -42,6 +42,10 @@ def create_db_engine(database_url: str = DATABASE_URL) -> Engine:
 
         @event.listens_for(db_engine, "connect")
         def _configure_sqlite(dbapi_connection, _connection_record) -> None:
+            from app.services.candidates import normalize_phone
+
+            # 旧档案可能含其他字形的十进制数字。比较时统一，保留原记录供人工核对。
+            dbapi_connection.create_function("normalize_phone", 1, normalize_phone, deterministic=True)
             dbapi_connection.create_function("calendar_year", 1, _calendar_year, deterministic=True)
             # 在库内核对签发指纹，跨账号判断录用冲突只需返回是否存在。
             dbapi_connection.create_function("sha256_hex", 1, lambda s: hashlib.sha256(s.encode()).hexdigest() if s else None,

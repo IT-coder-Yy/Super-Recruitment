@@ -5,7 +5,7 @@ from threading import Barrier
 
 import pytest
 
-from app.accounts import assign_data
+from app.accounts import assign_data, transfer_conflicts
 from app.models import Application, ApplicationStatus, Candidate, Notification, NotificationStatus, Offer, OfferStatus, User, utc_now
 from app.ownership import account_scope
 from app.services import offers
@@ -30,7 +30,8 @@ def prepare(env, who, title, *, year=None, kind="autumn", phone="13900000001"):
     return offer
 
 
-def test_phone_correction_rejects_a_conflict_without_disabling_either_link(secure_env):
+@pytest.mark.parametrize("phone", ["13900000001", "1390000000١"])
+def test_phone_correction_rejects_a_conflict_without_disabling_either_link(secure_env, phone):
     a, b, ha, hb, factory, _ = secure_env
     first = prepare(secure_env, 0, "甲")
     second = prepare(secure_env, 1, "乙", phone="13900000002")
@@ -39,7 +40,7 @@ def test_phone_correction_rejects_a_conflict_without_disabling_either_link(secur
     with factory() as db:
         person = db.get(Application, second.application_id).candidate
     path = f"/api/candidates/{person.id}/profile"
-    change = dict(phone="13900000001", version=person.structured_data["revision"])
+    change = dict(phone=phone, version=person.structured_data["revision"])
     result = b.post(path, headers=hb, data=change)
     assert result.status_code == 409 and "报到年份" in result.text and "owner-a" not in result.text
     with factory() as db:
@@ -48,6 +49,38 @@ def test_phone_correction_rejects_a_conflict_without_disabling_either_link(secur
     assert a.post(urls[0] + "/respond", data={"accepted": "false"}).status_code == 200
     assert b.post(path, headers=hb, data=change).status_code == 200
     assert b.post(urls[1] + "/respond", data={"accepted": "true"}).status_code == 200
+
+
+@pytest.mark.parametrize("legacy_first", [True, False])
+def test_legacy_phone_digits_match_in_both_directions(secure_env, legacy_first):
+    a, b, ha, hb, factory, (aid, bid) = secure_env
+    one, two = prepare(secure_env, 0, "甲"), prepare(secure_env, 1, "乙")
+    with factory.begin() as db:
+        old = db.get(Application, (one if legacy_first else two).application_id).candidate
+        old.normalized_phone = old.phone = "1390000000١"
+    post(a, ha, f"/api/offers/{one.id}/share", version=1)
+    assert b.post(f"/api/offers/{two.id}/share", headers=hb, data={"version": 1}).status_code == 409
+    for partial in (True, False):
+        with pytest.raises(ValueError, match="冲突"), factory.begin() as db:
+            assign_data(db, db.get(User, bid), source=db.get(User, aid), skip_conflicts=partial)
+
+
+def test_legacy_phone_conflicts_do_not_block_other_applications(secure_env):
+    a, b, ha, hb, factory, (aid, bid) = secure_env
+    first, second = prepare(secure_env, 0, "甲"), prepare(secure_env, 1, "乙")
+    safe = prepare(secure_env, 0, "丙", phone="13900000002")
+    with factory.begin() as db:
+        src, dst = db.get(User, aid), db.get(User, bid)
+        person = db.get(Application, second.application_id).candidate
+        extra = Candidate(owner_user_id=bid, normalized_name=person.normalized_name, normalized_phone="1390000000١")
+        db.add(extra)
+        db.flush()
+        old = db.get(Application, first.application_id).candidate_id
+        assert transfer_conflicts(db, src, dst) == [(old, person.id), (old, extra.id)]
+        assign_data(db, dst, source=src, skip_conflicts=True)
+    with factory() as db:
+        assert db.get(Application, first.application_id).owner_user_id == aid
+        assert db.get(Application, safe.application_id).owner_user_id == bid
 
 
 def test_week_date_uses_calendar_year_for_registration_and_existing_hires(secure_env, monkeypatch):

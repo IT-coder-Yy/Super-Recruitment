@@ -173,7 +173,7 @@ def main() -> None:
                 if args.preview or not (args.skip_conflicts or args.link):
                     conflicts = transfer_conflicts(session, source, user)
                     print(f"同名同手机的档案共 {len(conflicts)} 对（来源 → 接收）")
-                    for old, new in conflicts.items():
+                    for old, new in conflicts:
                         print(f"#{old} → #{new}")
                     if args.preview:
                         return

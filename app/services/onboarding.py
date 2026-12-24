@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 
 from app.models import (Application, ApplicationStatus, AuditLog, Candidate, FollowUpTask, FollowUpStatus, Job,
                         Notification, NotificationStatus, Offer, OfferStatus, OnboardingStatus, OnboardingTask, utc_now)
+from app.services.candidates import normalize_phone
 from app.services.workflow import lock_record, transition_application, write_audit_log
 from app.services.scheduling import DEFAULT_TIMEZONE
 
@@ -54,7 +55,7 @@ def has_hire_conflict(session, application, report_date):
     same_person = Candidate.id == candidate.id
     if candidate.normalized_name and candidate.normalized_phone:
         same_person |= ((Candidate.normalized_name == candidate.normalized_name)
-                        & (Candidate.normalized_phone == candidate.normalized_phone))
+                        & (func.normalize_phone(Candidate.normalized_phone) == normalize_phone(candidate.normalized_phone)))
     conflict = _active_hires().where(Application.id != application.id, same_person,
                                      Job.recruitment_type == application.job.recruitment_type)
     # 旧单缺少报到日期时，仍允许唯一一份录用办理；同类多份需先核实年份。

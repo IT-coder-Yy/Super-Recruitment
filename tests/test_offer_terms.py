@@ -7,6 +7,7 @@ def test_offer_terms_recognize_only_explicit_placeholders(env):
         offer, terms = ready_offer(session)
     path = f"/api/offers/{offer.id}"
     for change in ({"company_name": "   "}, {"job_title": "待补充岗位"}, {"salary": "待填写"}, {"office_location": "待确认"},
+                   {"salary": '"待填写"'}, {"salary": "'待填写'"}, {"salary": "‘待填写’"}, {"salary": "＂待填写＂"},
                    {"salary": "【待填写】"}, {"office_location": "（ 待填写 ）"}, {"report_location": "待通知"},
                    {"salary": "待确定"}, {"salary": "[待 HR 确认]"}, {"salary": "「待填写」"}, {"salary": "［ 待填写 ］"}):
         assert client.post(path + "/terms", headers=headers, data=dict(terms, version=1, **change)).status_code == 409

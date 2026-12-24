@@ -245,7 +245,7 @@ def missing_offer_terms(offer: Offer) -> list[str]:
     placeholders = {"", "待定", "待确定", "待通知", "待填", "待填写", "未填写", "待确认",
                     "待补充", "待补充岗位", "待HR确认", "待HR填写"}
     return [name for name, value in values.items()
-            if "".join(str(value or "").split()).strip("【】（）()[]{}［］「」『』“”").upper() in placeholders]
+            if "".join(str(value or "").split()).strip("【】（）()[]{}［］「」『』“”‘’\"'＂＇").upper() in placeholders]
 
 
 def _reviewer_name(session: Session, owner: User | None) -> str:

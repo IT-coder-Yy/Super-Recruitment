@@ -198,13 +198,14 @@ def _utc(value):
 
 
 def close_legacy_followups(session, *, now=None):
-    for task in session.scalars(select(FollowUpTask).where(FollowUpTask.status == FollowUpStatus.OPEN, FollowUpTask.target_type.in_(["offer", "onboarding"]))):
-        if task.target_type == "offer":
-            offer = session.get(Offer, task.target_id)
-            closed = (not offer or offer.status not in {OfferStatus.PENDING_APPROVAL, OfferStatus.SENT}
-                      or offer_expired(offer, now=now))
-        else:
-            preparation = session.get(OnboardingTask, task.target_id)
-            closed = not preparation or preparation.status != OnboardingStatus.OPEN or preparation.offer.application.status != ApplicationStatus.ONBOARDING
-        if closed:
-            task.status, task.resolved_at = FollowUpStatus.RESOLVED, now or utc_now()
+    now = (now or utc_now()).astimezone(timezone.utc)
+    session.flush()  # 将刚办完的入职事项纳入本次查询。
+    offer = select(Offer.id).where(Offer.id == FollowUpTask.target_id,
+        Offer.status.in_((OfferStatus.PENDING_APPROVAL, OfferStatus.SENT)),
+        Offer.expires_at.is_(None) | (Offer.expires_at > now)).exists()
+    onboarding = select(OnboardingTask.id).join(OnboardingTask.offer).join(Offer.application).where(
+        OnboardingTask.id == FollowUpTask.target_id, OnboardingTask.status == OnboardingStatus.OPEN,
+        Application.status == ApplicationStatus.ONBOARDING).exists()
+    closed = ((FollowUpTask.target_type == "offer") & ~offer) | ((FollowUpTask.target_type == "onboarding") & ~onboarding)
+    for task in session.scalars(select(FollowUpTask).where(FollowUpTask.status == FollowUpStatus.OPEN, closed)):
+        task.status, task.resolved_at = FollowUpStatus.RESOLVED, now

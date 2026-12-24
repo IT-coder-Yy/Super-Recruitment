@@ -1394,15 +1394,20 @@ def notifications_page(request: Request, before_id: int | None = None, session: 
     )
 
 
+def _followup_query(request, archived):
+    recruitment_type = _recruitment_type(request)
+    is_archived = _followup_scope(select(Application.id).join(Application.candidate).where(Candidate.archived))
+    query = select(FollowUpTask, is_archived.label("archived"))
+    if recruitment_type != "all":
+        query = query.where(_followup_scope(_application_ids(recruitment_type)))
+    return query if archived is None else query.where(is_archived == archived)
+
+
 @app.get("/follow-ups")
 def followups_page(request: Request, session: Session = Depends(get_db)):
-    recruitment_type = _recruitment_type(request)
-    tasks = session.scalars(
-        select(FollowUpTask).where(_followup_scope(_application_ids(recruitment_type)) if recruitment_type != "all" else True).order_by(FollowUpTask.status, FollowUpTask.due_at)
-    ).all()
-    return _render(
-        request, session, "follow_ups.html", "follow_ups", tasks=tasks
-    )
+    rows = session.execute(_followup_query(request, None).order_by(FollowUpTask.status, FollowUpTask.due_at)).all()
+    return _render(request, session, "follow_ups.html", "follow_ups", tasks=[task for task, _ in rows],
+                   archived_ids={task.id for task, archived in rows if archived})
 
 
 @app.get("/audit")
@@ -2467,19 +2472,19 @@ def confirm_booking(
 
 
 @app.get("/api/follow-ups")
-def followups_api(request: Request, session: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    recruitment_type = _recruitment_type(request)
-    tasks = session.scalars(select(FollowUpTask).where(_followup_scope(_application_ids(recruitment_type)) if recruitment_type != "all" else True).order_by(FollowUpTask.due_at)).all()
+def followups_api(request: Request, archived: bool | None = None, session: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    tasks = session.execute(_followup_query(request, archived).order_by(FollowUpTask.due_at))
     return [
         {
             "id": task.id,
             "status": task.status.value,
+            "archived": is_archived,
             "owner": task.owner,
             "reason": task.reason,
             "suggested_action": task.suggested_action,
             "due_at": beijing_time(task.due_at).isoformat() if task.due_at else None,
         }
-        for task in tasks
+        for task, is_archived in tasks
     ]
 
 

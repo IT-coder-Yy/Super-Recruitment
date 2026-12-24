@@ -96,6 +96,24 @@ def test_archived_review_stops_reminders_until_restored(secure_env, monkeypatch)
     assert client.get("/api/follow-ups").json()[0]["status"] == "resolved"
 
 
+def test_archived_in_progress_followups_can_be_filtered(secure_env, monkeypatch):
+    client, _, headers, _, factory, (owner, _) = secure_env
+    monkeypatch.setattr("app.services.offers.send_wecom_notification", lambda _: {"ok": True})
+    with account_scope(owner), factory() as db:
+        offer, _ = ready_offer(db)
+        cid = db.get(Application, offer.application_id).candidate_id
+    post(client, headers, f"/api/candidates/{cid}/archive", archived=True)
+    assert run_account_followups(factory, now=utc_now() + timedelta(hours=49)) == 1
+    task, = client.get("/api/follow-ups?archived=true").json()
+    assert task["archived"] and task["status"] == "open"
+    assert not client.get("/api/follow-ups?archived=false").json()
+    page = client.get("/follow-ups").text
+    assert 'aria-label="归档筛选"' in page and "已归档" in page.split("<tbody>")[1]
+    post(client, headers, f"/api/candidates/{cid}/archive", archived=False)
+    assert not client.get("/api/follow-ups?archived=true").json()
+    assert client.get("/api/follow-ups?archived=false").json()[0]["id"] == task["id"]
+
+
 def test_retry_uses_current_offer_owner_and_rejects_obsolete_notices(secure_env, monkeypatch):
     a, b, ha, hb, factory, (aid, bid) = secure_env
     messages = []

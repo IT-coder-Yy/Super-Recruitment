@@ -7,7 +7,7 @@
   <header class="surface-header"><div><h2 class="surface-title">跟进任务 <span class="count-badge" data-filter-count="#followupTable">{{ tasks|length }}</span></h2><p class="card-subtitle">归档后暂停初筛和复核提醒，仍在办理的事项继续跟进。</p></div><a class="button button-sm" href="/notifications">通知记录</a></header>
   <div class="toolbar workflow-toolbar" aria-label="跟进筛选">
     <div class="search-field"><svg class="icon search-icon" aria-hidden="true"><use href="/static/icons.svg#search"/></svg><input class="input" placeholder="搜索任务、对象或负责人" aria-label="搜索跟进任务" data-filter-table="#followupTable"></div>
-    <select class="select" aria-label="状态筛选" data-table-select="#followupTable" data-column="3"><option value="">全部状态</option><option>待处理</option><option>已完成</option><option>已取消</option></select>
+    <select class="select" aria-label="状态筛选" data-table-select="#followupTable" data-column="3"><option value="">全部状态</option><option>待处理</option><option>已暂停</option><option>已完成</option><option>已取消</option></select>
     <select class="select" aria-label="负责人筛选" data-table-select="#followupTable" data-column="1"><option value="">全部负责人</option>{% for task in tasks|unique(attribute='owner') %}<option>{{ task.owner or '未分配' }}</option>{% endfor %}</select>
     <select class="select" aria-label="归档筛选" data-table-select="#followupTable" data-column="4"><option value="">全部归档状态</option><option>未归档</option><option>已归档</option></select>
   </div>
@@ -15,7 +15,8 @@
     {% for task in tasks %}<tr>
       <td class="workflow-description"><strong>{{ task.reason or task.rule_code }}</strong><small>对象：{{ task.target_type }} #{{ task.target_id }}</small><p>{{ task.suggested_action or '请及时处理' }}</p></td>
       <td>{{ task.owner or '未分配' }}</td><td class="nowrap">{{ task.due_at|beijing_label if task.due_at else '未设置' }}</td>
-      <td><span class="status {% if task.status.value == 'open' %}status-warning{% elif task.status.value == 'resolved' %}status-success{% else %}status-primary{% endif %}">{{ {'open':'待处理','resolved':'已完成','cancelled':'已取消'}.get(task.status.value, task.status.value) }}</span></td>
+      {% set status = 'paused' if task.id in archived_ids and task.status.value == 'resolved' and not task.resolved_at else task.status.value %}
+      <td><span class="status {% if status == 'open' %}status-warning{% elif status == 'resolved' %}status-success{% else %}status-primary{% endif %}">{{ {'open':'待处理','paused':'已暂停','resolved':'已完成','cancelled':'已取消'}[status] }}</span></td>
       <td>{% if task.id in archived_ids %}<span class="tag">已归档</span>{% else %}未归档{% endif %}</td>
       <td class="action-cell">{% if task.status.value == 'open' %}<form method="post" action="/api/follow-ups/{{ task.id }}/resolve"><button class="button button-primary button-sm" type="submit">标记完成</button></form>{% else %}<span class="muted">无需处理</span>{% endif %}</td>
     </tr>{% else %}<tr><td colspan="6"><div class="empty-state"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#check"/></svg><h3>当前没有跟进任务</h3><p>发现超时或需要提醒的招聘事项后，会在这里生成任务。</p><a class="button" href="/">返回工作台</a></div></td></tr>{% endfor %}

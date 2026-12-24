@@ -12,6 +12,7 @@ from app.services.workflow import get_or_create_follow_up, write_audit_log
 from app.workbench import appointment_time, latest_application_record_id, pending_feedback
 
 REVIEW_STATUSES = (ApplicationStatus.CAPTURED, ApplicationStatus.NEEDS_REVIEW, ApplicationStatus.EVALUATION_REVIEW)
+REVIEW_RULES = {r.code: r for r in DEFAULT_FOLLOWUP_RULES if set(r.statuses).intersection(REVIEW_STATUSES)}
 
 RULES = DEFAULT_FOLLOWUP_RULES + (
     FollowUpRule("exam_pending", ("assessment_pending", "written_pending"), ("status_changed_at",), timedelta(hours=48),
@@ -23,6 +24,20 @@ RULES = DEFAULT_FOLLOWUP_RULES + (
     FollowUpRule("onboarding_pending", ("onboarding",), ("status_changed_at",), timedelta(days=2),
                  "入职办理待跟进", "核对材料、准备状态与到岗日期", "{candidate_name} 的入职准备需要核实"),
 )
+
+
+def archive_review_tasks(session, candidate_id, archived):
+    # 归档暂停的任务没有完成时间。人工完成或已转入下一阶段的任务不能重新打开。
+    rows = (select(FollowUpTask, Application.status, Application.owner)
+            .join(Application, Application.id == FollowUpTask.target_id)
+            .where(Application.candidate_id == candidate_id, FollowUpTask.target_type == "application",
+                   FollowUpTask.rule_code.in_(REVIEW_RULES), FollowUpTask.resolved_at.is_(None),
+                   FollowUpTask.status == (FollowUpStatus.OPEN if archived else FollowUpStatus.RESOLVED)))
+    for task, status, owner in session.execute(rows):
+        if archived:
+            task.status = FollowUpStatus.RESOLVED
+        elif status.value in REVIEW_RULES[task.rule_code].statuses:
+            task.status, task.owner = FollowUpStatus.OPEN, owner
 
 
 def run_account_followups(session_factory, *, now=None):
@@ -65,7 +80,8 @@ def recover_inflight(session):
 
 
 def run_followups(session_factory, *, now=None):
-    now = now or utc_now()
+    started_at = utc_now()
+    now = now or started_at
     with session_factory() as session:
         rows = []
         sources = {}
@@ -99,18 +115,26 @@ def run_followups(session_factory, *, now=None):
                          "interview_end_at": appointment_time(end) if end else None})
         close_legacy_followups(session, now=now)
         desired = scan_followups(rows, rules=RULES, now=now)
-        active = {(d["target_id"], d["rule_code"]) for d in desired}
+        active = {(d["target_id"], d["rule_code"]): d["window_key"] for d in desired}
         codes = {r.code for r in RULES}
-        for task in session.scalars(select(FollowUpTask).where(FollowUpTask.target_type == "application", FollowUpTask.status == FollowUpStatus.OPEN)):
-            if task.rule_code in codes and (task.target_id, task.rule_code) not in active:
-                task.status, task.resolved_at = FollowUpStatus.RESOLVED, now
+        closing = []
+        open_tasks = select(FollowUpTask.id, FollowUpTask.target_id, FollowUpTask.rule_code, FollowUpTask.window_key).where(
+            FollowUpTask.target_type == "application", FollowUpTask.status == FollowUpStatus.OPEN)
+        for task in session.execute(open_tasks):
+            window = active.get((task.target_id, task.rule_code))
+            if task.rule_code in codes and (window is None or (task.rule_code in REVIEW_RULES and window != task.window_key)):
+                closing.append(task.id)
+        if closing:
+            # 只关闭扫描开始后未变动的任务，避免覆盖刚恢复的提醒或人工处理结果。
+            session.execute(update(FollowUpTask).where(FollowUpTask.id.in_(closing),
+                FollowUpTask.status == FollowUpStatus.OPEN, FollowUpTask.updated_at <= started_at
+            ).values(status=FollowUpStatus.RESOLVED, resolved_at=now).execution_options(synchronize_session="fetch"))
         session.commit()
         new = 0
         for entry in desired:
-            prefix = f"application:{entry['target_id']}:{entry['rule_code']}:"
             task, created = get_or_create_follow_up(session, {
                 "target_type": "application", "target_id": entry["target_id"], "rule_code": entry["rule_code"],
-                "window_key": entry["dedupe_key"].removeprefix(prefix), "owner": entry["owner"],
+                "window_key": entry["window_key"], "owner": entry["owner"],
                 "due_at": entry["due_at"].astimezone(timezone.utc), "reason": entry["reason"],
                 "suggested_action": entry["suggested_action"], "reminder_draft": entry["message_draft"],
                 "next_check_at": entry["next_check_at"].astimezone(timezone.utc),

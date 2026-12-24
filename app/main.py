@@ -151,7 +151,7 @@ from app.services.workflow import (
 
 from contextlib import asynccontextmanager
 from apscheduler.schedulers.background import BackgroundScheduler
-from app.services.periodic import REVIEW_STATUSES, recover_inflight, run_account_followups
+from app.services.periodic import REVIEW_STATUSES, archive_review_tasks, recover_inflight, run_account_followups
 
 
 @asynccontextmanager
@@ -1131,13 +1131,8 @@ def archive_candidate(candidate_id: int, archived: bool = Form(...), session: Se
         raise HTTPException(404, "候选人不存在")
     if candidate.archived != archived:
         candidate.archived = archived
-        if archived:
-            applications = select(Application.id).where(Application.candidate_id == candidate.id)
-            session.execute(update(FollowUpTask).where(
-                FollowUpTask.target_type == "application", FollowUpTask.target_id.in_(applications),
-                FollowUpTask.status == FollowUpStatus.OPEN,
-                FollowUpTask.rule_code.in_(("new_resume_pending", "evaluation_review_pending")),
-            ).values(status=FollowUpStatus.RESOLVED, resolved_at=datetime.now(timezone.utc)))
+        session.flush()
+        archive_review_tasks(session, candidate.id, archived)
         write_audit_log(session, actor="HR", action="candidate.archived" if archived else "candidate.restored",
                         entity_type="candidate", entity_id=candidate.id)
         session.commit()

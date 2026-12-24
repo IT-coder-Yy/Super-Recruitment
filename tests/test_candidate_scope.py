@@ -16,6 +16,7 @@ from app.db import init_db
 from app.models import (Application, AuditLog, Candidate, ExportRun, FollowUpStatus, FollowUpTask,
                         Job, JobVersion, Notification, OnboardingStatus, OnboardingTask, User, utc_now)
 from app.ownership import account_scope
+from app.services import periodic
 from app.services.offers import beijing_time
 from app.services.periodic import run_account_followups
 from tests.test_account_isolation import secure_env
@@ -94,6 +95,32 @@ def test_archived_review_stops_reminders_until_restored(secure_env, monkeypatch)
     assert client.post(f"/api/notifications/{failed_id}/retry", headers=headers).status_code == 409
     assert run_account_followups(factory, now=later) == 0
     assert client.get("/api/follow-ups").json()[0]["status"] == "resolved"
+    assert "已暂停" in client.get("/follow-ups").text.split("<tbody>")[1]
+    scan = periodic.scan_followups
+
+    def restore_after_read(rows, **kwargs):
+        # 扫描读到归档状态后，HR 恢复了这条投递，旧扫描不能再关闭任务。
+        monkeypatch.setattr(periodic, "scan_followups", scan)
+        post(client, headers, path, archived=False)
+        return scan(rows, **kwargs)
+
+    monkeypatch.setattr(periodic, "scan_followups", restore_after_read)
+    assert run_account_followups(factory, now=later) == 0
+    task, = client.get("/api/follow-ups").json()
+    assert task["status"] == "open"
+    post(client, headers, path, archived=True)
+    later += timedelta(days=1)
+    monkeypatch.setattr("app.services.periodic.utc_now", lambda: later)
+    post(client, headers, path, archived=False)
+    assert client.get("/api/follow-ups").json()[0]["status"] == "open"
+    assert run_account_followups(factory, now=later) == 1
+    new, = [row for row in client.get("/api/follow-ups").json() if row["status"] == "open"]
+    assert new["id"] != task["id"]
+    post(client, headers, f"/api/follow-ups/{new['id']}/resolve")
+    for archived in (True, False):
+        post(client, headers, path, archived=archived)
+    assert run_account_followups(factory, now=later) == 0
+    assert all(row["status"] == "resolved" for row in client.get("/api/follow-ups").json())
 
 
 def test_archived_in_progress_followups_can_be_filtered(secure_env, monkeypatch):

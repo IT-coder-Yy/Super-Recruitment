@@ -7,6 +7,7 @@ from html import unescape
 from io import BytesIO, StringIO
 import re
 
+import pytest
 from openpyxl import load_workbook
 from sqlalchemy import select
 
@@ -15,6 +16,7 @@ from app.db import init_db
 from app.models import (Application, AuditLog, Candidate, ExportRun, FollowUpStatus, FollowUpTask,
                         Job, JobVersion, Notification, OnboardingStatus, OnboardingTask, User, utc_now)
 from app.ownership import account_scope
+from app.services.offers import beijing_time
 from app.services.periodic import run_account_followups
 from tests.test_account_isolation import secure_env
 from tests.test_demo_contracts import post, ready_offer
@@ -119,6 +121,37 @@ def test_retry_uses_current_offer_owner_and_rejects_obsolete_notices(secure_env,
     count = len(messages)
     assert b.post(f"/api/notifications/{retry['notification_id']}/retry", headers=hb).status_code == 409
     assert len(messages) == count
+
+
+@pytest.mark.parametrize("action", ["withdraw", "join"])
+def test_retry_preparation_notice_stops_when_onboarding_ends(secure_env, monkeypatch, action):
+    a, b, ha, hb, factory, (aid, bid) = secure_env
+    messages = []
+    monkeypatch.setattr("app.services.offers.send_wecom_notification", lambda text: messages.append(text) or {"ok": False})
+    with account_scope(aid), factory() as db:
+        offer, _ = ready_offer(db)
+    url = post(a, ha, f"/api/offers/{offer.id}/share", version=1)["offer_url"]
+    assert a.post(url + "/respond", data={"accepted": "true"}).status_code == 200
+    with factory.begin() as db:
+        original = db.scalars(select(Notification).where(Notification.target_type == "offer")).one()
+        assign_data(db, db.get(User, bid), source=db.get(User, aid), skip_conflicts=True)
+    path = f"/api/applications/{offer.application_id}/onboarding"
+    today = beijing_time(utc_now()).date()
+    post(b, hb, path, action="defer", expected_date=(today + timedelta(days=1)).isoformat(), location="前台", note="已协商", version=0)
+    failed = post(b, hb, f"/api/notifications/{original.id}/retry")["notification_id"]
+    assert len(messages) == 2 and "请准备入职" in messages[-1]
+    assert run_account_followups(factory) == 1
+    with factory() as db:
+        reminder = db.scalar(select(Notification.id).where(Notification.target_type == "follow_up"))
+    if action == "join":
+        for task in b.get("/api/onboarding").json():
+            post(b, hb, f"/api/onboarding/{task['id']}/complete")
+    post(b, hb, path, action=action, actual_date=today.isoformat(), note="本人确认", version=1)
+    for ident in (failed, reminder):
+        assert b.post(f"/api/notifications/{ident}/retry", headers=hb).status_code == 409
+    assert len(messages) == 3
+    with factory() as db:
+        assert db.get(Notification, original.id).content == original.content
 
 
 def test_job_contact_is_not_an_assignment_and_handover_keeps_history(secure_env, monkeypatch):

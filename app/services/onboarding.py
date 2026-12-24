@@ -116,8 +116,6 @@ def update_onboarding(session, application_id: int, *, action: str, version: int
         registration["state"] = "withdrawn"
         for task in session.scalars(select(OnboardingTask).where(OnboardingTask.application_id == application.id, OnboardingTask.status == OnboardingStatus.OPEN)):
             task.status, task.note = OnboardingStatus.CANCELLED, note
-        for task in session.scalars(select(FollowUpTask).where(FollowUpTask.target_type == "application", FollowUpTask.target_id == application.id, FollowUpTask.status == FollowUpStatus.OPEN)):
-            task.status = FollowUpStatus.CANCELLED
         transition_application(session, application.id, ApplicationStatus.ONBOARDING_WITHDRAWN, actor="HR", is_human_action=True, reason=note)
     elif action == "join":
         if not actual or actual > today:
@@ -132,6 +130,13 @@ def update_onboarding(session, application_id: int, *, action: str, version: int
         transition_application(session, application.id, ApplicationStatus.JOINED, actor="HR", is_human_action=True, reason=note)
     else:
         raise ValueError("未知入职操作")
+    if action in {"withdraw", "join"}:
+        for task in session.scalars(select(FollowUpTask).where(FollowUpTask.target_type == "application",
+                FollowUpTask.target_id == application.id, FollowUpTask.status == FollowUpStatus.OPEN)):
+            if action == "withdraw":
+                task.status = FollowUpStatus.CANCELLED
+            else:
+                task.status, task.resolved_at = FollowUpStatus.RESOLVED, now
     if not signature:
         registration["note"] = note
     data["onboarding"] = registration

@@ -50,6 +50,7 @@ from app.services.workflow import (
 FEEDBACK_ACTIONS = {"通过": ("next_round", "offer"), "不通过": ("reject",)}
 OFFER_TEMPLATE_VERSION = "testin-offer-2026-06"
 OFFER_REAPPROVAL_STATUSES = (OfferStatus.PENDING_APPROVAL, OfferStatus.APPROVED, OfferStatus.SENT)
+REVIEW_TEMPLATES = {status: f"offer_{status.value}_v" for status in (OfferStatus.PENDING_APPROVAL, OfferStatus.DRAFT)}
 
 
 def submit_interview_feedback(
@@ -310,7 +311,7 @@ def _offer_review_message(session: Session, offer: Offer) -> tuple[str, str]:
     action = "审核条款" if submitted else "查看退回原因并修改"
     version = offer.terms["revision"]
     content = f"请 {target} 登录 Offer 页面{action}（#{offer.id}，第 {version} 版）。" if target else ""
-    return f"offer_{offer.status.value}_v{version}", content
+    return f"{REVIEW_TEMPLATES[offer.status]}{version}", content
 
 
 def retry_offer_message(session: Session, previous: Notification) -> tuple[str | None, str]:
@@ -321,10 +322,12 @@ def retry_offer_message(session: Session, previous: Notification) -> tuple[str |
                 or original.target_type != "offer" or original.target_id != previous.target_id):
             raise ValueError("原提醒无法核实，请刷新后查看")
         previous = original
-    if not (previous.template or "").startswith(("offer_pending_approval_v", "offer_draft_v")):
-        return previous.template, previous.content
     offer = session.get(Offer, previous.target_id)
-    if not offer or offer.application.status != ApplicationStatus.OFFER_PENDING or offer_expired(offer):
+    if not offer or offer.application.status in (ApplicationStatus.ONBOARDING_WITHDRAWN, ApplicationStatus.JOINED):
+        raise ValueError("该 Offer 的办理已结束，无需重发提醒")
+    if not (previous.template or "").startswith(tuple(REVIEW_TEMPLATES.values())):
+        return previous.template, previous.content
+    if offer.status not in REVIEW_TEMPLATES or offer.application.status != ApplicationStatus.OFFER_PENDING or offer_expired(offer):
         raise ValueError("该 Offer 已不需要此提醒")
     template, content = _offer_review_message(session, offer)
     if template != previous.template or not content:

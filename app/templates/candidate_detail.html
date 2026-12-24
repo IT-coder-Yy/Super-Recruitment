@@ -202,7 +202,7 @@
         <section class="tab-panel" data-tab-panel="interview">
           <div class="info-grid">
             <div class="info-item"><span>面试时间（北京）</span><strong>{{ (current.interview_time|appointment_time).strftime('%Y-%m-%d %H:%M') if current and current.interview_time else '未确认' }}</strong></div>
-            <div class="info-item"><span>面试方式</span><strong>{% if current and current.meeting_status == "mock_created" %}历史模拟会议{% elif current and current.meeting_status == 'real_closed' %}腾讯会议已结案{% elif current and current.meeting_url %}<a href="{{ current.meeting_url }}">打开腾讯会议</a>{% elif current and current.meeting_status == 'real_created' %}腾讯会议已结束{% elif current and current.meeting_status == 'onsite_confirmed' %}线下面试已确认{% elif current and current.meeting_status == 'onsite_cancelled' %}线下面试已取消{% else %}待确认{% endif %}</strong></div>
+            <div class="info-item"><span>面试方式</span><strong>{% if current and current.meeting_status == "mock_created" %}历史模拟会议{% elif current and current.meeting_status == 'real_closed' %}腾讯会议已结案{% elif current and current.meeting_url %}<a href="{{ current.meeting_url }}">打开腾讯会议</a>{% elif current and current.meeting_notice %}{{ current.meeting_notice }}{% elif current and current.meeting_status == 'onsite_confirmed' %}线下面试已确认{% elif current and current.meeting_status == 'onsite_cancelled' %}线下面试已取消{% else %}待确认{% endif %}</strong></div>
             <div class="info-item"><span>面试安排</span><strong><a href="/interviews?recruitment_type={{ current.recruitment_type if current else recruitment_type }}">查看排期与反馈</a></strong></div>
           </div>
         </section>

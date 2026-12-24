@@ -108,7 +108,8 @@ def test_reschedule_query_cancel_and_stale_submit_never_repeat(env, wire):
 
 
 @pytest.mark.parametrize("state", ["已结束", "MEETING_STATE_ENDED"])
-def test_update_timeout_can_be_verified_after_end_then_closed(env, wire, monkeypatch, state):
+@pytest.mark.parametrize("with_link", [False, True])
+def test_update_timeout_can_be_verified_after_end_then_closed(env, wire, monkeypatch, state, with_link):
     client, headers, _ = env
     calls, responses = wire
     record, ident, snapshot, data = prepared(env)
@@ -130,10 +131,15 @@ def test_update_timeout_can_be_verified_after_end_then_closed(env, wire, monkeyp
                      {"status": "MEETING_STATE_NULL"}, {"status": "已删除"}, {"status": "已取消"}):
         responses.append(httpx.Response(200, json=reply(changed, **{"status": state, **mismatch})))
         assert query(env, ident).status_code == 503
-    responses.append(httpx.Response(200, json=reply(changed, status=state, join_url=None)))
+    url = original_url if with_link else None
+    responses.append(httpx.Response(200, json=reply(changed, status=state, join_url=url)))
     assert query(env, ident).status_code == query(env, ident).status_code == 200
     with env[2]() as session:
         assert session.get(Interview, ident).meeting_url == original_url
+    for page in ("/interviews", f"/candidates/{record.candidate_id}"):
+        html = client.get(page).text
+        assert "腾讯会议已结束" in html and "打开腾讯会议" not in html
+        assert "改期或取消本次面试" not in html
     assert client.post(f"/api/interviews/{ident}/feedback", headers=headers,
                        data={"result": "不通过", "next_action": "reject", "comment": "岗位不符"}).status_code == 200
     path = f"/api/candidates/{record.candidate_id}/delete"

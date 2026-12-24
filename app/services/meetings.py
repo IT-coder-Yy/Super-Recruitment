@@ -22,6 +22,17 @@ CHANGE_PENDING = {"real_updating", "real_update_unknown", "real_cancelling", "re
 PENDING = CREATION_PENDING | CHANGE_PENDING
 
 
+def meeting_entry(interview: Interview | None) -> tuple[str | None, str | None]:
+    """历史链接只作记录。超过预定时间不代表已核实外部会议结束。"""
+    if not interview or interview.meeting_status != "real_created":
+        return None, None
+    if not interview.meeting_url or (interview.meeting_request or {}).get("ended"):
+        return None, "腾讯会议已结束"
+    if interview.confirmed_end_at and appointment_time(interview.confirmed_end_at) <= datetime.now(timezone.utc):
+        return None, "已过预定时段，请核实会议状态"
+    return interview.meeting_url, None
+
+
 def replace_invitation(session: Session, interview: Interview, *, actor: str = "HR") -> None:
     interview.booking_token = create_booking_token({"application_id": interview.application_id}, session_secret())
     write_audit_log(session, actor=actor, action="interview.booking_reissued", entity_type="interview",
@@ -335,7 +346,7 @@ def change_booking(session: Session, interview_id: int, *, action: str, revision
                 raise MeetingError("改期响应不能确认本场会议")
             # 官方修改响应只保证ID，不保证新时间；额外查询一次核对，不重试。
             result = adapter.get_meeting(meeting_id=meeting_id)
-            url = _verify_update(result, snapshot, meeting_id, interview.meeting_url)
+            url = _verify_update(result, snapshot, meeting_id)
         else:
             result = adapter.cancel_meeting(meeting_id)
             if result.get("cancelled") is not True:
@@ -358,13 +369,11 @@ def change_booking(session: Session, interview_id: int, *, action: str, revision
     return _complete_change(session, interview_id, snapshot, meeting_id, url)
 
 
-def _verify_update(result, snapshot, meeting_id, previous_url):
-    # 过了预定结束时间须明确已结束，未再提供入会链接时沿用原会议的已核实地址。
+def _verify_update(result, snapshot, meeting_id):
     change = snapshot["change"]
     ended = datetime.fromisoformat(change["end_time"]) <= datetime.now(timezone.utc)
-    if ended and not result.get("join_url"):
-        result = {**result, "join_url": previous_url}
-    return verified_meeting(result, {**snapshot, **change}, meeting_id, ended=ended)[1]
+    _, url = verified_meeting(result, {**snapshot, **change}, meeting_id, ended=ended)
+    return None if ended else url
 
 
 def _complete_change(session: Session, interview_id: int, requested: dict, meeting_id: str, url: str | None):
@@ -377,7 +386,10 @@ def _complete_change(session: Session, interview_id: int, requested: dict, meeti
         raise ValueError("会议变更已被处理，请刷新")
     if change["action"] == "update":
         # 响应已按收到时的时间核实，等待写锁跨过结束时间不应改变结果。
-        interview.meeting_url = url
+        if url is None:
+            snapshot["ended"] = True  # 保留历史链接，停止提供入会和改期入口。
+        else:
+            interview.meeting_url = url
         interview.meeting_status = "real_created"
     return _apply_change(session, interview, snapshot, change)
 
@@ -427,7 +439,7 @@ def reconcile_change(session: Session, interview: Interview):
             if str(result.get("meeting_id")) != meeting_id or result.get("status") != "MEETING_STATE_CANCELLED":
                 raise MeetingError("尚未确认取消；保留原占用")
         else:
-            url = _verify_update(result, snapshot, meeting_id, interview.meeting_url)
+            url = _verify_update(result, snapshot, meeting_id)
     except Exception as exc:
         interview = lock_record(session, Interview, interview_id)
         _audit(session, interview, "change_query_failed", error_type=type(exc).__name__)

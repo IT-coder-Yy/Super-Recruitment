@@ -14,7 +14,7 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import delete, desc, func, or_, select, tuple_, update
+from sqlalchemy import case, delete, desc, func, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, contains_eager, defer, joinedload, load_only, selectinload
 from starlette.middleware.sessions import SessionMiddleware
@@ -241,13 +241,13 @@ def _application_ids(recruitment_type: str):
     return statement
 
 
-def _followup_scope(application_ids):
-    return or_(
-        (FollowUpTask.target_type == "application") & FollowUpTask.target_id.in_(application_ids),
-        (FollowUpTask.target_type == "offer") & FollowUpTask.target_id.in_(select(Offer.id).where(Offer.application_id.in_(application_ids))),
-        (FollowUpTask.target_type == "onboarding") & FollowUpTask.target_id.in_(select(OnboardingTask.id).where(OnboardingTask.application_id.in_(application_ids))),
-        (FollowUpTask.target_type == "interview") & FollowUpTask.target_id.in_(select(Interview.id).where(Interview.application_id.in_(application_ids))),
-    )
+def _followup_application_id():
+    # 旧提醒直接关联面试、Offer 或入职事项，新提醒关联投递。
+    def linked(model):
+        return select(model.application_id).where(model.id == FollowUpTask.target_id).scalar_subquery()
+
+    return case({"application": FollowUpTask.target_id, "offer": linked(Offer),
+                 "onboarding": linked(OnboardingTask), "interview": linked(Interview)}, value=FollowUpTask.target_type)
 
 
 def startup() -> None:
@@ -660,7 +660,7 @@ def _navigation_counts(session: Session, recruitment_type: str) -> dict[str, int
     overdue = select(func.count(FollowUpTask.id)).where(FollowUpTask.status == FollowUpStatus.OPEN,
         FollowUpTask.due_at <= datetime.now(timezone.utc))
     if recruitment_type != "all":
-        overdue = overdue.where(_followup_scope(ids))
+        overdue = overdue.where(_followup_application_id().in_(ids))
     failed = select(func.count(Notification.id)).where(Notification.status == NotificationStatus.FAILED)
     return dict(session.execute(select(pending.scalar_subquery().label("pending_review"),
         overdue.scalar_subquery().label("overdue"), failed.scalar_subquery().label("notification_failed"))).mappings().one())
@@ -1426,19 +1426,44 @@ def _followup_paused(task, archived):
 
 def _followup_query(request, archived):
     recruitment_type = _recruitment_type(request)
-    is_archived = _followup_scope(select(Application.id).join(Application.candidate).where(Candidate.archived))
-    query = select(FollowUpTask, is_archived.label("archived"))
+    is_archived = func.coalesce(Candidate.archived, False)
+    query = (select(FollowUpTask, is_archived.label("archived"),
+                    func.coalesce(User.username, FollowUpTask.owner).label("owner"))
+             .select_from(FollowUpTask).outerjoin(Application, Application.id == _followup_application_id())
+             .outerjoin(User, User.id == Application.owner_user_id)
+             .outerjoin(Application.candidate))
     if recruitment_type != "all":
-        query = query.where(_followup_scope(_application_ids(recruitment_type)))
+        query = query.where(Application.id.in_(_application_ids(recruitment_type)))
     return query if archived is None else query.where(is_archived == archived)
+
+
+def _followup_action(row):
+    task = row.FollowUpTask
+    scope = f"recruitment_type={row.recruitment_type}"
+    if task.target_type == "interview" or (task.rule_code.startswith("interview_") and row.interview_id):
+        ident = task.target_id if task.target_type == "interview" else row.interview_id
+        label = "填写反馈" if task.rule_code == "interview_feedback_pending" else "查看预约"
+        return label, f"/interviews?{scope}&interview_id={ident}#interview-{ident}"
+    if task.target_type == "offer" or (task.rule_code.startswith("offer_") and row.offer_id):
+        ident = task.target_id if task.target_type == "offer" else row.offer_id
+        return "查看 Offer", f"/offers?{scope}&offer_id={ident}"
+    if task.target_type == "onboarding" or task.rule_code.startswith("onboarding_"):
+        return "办理入职", f"/onboarding?{scope}&application_id={row.application_id}#onboarding-{row.application_id}"
+    if task.rule_code == "exam_pending":
+        return "办理考试", f"/exams?{scope}&application_id={row.application_id}"
+    return "处理投递", f"/candidates/{row.candidate_id}?application_id={row.application_id}#application-{row.application_id}"
 
 
 @app.get("/follow-ups")
 def followups_page(request: Request, session: Session = Depends(get_db)):
-    rows = session.execute(_followup_query(request, None).order_by(FollowUpTask.status, FollowUpTask.due_at)).all()
-    return _render(request, session, "follow_ups.html", "follow_ups", tasks=[task for task, _ in rows],
-                   archived_ids={task.id for task, archived in rows if archived},
-                   paused_ids={task.id for task, archived in rows if _followup_paused(task, archived)})
+    query = _followup_query(request, None).outerjoin(Application.job).add_columns(
+        Application.id.label("application_id"), Candidate.id.label("candidate_id"), Candidate.name,
+        Job.title, Job.recruitment_type,
+        latest_application_record_id(Interview, Interview.booking_number.desc()).label("interview_id"),
+        latest_application_record_id(Offer, Offer.created_at.desc(), Offer.id.desc()).label("offer_id"))
+    rows = session.execute(query.order_by(FollowUpTask.status, FollowUpTask.due_at)).all()
+    return _render(request, session, "follow_ups.html", "follow_ups", tasks=rows,
+                   followup_paused=_followup_paused, followup_action=_followup_action)
 
 
 def _audit_page(session: Session, filters: AuditListParams):
@@ -2538,12 +2563,12 @@ def followups_api(request: Request, archived: bool | None = None, session: Sessi
             "status": task.status.value,
             "archived": is_archived,
             "paused": _followup_paused(task, is_archived),
-            "owner": task.owner,
+            "owner": owner,
             "reason": task.reason,
             "suggested_action": task.suggested_action,
             "due_at": beijing_time(task.due_at).isoformat() if task.due_at else None,
         }
-        for task, is_archived in tasks
+        for task, is_archived, owner in tasks
     ]
 
 

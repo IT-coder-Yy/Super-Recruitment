@@ -6,9 +6,11 @@ import smtplib
 import pytest
 from sqlalchemy import select
 
-from app.models import ApplicationStatus, FollowUpStatus, FollowUpTask, Notification, Offer, OfferStatus, OnboardingTask, utc_now
+from app.models import ApplicationStatus, FollowUpStatus, FollowUpTask, Notification, NotificationStatus, Offer, OfferStatus, OnboardingTask, utc_now
+from app.ownership import account_scope
 from app.services.offers import scan_offer_onboarding_reminders
 from app.services.periodic import recover_inflight, run_followups
+from tests.test_account_isolation import secure_env, upload
 from tests.test_demo_contracts import delivery_fields, env, post, ready_offer
 
 
@@ -46,6 +48,44 @@ def test_review_warns_when_wecom_fails_without_undoing_decision(env, monkeypatch
         assert "企业微信提醒发送失败" in result["message"]
     with factory() as session:
         assert session.get(Offer, offer.id).status == OfferStatus.DRAFT
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_offer_reply_and_retry_commit_before_wecom(secure_env, monkeypatch, accepted):
+    a, b, ha, hb, factory, (owner, _) = secure_env
+    other = upload(b, hb)
+    with account_scope(owner), factory() as db:
+        offer, _ = ready_offer(db)
+    url = post(a, ha, f"/api/offers/{offer.id}/share", version=1)["offer_url"] + "/respond"
+    attempts = []
+
+    def send(_):
+        with factory() as db:
+            assert db.get(Offer, offer.id).status == (OfferStatus.ACCEPTED if accepted else OfferStatus.DECLINED)
+            notice = db.scalars(select(Notification).filter_by(status=NotificationStatus.SENDING)).one()
+            attempts.append(notice.id)
+        # 在通知返回之前让另一位 HR 完成写入，不依赖机器速度判断锁是否被释放。
+        path = f"/api/candidates/{other['candidate_id']}"
+        version = b.get(path).json()["structured_data"]["revision"]
+        post(b, hb, path + "/supplement", version=version, note=f"备注 {notice.id}")
+        if len(attempts) == 1:
+            return {"ok": False, "error": {"message": "调用超时"}}
+        raise RuntimeError("模拟进程中断")
+
+    monkeypatch.setattr("app.services.offers.send_wecom_notification", send)
+    for _ in range(2):
+        assert a.post(url, data={"accepted": str(accepted).lower()}, follow_redirects=False).status_code == 303
+    retry = f"/api/notifications/{attempts[0]}/retry"
+    with pytest.raises(RuntimeError, match="模拟进程中断"):
+        a.post(retry, headers=ha)
+    with factory.begin() as db:
+        recover_inflight(db)
+    result = post(a, ha, retry)
+    assert result["status"] == "unknown" and attempts == [attempts[0], result["notification_id"]]
+    post(a, ha, f"/api/notifications/{attempts[1]}/verify", delivered="true", note="群内核实")
+    with factory() as db:
+        assert db.get(Notification, attempts[1]).status == NotificationStatus.SENT
+        assert db.get(Offer, offer.id).sent_at is None
 
 
 def test_returned_version_and_stale_send_forms_cannot_release(env, monkeypatch):

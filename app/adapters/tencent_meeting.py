@@ -135,17 +135,12 @@ class TencentMeetingAdapter:
         return self._call("cancel_meeting", {"meeting_id": meeting_id})
 
 
-def verified_meeting(result: dict, snapshot: dict, known_id: str | None = None, *, ended: bool = False) -> tuple[str, str]:
-    """不以 HTTP 成功代替建会成功；绑定本次独有主题、时间与官方入会地址。"""
+def verified_meeting(result: dict, snapshot: dict, known_id: str | None = None, *, ended: bool = False) -> tuple[str, str | None]:
+    """核对会议身份、独有主题和时间。已结束的会议可能不再提供入会地址。"""
     try:
-        meeting_id, url = str(result["meeting_id"] or ""), result["join_url"]
-        parsed = urlsplit(url)
+        meeting_id, url = str(result["meeting_id"] or ""), result.get("join_url")
         if (not meeting_id.isascii() or not meeting_id.isdigit() or len(meeting_id) > 20
                 or (known_id and meeting_id != known_id)
-                or parsed.scheme != "https" or parsed.hostname != "meeting.tencent.com"
-                or parsed.username or parsed.password or parsed.port not in (None, 443)
-                or not parsed.path.startswith("/dm/") or parsed.path.startswith("/dm/mock-")
-                or not parsed.path.removeprefix("/dm/") or any(c.isspace() for c in url)
                 or result["subject"] != snapshot["subject"]
                 or (result.get("status") not in ENDED_STATES if ended else result.get("status") in CLOSED_STATES)):
             raise ValueError
@@ -153,6 +148,14 @@ def verified_meeting(result: dict, snapshot: dict, known_id: str | None = None, 
             actual = datetime.fromisoformat(result[field].replace("Z", "+00:00"))
             if actual.tzinfo is None or actual != datetime.fromisoformat(snapshot[field]):
                 raise ValueError
+        if ended and (known_id or result.get("meeting_code")) and url in (None, ""):
+            return meeting_id, None
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" or parsed.hostname != "meeting.tencent.com"
+                or parsed.username or parsed.password or parsed.port not in (None, 443)
+                or not parsed.path.startswith("/dm/") or parsed.path.startswith("/dm/mock-")
+                or not parsed.path.removeprefix("/dm/") or any(c.isspace() for c in url)):
+            raise ValueError
         return meeting_id, url
     except (ValueError, KeyError, TypeError, AttributeError):
         raise MeetingError("会议与本次预约不一致或链接无效，请核实后再关联") from None

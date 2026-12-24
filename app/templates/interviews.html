@@ -42,8 +42,8 @@
     {% endif %}
     {% if interview.meeting_status == 'mock_created' %}<p>历史模拟会议</p>{% endif %}
     {% if interview.meeting_status in ['real_created','onsite_confirmed'] %}
-    {% if not onsite %}<p><span class="status status-success">真实会议已创建</span> <a class="button button-sm" href="{{ interview.meeting_url }}" target="_blank" rel="noopener">打开腾讯会议</a></p>{% endif %}
-    {% if interview.status.value == 'confirmed' and interview.meeting_request %}
+    {% if not onsite %}<p>{% if interview.meeting_url %}<span class="status status-success">真实会议已创建</span> <a class="button button-sm" href="{{ interview.meeting_url }}" target="_blank" rel="noopener">打开腾讯会议</a>{% else %}腾讯会议已结束{% endif %}</p>{% endif %}
+    {% if interview.status.value == 'confirmed' and interview.meeting_request and (onsite or interview.meeting_url) %}
     <details class="workflow-disclosure"><summary>改期或取消本次面试</summary><div class="surface-body">
       <p class="card-subtitle">请先与候选人协商。{{ '改期会更新面试日历' if onsite else '改期会修改原会议并查询核对' }}，取消后回到待排期。请手动通知候选人。</p>
       <form class="inline-form" method="post" action="/api/interviews/{{ interview.id }}/meeting/change">

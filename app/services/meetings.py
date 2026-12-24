@@ -214,7 +214,8 @@ def _accept_result(session, interview_id, snapshot, result, *, remember_id=False
         raise ValueError("建会记录已变化，请重新核实")
     meeting_id, url = None, None
     try:
-        meeting_id, url = verified_meeting(result, snapshot, interview.meeting_id)
+        ended = not remember_id and datetime.fromisoformat(snapshot["end_time"]) <= datetime.now(timezone.utc)
+        meeting_id, url = verified_meeting(result, snapshot, interview.meeting_id, ended=ended)
         if session.scalar(select(Interview.id).where(Interview.meeting_id == meeting_id, Interview.id != interview_id)):
             raise MeetingError("该会议已关联其他面试，请核实")
     except MeetingError:
@@ -236,8 +237,9 @@ def _accept_result(session, interview_id, snapshot, result, *, remember_id=False
     if slot is None or slot.interview_id != interview.id or interview.application.status != ApplicationStatus.SCHEDULING:
         raise ValueError("预约资料已变化，请人工核实")
     interview.meeting_id = meeting_id
-    complete_booking(session, interview, slot, url)
-    _audit(session, interview, "confirmed", meeting_id=meeting_id)
+    # 迟核实的会议只补登记，保留结束状态供审计，不再提供入会入口。
+    complete_booking(session, interview, slot, None if ended else url)
+    _audit(session, interview, "confirmed", meeting_id=meeting_id, ended=ended)
     session.commit()
     return interview
 

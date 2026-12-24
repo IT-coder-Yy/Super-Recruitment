@@ -226,7 +226,7 @@ def test_local_resume_upload_parse_preview_and_confirm(
     confirmed = authenticated_client.post(
         f"/api/import/tasks/{task_id}/confirm",
         headers=_csrf_headers(authenticated_client),
-        data={"start_evaluation": "false"},
+        data={"start_evaluation": "false", "version": task["preview"]["revision"]},
     )
     assert confirmed.status_code == 200
     candidate_id = confirmed.json()["candidate_id"]
@@ -251,14 +251,15 @@ def test_candidate_supplement_and_delete(
     )
     assert upload.status_code == 200
     task_id = upload.json()["task"]["id"]
-    assert authenticated_client.post(
+    parsed = authenticated_client.post(
         f"/api/import/tasks/{task_id}/parse",
         headers=_csrf_headers(authenticated_client),
-    ).status_code == 200
+    )
+    assert parsed.status_code == 200
     confirmed = authenticated_client.post(
         f"/api/import/tasks/{task_id}/confirm",
         headers=_csrf_headers(authenticated_client),
-        data={"start_evaluation": "false"},
+        data={"start_evaluation": "false", "version": parsed.json()["task"]["preview"]["revision"]},
     )
     assert confirmed.status_code == 200
     candidate_id = confirmed.json()["candidate_id"]
@@ -317,15 +318,16 @@ def test_local_resume_confirm_can_start_evaluation(
     )
     assert upload.status_code == 200
     task_id = upload.json()["task"]["id"]
-    assert authenticated_client.post(
+    parsed = authenticated_client.post(
         f"/api/import/tasks/{task_id}/parse",
         headers=_csrf_headers(authenticated_client),
-    ).status_code == 200
+    )
+    assert parsed.status_code == 200
 
     confirmed = authenticated_client.post(
         f"/api/import/tasks/{task_id}/confirm",
         headers=_csrf_headers(authenticated_client),
-        data={"start_evaluation": "true"},
+        data={"start_evaluation": "true", "version": parsed.json()["task"]["preview"]["revision"]},
     )
     assert confirmed.status_code == 200
     payload = confirmed.json()
@@ -409,15 +411,16 @@ def test_offer_and_onboarding_full_loop(
     )
     assert upload.status_code == 200
     task_id = upload.json()["task"]["id"]
-    assert authenticated_client.post(
+    parsed = authenticated_client.post(
         f"/api/import/tasks/{task_id}/parse",
         headers=_csrf_headers(authenticated_client),
-    ).status_code == 200
+    )
+    assert parsed.status_code == 200
 
     confirmed = authenticated_client.post(
         f"/api/import/tasks/{task_id}/confirm",
         headers=_csrf_headers(authenticated_client),
-        data={"start_evaluation": "true"},
+        data={"start_evaluation": "true", "version": parsed.json()["task"]["preview"]["revision"]},
     )
     assert confirmed.status_code == 200
     application_id = confirmed.json()["application_id"]

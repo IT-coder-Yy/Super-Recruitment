@@ -62,7 +62,7 @@ def latest_application_record_id(model, *ordering):
 def pending_feedback(now: datetime):
     """预约时间按北京时间存储。只取当前轮已结束、还没提交反馈的面试。"""
     return (
-        (Interview.id == latest_application_record_id(Interview, Interview.round.desc()))
+        (Interview.id == latest_application_record_id(Interview, Interview.booking_number.desc()))
         & (Interview.status == InterviewStatus.CONFIRMED)
         & (Interview.confirmed_end_at <= _utc(now).astimezone(ZoneInfo(DEFAULT_TIMEZONE)))
         & (Interview.feedback.is_(None) | (Interview.feedback == JSON.NULL) | (Interview.feedback == {}))

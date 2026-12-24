@@ -237,6 +237,7 @@ class EvaluationRead(ORMModel):
 
 class InterviewCreate(BaseModel):
     round: int = Field(default=1, ge=1)
+    booking_number: int | None = Field(default=None, ge=1)
     interviewers: list[dict[str, Any]] = Field(default_factory=list)
     booking_token: str | None = Field(default=None, max_length=255)
     booking_token_expires_at: datetime | None = None

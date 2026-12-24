@@ -228,13 +228,27 @@ def prepare_upgrade(engine: Engine) -> Path | None:
         for column, ddl in columns.items()
         if column not in {item["name"] for item in inspector.get_columns(table)}
     ]
+    interviews = {c["name"] for c in inspector.get_columns("interviews")} if "interviews" in tables else set()
+    split_rounds = "round" in interviews and "booking_number" not in interviews
     backup = None
     with engine.connect() as connection:
         version_pending = ("app_schema_versions" not in tables or
                            connection.scalar(text("SELECT COUNT(*) FROM app_schema_versions WHERE version BETWEEN 1 AND 13")) != 13)
-    if (pending or version_pending) and engine.dialect.name == "sqlite" and engine.url.database not in (None, ":memory:"):
+    if (pending or version_pending or split_rounds) and engine.dialect.name == "sqlite" and engine.url.database not in (None, ":memory:"):
         backup = backup_database(engine)
     with engine.begin() as connection:
+        if split_rounds:
+            # 旧轮次是唯一的预约序号。连同唯一约束一起改名，保留每次取消及其时段。
+            with connection.begin_nested():
+                connection.exec_driver_sql("ALTER TABLE interviews RENAME COLUMN round TO booking_number")
+                connection.exec_driver_sql("ALTER TABLE interviews ADD COLUMN round INTEGER NOT NULL DEFAULT 1")
+                connection.exec_driver_sql("""
+                    UPDATE interviews SET round = booking_number - (
+                        SELECT COUNT(*) FROM interviews AS prior
+                        WHERE prior.application_id = interviews.application_id AND prior.status = 'cancelled'
+                          AND prior.booking_number < interviews.booking_number
+                    ) WHERE booking_number > 1
+                """)
         for table, column, ddl in pending:
             connection.exec_driver_sql(f'ALTER TABLE "{table}" ADD COLUMN "{column}" {ddl}')
         if ("audit_logs", "purged_at", "DATETIME") in pending and "import_tasks" in tables:

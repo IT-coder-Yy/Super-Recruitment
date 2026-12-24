@@ -444,7 +444,7 @@ def _candidate_rows(session, candidate):
 def _application_row(application: Application, can_screen_manually: bool) -> dict[str, Any]:
     evaluation = _latest(application.evaluations)
     attempt = max(application.evaluation_attempts, key=lambda a: a.id) if application.evaluation_attempts else None
-    interview = max(application.interviews, key=lambda item: item.round) if application.interviews else None
+    interview = max(application.interviews, key=lambda item: item.booking_number, default=None)
     row = _summary_row(application, evaluation, attempt, interview, can_screen_manually)
     row["offer_id"] = max((item.id for item in application.offers), default=None)
     return row
@@ -490,7 +490,7 @@ def _applications_query(ids):
     return (select(Application, Evaluation, EvaluationAttempt, Interview).select_from(Application)
         .outerjoin(Evaluation, Evaluation.id == latest_application_record_id(Evaluation, Evaluation.created_at.desc(), Evaluation.id.desc()))
         .outerjoin(EvaluationAttempt, EvaluationAttempt.id == latest_application_record_id(EvaluationAttempt, EvaluationAttempt.id.desc()))
-        .outerjoin(Interview, Interview.id == latest_application_record_id(Interview, Interview.round.desc()))
+        .outerjoin(Interview, Interview.id == latest_application_record_id(Interview, Interview.booking_number.desc()))
         .where(Application.id.in_(ids))
         .options(joinedload(Application.candidate).load_only(Candidate.name, Candidate.email, Candidate.phone),
                  joinedload(Application.job).load_only(Job.title, Job.recruitment_type),
@@ -1937,11 +1937,16 @@ def schedule_application(
             {"application_id": application.id},
             SESSION_SECRET,
         )
+        last = max(application.interviews, key=lambda i: i.booking_number, default=None)
+        round_number = last.round if last else 1
+        if last and (last.feedback or {}).get("next_action") == "next_round":
+            round_number += 1
         interview, _ = create_interview(
             session,
             application.id,
             InterviewCreate(
-                round=max((i.round for i in application.interviews), default=0) + 1,
+                round=round_number,
+                booking_number=last.booking_number + 1 if last else 1,
                 booking_token=token,
                 booking_token_expires_at=datetime.now(timezone.utc) + timedelta(hours=48),
             ),

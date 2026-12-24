@@ -80,9 +80,10 @@ from app.models import (
     OnboardingStatus,
     OnboardingTask,
     User,
+    sqlite_timestamp,
 )
-from app.schemas import (CandidateListParams, EvaluationCreate, EvaluationDimension, ExportParams, InterviewCreate,
-                         InterviewSlotCreate, OfferListParams, OnboardingListParams)
+from app.schemas import (AuditListParams, CandidateListParams, EvaluationCreate, EvaluationDimension, ExportParams,
+                         InterviewCreate, InterviewSlotCreate, ListParams, OfferListParams, OnboardingListParams)
 from app.workbench import STAGES, appointment_time, build_workbench_context, latest_application_record_id, pending_feedback
 from app.interview_calendar import build_interview_calendar
 from app.services.auth import current_actor, current_user_id, normalize_username, verify_password
@@ -1251,7 +1252,7 @@ def _active_reviewer_id(user_id: int):
                                  User.is_admin | User.can_approve_offers).correlate(None).scalar_subquery()
 
 
-def _set_web_limit(request: Request, filters: OfferListParams | OnboardingListParams):
+def _set_web_limit(request: Request, filters: ListParams):
     # 网页默认每页 20 条，接口保留原有的 200 条。
     if "limit" not in request.query_params:
         filters.limit = 20
@@ -1417,12 +1418,34 @@ def followups_page(request: Request, session: Session = Depends(get_db)):
                    paused_ids={task.id for task, archived in rows if _followup_paused(task, archived)})
 
 
+def _audit_page(session: Session, filters: AuditListParams):
+    query = select(AuditLog)
+    if keyword := filters.q.strip():
+        query = query.where(or_(*(column.icontains(keyword, autoescape=True)
+                                  for column in (AuditLog.actor, AuditLog.action, AuditLog.entity_type))))
+    if actor := filters.actor.strip():
+        query = query.where(AuditLog.actor.icontains(actor, autoescape=True))
+    if filters.action:
+        query = query.where(AuditLog.action == filters.action)
+    if filters.entity_id:
+        query = query.where(AuditLog.entity_id == filters.entity_id)
+    beijing = ZoneInfo("Asia/Shanghai")
+    if filters.date_from and filters.date_from > datetime.min.date():
+        start = datetime.combine(filters.date_from, datetime.min.time(), beijing)
+        query = query.where(AuditLog.created_at >= sqlite_timestamp(start.astimezone(timezone.utc)))
+    if filters.date_to:
+        end = datetime.combine(filters.date_to, datetime.max.time(), beijing)
+        query = query.where(AuditLog.created_at <= end.astimezone(timezone.utc))
+    return _queue_page(session, query.order_by(AuditLog.created_at.desc(), AuditLog.id.desc()), filters)
+
+
 @app.get("/audit")
-def audit_page(request: Request, session: Session = Depends(get_db)):
-    logs = session.scalars(
-        select(AuditLog).order_by(desc(AuditLog.created_at)).limit(200)
-    ).all()
-    return _render(request, session, "audit.html", "audit", logs=logs)
+def audit_page(request: Request, filters: Annotated[AuditListParams, Query()], session: Session = Depends(get_db)):
+    _set_web_limit(request, filters)
+    pager = _audit_page(session, filters)
+    actors = session.scalars(select(AuditLog.actor).distinct().order_by(AuditLog.actor)).all()
+    actions = session.scalars(select(AuditLog.action).distinct().order_by(AuditLog.action)).all()
+    return _render(request, session, "audit.html", "audit", logs=pager["rows"], pager=pager, actors=actors, actions=actions)
 
 
 @app.get("/settings")
@@ -2578,10 +2601,10 @@ def dashboard_summary(request: Request, session: Session = Depends(get_db)) -> d
 
 
 @app.get("/api/audit")
-def audit_api(session: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    logs = session.scalars(
-        select(AuditLog).order_by(desc(AuditLog.created_at)).limit(200)
-    ).all()
+def audit_api(response: Response, filters: Annotated[AuditListParams, Query()],
+              session: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    pager = _audit_page(session, filters)
+    response.headers["X-Total-Count"] = str(pager["total"])
     return [
         {
             "id": log.id,
@@ -2592,7 +2615,7 @@ def audit_api(session: Session = Depends(get_db)) -> list[dict[str, Any]]:
             "details": log.details,
             "created_at": beijing_time(log.created_at).isoformat(),
         }
-        for log in logs
+        for log in pager["rows"]
     ]
 
 

@@ -566,6 +566,12 @@ def post(client, headers, path, **values):
     return result.json()
 
 
+def parse_and_confirm(client, headers, task_id, *, start_evaluation=False):
+    path = f"/api/import/tasks/{task_id}"
+    preview = post(client, headers, path + "/parse")["task"]["preview"]
+    return post(client, headers, path + "/confirm", version=preview["revision"], start_evaluation=start_evaluation)
+
+
 def early_feedback():
     return dict(actual_confirmed=True, actual_end_at=utc_now().isoformat(), actual_reason="双方协商提前面试")
 

@@ -18,7 +18,7 @@ from app import db as app_db  # noqa: E402
 from app.main import app  # noqa: E402
 from app.accounts import create_account
 from tests.workflow_support import install_transports, provision_account
-from tests.test_demo_contracts import early_feedback
+from tests.test_demo_contracts import early_feedback, parse_and_confirm
 from app.services import imports as import_service  # noqa: E402
 from app.services.scheduling import DEFAULT_TIMEZONE  # noqa: E402
 
@@ -251,18 +251,7 @@ def test_candidate_supplement_and_delete(
     )
     assert upload.status_code == 200
     task_id = upload.json()["task"]["id"]
-    parsed = authenticated_client.post(
-        f"/api/import/tasks/{task_id}/parse",
-        headers=_csrf_headers(authenticated_client),
-    )
-    assert parsed.status_code == 200
-    confirmed = authenticated_client.post(
-        f"/api/import/tasks/{task_id}/confirm",
-        headers=_csrf_headers(authenticated_client),
-        data={"start_evaluation": "false", "version": parsed.json()["task"]["preview"]["revision"]},
-    )
-    assert confirmed.status_code == 200
-    candidate_id = confirmed.json()["candidate_id"]
+    candidate_id = parse_and_confirm(authenticated_client, _csrf_headers(authenticated_client), task_id)["candidate_id"]
 
     version = authenticated_client.get(f"/api/candidates/{candidate_id}").json()["structured_data"]["revision"]
     supplemented = authenticated_client.post(
@@ -318,19 +307,7 @@ def test_local_resume_confirm_can_start_evaluation(
     )
     assert upload.status_code == 200
     task_id = upload.json()["task"]["id"]
-    parsed = authenticated_client.post(
-        f"/api/import/tasks/{task_id}/parse",
-        headers=_csrf_headers(authenticated_client),
-    )
-    assert parsed.status_code == 200
-
-    confirmed = authenticated_client.post(
-        f"/api/import/tasks/{task_id}/confirm",
-        headers=_csrf_headers(authenticated_client),
-        data={"start_evaluation": "true", "version": parsed.json()["task"]["preview"]["revision"]},
-    )
-    assert confirmed.status_code == 200
-    payload = confirmed.json()
+    payload = parse_and_confirm(authenticated_client, _csrf_headers(authenticated_client), task_id, start_evaluation=True)
     assert payload["evaluation"]["evaluation_id"]
     assert payload["evaluation"]["total_score"] >= 0
 
@@ -411,19 +388,8 @@ def test_offer_and_onboarding_full_loop(
     )
     assert upload.status_code == 200
     task_id = upload.json()["task"]["id"]
-    parsed = authenticated_client.post(
-        f"/api/import/tasks/{task_id}/parse",
-        headers=_csrf_headers(authenticated_client),
-    )
-    assert parsed.status_code == 200
-
-    confirmed = authenticated_client.post(
-        f"/api/import/tasks/{task_id}/confirm",
-        headers=_csrf_headers(authenticated_client),
-        data={"start_evaluation": "true", "version": parsed.json()["task"]["preview"]["revision"]},
-    )
-    assert confirmed.status_code == 200
-    application_id = confirmed.json()["application_id"]
+    confirmed = parse_and_confirm(authenticated_client, _csrf_headers(authenticated_client), task_id, start_evaluation=True)
+    application_id = confirmed["application_id"]
 
     decision = authenticated_client.post(
         f"/api/applications/{application_id}/decision",
@@ -440,7 +406,7 @@ def test_offer_and_onboarding_full_loop(
             data={"job_id": job_id, "kind": kind, "title": "虚构试卷", "url": "https://exam.example.test/paper"})
         assert created.status_code == 200, created.text
         resource_id = created.json()["resource_id"]
-        revision = authenticated_client.get(f"/api/candidates/{confirmed.json()['candidate_id']}").json()["structured_data"]["revision"]
+        revision = authenticated_client.get(f"/api/candidates/{confirmed['candidate_id']}").json()["structured_data"]["revision"]
         sent_exam = authenticated_client.post(f"/api/applications/{application_id}/exams/send", headers=_csrf_headers(authenticated_client),
             data={"resource_id": resource_id, "candidate_revision": revision})
         assert sent_exam.json()["status"] == "sent", sent_exam.text

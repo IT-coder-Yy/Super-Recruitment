@@ -178,6 +178,9 @@ def _scan_applications(session, now, started_at):
                          "status_changed_at": _utc(application.status_changed_at), "onboarding_date": extra.get("expected_date"),
                          "interview_end_at": appointment_time(end) if end else None})
         desired = scan_followups(rows, rules=RULES, now=now)
+        # 旧库可能复用投递编号。新窗口加上投递创建时间，交接经办人时仍是同一份投递。
+        for entry in desired:
+            entry["window_key"] += "/" + sources[entry["target_id"]][0].isoformat()
         existing = _reconcile_followups(session, desired, after_id, last_id, now=now, started_at=started_at)
         session.commit()
         for entry in desired:
@@ -215,18 +218,21 @@ def _reconcile_followups(session, desired, after_id, last_id, *, now, started_at
     existing = set()
     relevant = FollowUpTask.status == FollowUpStatus.OPEN
     if active:
-        relevant |= FollowUpTask.window_key.between(min(active.values()), max(active.values()))
-    tasks = select(FollowUpTask.id, FollowUpTask.target_id, FollowUpTask.rule_code,
-                   FollowUpTask.window_key, FollowUpTask.status).where(
-        FollowUpTask.target_type == "application", FollowUpTask.target_id > after_id, relevant)
+        # 同一投递的旧提醒只有窗口时间，手动完成后也要参与去重。
+        relevant |= FollowUpTask.window_key.between(min(active.values()).partition("/")[0], max(active.values()))
+    # 外连接保留失效提醒。若编号已被另一份投递复用，旧提醒匹配不到当前投递。
+    tasks = (select(FollowUpTask.id, Application.id.label("application_id"), FollowUpTask.rule_code,
+                    FollowUpTask.window_key, FollowUpTask.status)
+             .outerjoin(Application, _followup_target(Application, keep_unknown=True))
+             .where(FollowUpTask.target_type == "application", FollowUpTask.target_id > after_id, relevant))
     if last_id is not None:
         tasks = tasks.where(FollowUpTask.target_id <= last_id)
     for group in session.execute(tasks.execution_options(yield_per=BATCH_SIZE)).partitions():
         closing = []
         for task in group:
-            key = (task.target_id, task.rule_code)
+            key = (task.application_id, task.rule_code)
             window = active.get(key)
-            if window == task.window_key:
+            if window and task.window_key in (window, window.partition("/")[0]):
                 existing.add(key)
             elif task.status == FollowUpStatus.OPEN and task.rule_code in codes and (window is None or task.rule_code in REVIEW_RULES):
                 closing.append(task.id)

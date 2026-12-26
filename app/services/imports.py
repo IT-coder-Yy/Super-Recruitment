@@ -273,8 +273,8 @@ def confirm_import_task(
         return application
     if task.status != ImportTaskStatus.NEEDS_REVIEW or not task.preview_json:
         raise ValueError("请先完成解析预览，再确认入库")
-    if version is not None and version != task.preview_json.get("revision", 0):
-        raise ValueError("预览已更新，请刷新后确认")
+    if version is None or version != task.preview_json.get("revision"):
+        raise ValueError("预览版本缺失或已更新，请刷新后确认")
 
     structured = dict(task.preview_json)
     structured["confirmed"] = True

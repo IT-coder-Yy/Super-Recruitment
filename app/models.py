@@ -566,7 +566,7 @@ class EvaluationAttempt(AccountOwned, TimestampMixin, Base):
 class Interview(AccountOwned, TimestampMixin, Base):
     __tablename__ = "interviews"
     __table_args__ = (
-        UniqueConstraint("application_id", "round", name="uq_interview_round"),
+        UniqueConstraint("application_id", "booking_number", name="uq_interview_booking"),
         Index("ix_interviews_status", "status"),
         Index("ix_interviews_confirmed_start", "confirmed_start_at"),
         Index("uq_interview_meeting_id_idx", "meeting_id", unique=True),
@@ -578,6 +578,7 @@ class Interview(AccountOwned, TimestampMixin, Base):
         ForeignKey("applications.id", ondelete="CASCADE"), nullable=False
     )
     round: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    booking_number: Mapped[int] = mapped_column(Integer, default=lambda ctx: ctx.get_current_parameters()["round"])
     status: Mapped[InterviewStatus] = mapped_column(
         enum_column(InterviewStatus, name="interview_status"),
         default=InterviewStatus.DRAFT,
@@ -818,6 +819,7 @@ class AuditLog(AccountOwned, Base):
     __tablename__ = "audit_logs"
     __table_args__ = (
         Index("ix_audit_entity", "entity_type", "entity_id"),
+        Index("ix_audit_owner_entity_action", "owner_user_id", "entity_type", "entity_id", "action"),
         Index("ix_audit_created_at", "created_at"),
         Index("ix_audit_purged_at_owner", "purged_at", "owner_user_id"),
     )

@@ -3,9 +3,22 @@
 {% block page_title %}审计日志{% endblock %}
 {% block page_subtitle %}操作人、Agent、对象、结果与错误追溯{% endblock %}
 {% block content %}
-<article class="workflow-page work-surface workflow-table"><header class="surface-header"><div><h2 class="surface-title">操作记录</h2><p class="card-subtitle">最近 {{ logs|length }} 条记录，敏感内容已脱敏。</p></div></header>
-<div class="toolbar workflow-toolbar" aria-label="审计筛选"><div class="search-field"><svg class="icon search-icon" aria-hidden="true"><use href="/static/icons.svg#search"/></svg><input class="input" placeholder="搜索操作、对象或操作者" data-filter-table="#auditTable" aria-label="搜索审计日志"></div><select class="select" aria-label="操作者筛选" data-table-select="#auditTable" data-column="1"><option value="">全部操作者</option>{% for log in logs|unique(attribute='actor') %}<option>{{ log.actor }}</option>{% endfor %}</select><select class="select" aria-label="操作筛选" data-table-select="#auditTable" data-column="2"><option value="">全部操作</option>{% for log in logs|unique(attribute='action') %}<option>{{ log.action }}</option>{% endfor %}</select></div>
+{% set filters = pager.params %}
+<article class="workflow-page work-surface workflow-table"><header class="surface-header"><div><h2 class="surface-title">操作记录 <span class="count-badge">{{ pager.total }}</span></h2><p class="card-subtitle">按北京时间筛选，包含起止日期当天。</p></div></header>
+<form method="get" class="toolbar workflow-toolbar" aria-label="审计筛选">
+  <input type="hidden" name="limit" value="{{ filters.limit }}">
+  <div class="search-field"><svg class="icon search-icon" aria-hidden="true"><use href="/static/icons.svg#search"/></svg><input class="input" type="search" name="q" value="{{ filters.q }}" placeholder="搜索操作、对象类型或操作者" aria-label="搜索审计日志"></div>
+  <label>操作者<input class="input" type="search" name="actor" value="{{ filters.actor }}" list="audit-actors"></label>
+  <datalist id="audit-actors">{% for actor in actors %}<option value="{{ actor }}">{% endfor %}</datalist>
+  <select class="select" name="action" aria-label="操作筛选"><option value="">全部操作</option>{% for action in actions %}<option {% if filters.action == action %}selected{% endif %}>{{ action }}</option>{% endfor %}</select>
+  <label>单号 / 对象编号<input class="input" type="number" min="1" name="entity_id" value="{{ filters.entity_id }}"></label>
+  <label>开始日期<input class="input" type="date" name="date_from" value="{{ filters.date_from }}"></label>
+  <label>结束日期<input class="input" type="date" name="date_to" value="{{ filters.date_to }}"></label>
+  <button class="button button-primary">筛选</button><a class="button" href="/audit">重置</a>
+</form>
 <div class="table-wrap"><table class="data-table" id="auditTable"><thead><tr><th>时间</th><th>操作者 / Agent</th><th>操作</th><th>对象</th><th>结果摘要</th><th class="action-cell">详情</th></tr></thead><tbody>
 {% for log in logs %}<tr><td class="nowrap">{{ log.created_at|beijing_label }}</td><td>{{ log.actor }}</td><td><span class="method">{{ log.action }}</span></td><td>{{ log.entity_type }} #{{ log.entity_id or '-' }}</td><td class="log-detail">{{ (log.details or log.after_data or {})|tojson }}</td><td class="action-cell"><details><summary class="button button-sm">展开</summary><pre style="margin-top:8px;max-width:420px;white-space:pre-wrap">{{ {'input_summary':'敏感字段已脱敏','details':(log.details or {}),'result':(log.after_data or {}),'error':none}|tojson(indent=2) }}</pre></details></td></tr>{% else %}<tr><td colspan="6"><div class="empty-state"><h3>暂无日志</h3><p>采集、评估、人工决策和配置变更都会自动记录。</p></div></td></tr>{% endfor %}
-</tbody></table></div></article>
+</tbody></table></div>
+{% with page_label='审计记录' %}{% include "_candidate_pager.html" %}{% endwith %}
+</article>
 {% endblock %}

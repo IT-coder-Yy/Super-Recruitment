@@ -21,7 +21,7 @@ from app.accounts import assign_data, create_account
 from app.db import Base, create_db_engine, get_db, init_db
 from app.models import Application, ApplicationStatus, AuditLog, Candidate, ImportTask, Interview, Job, Notification, NotificationStatus, Offer, User, utc_now
 from app.ownership import AccountAccessDenied, account_scope
-from tests.test_demo_contracts import application as make_application
+from tests.test_demo_contracts import application as make_application, parse_and_confirm
 from app.services import imports, offers
 
 
@@ -72,10 +72,7 @@ def upload(client, headers, *, name="隔离测试人", phone="13900008881"):
         files={"files": ("synthetic.txt", raw.encode(), "text/plain")})
     assert response.status_code == 200, response.text
     task_id = response.json()["task"]["id"]
-    assert client.post(f"/api/import/tasks/{task_id}/parse", headers=headers).status_code == 200
-    confirmed = client.post(f"/api/import/tasks/{task_id}/confirm", headers=headers, data={"start_evaluation": "false"})
-    assert confirmed.status_code == 200, confirmed.text
-    return {**confirmed.json(), "task_id": task_id}
+    return {**parse_and_confirm(client, headers, task_id), "task_id": task_id}
 
 
 

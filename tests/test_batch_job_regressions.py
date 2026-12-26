@@ -4,7 +4,7 @@ from sqlalchemy import func, select
 
 from app.models import Application, ImportTask, Job, JobVersion
 from app.services.workflow import get_or_create_job_version
-from tests.test_demo_contracts import env, post
+from tests.test_demo_contracts import env, parse_and_confirm, post
 
 
 def upload_batch(client, headers, **values):
@@ -24,8 +24,7 @@ def upload_batch(client, headers, **values):
 
 
 def confirm(client, headers, task_id):
-    post(client, headers, f"/api/import/tasks/{task_id}/parse")
-    return post(client, headers, f"/api/import/tasks/{task_id}/confirm")["application_id"]
+    return parse_and_confirm(client, headers, task_id)["application_id"]
 
 
 @pytest.mark.parametrize("kind", ["autumn", "internship"])
@@ -96,7 +95,7 @@ def test_later_candidate_in_batch_does_not_replace_shared_jd(env):
     client, headers, factory = env
     tasks = upload_batch(client, headers, recruitment_type="internship", job_title="共同岗位")
     first_id = confirm(client, headers, tasks[0])
-    post(client, headers, f"/api/import/tasks/{tasks[1]}/parse")
+    version = post(client, headers, f"/api/import/tasks/{tasks[1]}/parse")["task"]["preview"]["revision"]
     with factory() as session:
         first = session.get(Application, first_id)
         job_id, version_id = first.job_id, first.job_version_id
@@ -104,7 +103,7 @@ def test_later_candidate_in_batch_does_not_replace_shared_jd(env):
         task = session.get(ImportTask, tasks[1])
         task.preview_json = {**task.preview_json, "job": {"title": "不同解析岗位", "required_skills": ["完全不同要求"]}}
         session.commit()
-    second_id = post(client, headers, f"/api/import/tasks/{tasks[1]}/confirm")["application_id"]
+    second_id = post(client, headers, f"/api/import/tasks/{tasks[1]}/confirm", version=version)["application_id"]
     with factory() as session:
         second = session.get(Application, second_id)
         assert second.job_id == job_id and second.job_version_id == version_id

@@ -27,7 +27,7 @@ test("选中后只提交一次新类型，取消跳转或后退时保留原页�
   assert.equal(filter.value, "autumn");
 });
 
-async function submitWith(redirect, { ok = true, editDuringSave = false, warning } = {}) {
+async function submitWith(redirect, { ok = true, editDuringSave = false, warning, formRedirect } = {}) {
   const listeners = {};
   let beforeUnload;
   let reloads = 0;
@@ -35,7 +35,7 @@ async function submitWith(redirect, { ok = true, editDuringSave = false, warning
   const callbacks = [];
   const button = { textContent: "查询并核实变更" };
   const form = {
-    dataset: {}, setAttribute() {}, removeAttribute() {}, appendChild() {},
+    dataset: { redirect: formRedirect }, setAttribute() {}, removeAttribute() {}, appendChild() {},
     getAttribute: name => name === "action" ? "/api/interviews/1/meeting/reconcile" : "POST",
     querySelector: selector => selector === '[type="submit"]' ? button : null,
     addEventListener(name, handler) { (listeners[name] ??= []).push(handler); }
@@ -100,4 +100,12 @@ test("成功后跨页面跳转保留目标路径", async () => {
 });
 test("没有跳转地址时仍刷新当前页", async () => {
   assert.equal((await submitWith(undefined)).reloads, 1);
+});
+
+test("提交反馈后移除旧面试锚点，拟定 Offer 时优先前往服务端指定的页面", async () => {
+  const options = { formRedirect: "/interviews" };
+  const result = await submitWith(undefined, options);
+  assert.equal(result.href, "http://local.test/interviews");
+  assert.equal(result.reloads, 1);
+  assert.equal((await submitWith("/offers?offer_id=2", options)).href, "http://local.test/offers?offer_id=2");
 });

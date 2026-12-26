@@ -8,7 +8,7 @@ import pytest
 from openpyxl import load_workbook
 from sqlalchemy import func, select
 
-from tests.test_demo_contracts import env, application, early_feedback, post, schedule_online
+from tests.test_demo_contracts import env, application, early_feedback, parse_and_confirm, post, schedule_online
 from app.models import Application, ApplicationStatus, AuditLog, ExamDispatch, Interview, Job, Offer, OfferStatus, OnboardingTask, utc_now
 from app.schemas import JobCreate
 from app.services import exams
@@ -49,8 +49,7 @@ def test_internship_type_is_explicit_inherited_and_locked(env):
     uploaded = client.post("/api/import/files", headers=headers, data={"job_id": internship.job_id}, files=files)
     assert uploaded.status_code == 200, uploaded.text
     task_id = uploaded.json()["task"]["id"]
-    post(client, headers, f"/api/import/tasks/{task_id}/parse")
-    imported = post(client, headers, f"/api/import/tasks/{task_id}/confirm")
+    imported = parse_and_confirm(client, headers, task_id)
     with factory() as session:
         assert session.get(Application, imported["application_id"]).job.recruitment_type == "internship"
 
@@ -169,8 +168,7 @@ def test_internship_two_interviews_offer_approval_and_onboarding(env):
         files={"files": ("intern.txt", "姓名：虚构流程人\n手机号：13900000992\n邮箱：flow@example.test\n项目：Python FastAPI API".encode())})
     assert uploaded.status_code == 200, uploaded.text
     task_id = uploaded.json()["task"]["id"]
-    post(client, headers, f"/api/import/tasks/{task_id}/parse")
-    imported = post(client, headers, f"/api/import/tasks/{task_id}/confirm", start_evaluation="true")
+    imported = parse_and_confirm(client, headers, task_id, start_evaluation=True)
     app_id = imported["application_id"]
     assert imported["evaluation"]["provider"] == "openai_compatible" and not imported["evaluation_error"]
     post(client, headers, f"/api/applications/{app_id}/decision", status="interview_pending", reason="HR 通过")

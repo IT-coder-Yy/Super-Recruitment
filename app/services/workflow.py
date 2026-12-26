@@ -440,10 +440,11 @@ def create_interview(
 ) -> tuple[Interview, bool]:
     values = _to_dict(data)
     interview_round = int(values.get("round", 1))
+    booking_number = values.get("booking_number") or interview_round
     existing = session.scalar(
         select(Interview).where(
             Interview.application_id == application_id,
-            Interview.round == interview_round,
+            Interview.booking_number == booking_number,
         )
     )
     if existing:
@@ -452,6 +453,7 @@ def create_interview(
     interview = Interview(
         application_id=application_id,
         round=interview_round,
+        booking_number=booking_number,
         interviewers=values.get("interviewers") or [],
         booking_token=values.get("booking_token"),
         booking_token_expires_at=values.get("booking_token_expires_at"),
@@ -467,6 +469,7 @@ def create_interview(
         after_data={
             "application_id": application_id,
             "round": interview.round,
+            "booking_number": interview.booking_number,
             "status": interview.status.value,
         },
     )

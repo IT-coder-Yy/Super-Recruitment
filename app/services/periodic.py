@@ -1,10 +1,10 @@
 """单进程 Demo 定时扫描入口，无需打开业务页面。"""
 from datetime import timedelta, timezone
 
-from sqlalchemy import case, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.orm import aliased, load_only
 
-from app.models import Application, ApplicationStatus, Candidate, EvaluationAttempt, FollowUpStatus, FollowUpTask, Notification, NotificationStatus, Offer, OfferStatus, OnboardingTask, OnboardingStatus, Interview, utc_now
+from app.models import Application, ApplicationStatus, AuditLog, Candidate, EvaluationAttempt, FollowUpStatus, FollowUpTask, Notification, NotificationStatus, Offer, OfferStatus, OnboardingTask, OnboardingStatus, Interview, sqlite_timestamp, utc_now
 from app.services.followups import DEFAULT_FOLLOWUP_RULES, FollowUpRule, scan_followups
 from app.services.meetings import renew_invitations
 from app.services.offers import notify_internal, offer_expired, record_offer_delivery
@@ -26,10 +26,35 @@ RULES = DEFAULT_FOLLOWUP_RULES + (
 )
 
 
+def _followup_target(model):
+    # 旧库可能复用编号。时间相同须有审计证明先建档、后提醒。
+    task = FollowUpTask
+    born, created = sqlite_timestamp(model.created_at), sqlite_timestamp(task.created_at)
+
+    def event_id(aggregate, kind, key, action):
+        return (select(aggregate(AuditLog.id)).where(
+            AuditLog.owner_user_id == task.owner_user_id, AuditLog.entity_type == kind, AuditLog.entity_id == key,
+            AuditLog.action == action, sqlite_timestamp(AuditLog.created_at) >= created)
+            .correlate(task).scalar_subquery())
+
+    target = event_id(func.max, task.target_type, task.target_id, task.target_type + ".created")
+    reminder = event_id(func.min, "follow_up_task", task.id, "follow_up.created")
+    return (model.id == task.target_id) & ((born < created) | ((born == created) & (target < reminder)))
+
+
+def followup_application_id():
+    def linked(model):
+        field = model.id if model is Application else model.application_id
+        return select(field).where(_followup_target(model)).correlate(FollowUpTask).scalar_subquery()
+
+    return case({"application": linked(Application), "offer": linked(Offer),
+                 "onboarding": linked(OnboardingTask), "interview": linked(Interview)}, value=FollowUpTask.target_type)
+
+
 def archive_review_tasks(session, candidate_id, archived):
     # 归档暂停的任务没有完成时间。人工完成或已转入下一阶段的任务不能重新打开。
     rows = (select(FollowUpTask, Application.status, Application.owner)
-            .join(Application, Application.id == FollowUpTask.target_id)
+            .join(Application, _followup_target(Application))
             .where(Application.candidate_id == candidate_id, FollowUpTask.target_type == "application",
                    FollowUpTask.rule_code.in_(REVIEW_RULES), FollowUpTask.resolved_at.is_(None),
                    FollowUpTask.status == (FollowUpStatus.OPEN if archived else FollowUpStatus.RESOLVED)))
@@ -49,11 +74,12 @@ def archive_review_tasks(session, candidate_id, archived):
 def can_retry_followup(session, task):
     if not task or task.status != FollowUpStatus.OPEN:
         return False
-    if task.target_type != "application" or (task.rule_code not in REVIEW_RULES and task.rule_code != "onboarding_approaching"):
-        return True
-    app = session.get(Application, task.target_id)
+    app = session.scalar(select(Application).join(FollowUpTask, Application.id == followup_application_id())
+                         .where(FollowUpTask.id == task.id))
     if not app:
         return False
+    if task.target_type != "application" or (task.rule_code not in REVIEW_RULES and task.rule_code != "onboarding_approaching"):
+        return True
     if task.rule_code in REVIEW_RULES:
         return not app.candidate.archived and app.status.value in REVIEW_RULES[task.rule_code].statuses
     # 报到日可能在两次扫描之间变化，重试时复用扫描规则。
@@ -200,11 +226,11 @@ def _utc(value):
 def close_legacy_followups(session, *, now=None):
     now = (now or utc_now()).astimezone(timezone.utc)
     session.flush()  # 将刚办完的入职事项纳入本次查询。
-    offer = select(Offer.id).where(Offer.id == FollowUpTask.target_id,
+    offer = select(Offer.id).where(_followup_target(Offer),
         Offer.status.in_((OfferStatus.PENDING_APPROVAL, OfferStatus.SENT)),
         Offer.expires_at.is_(None) | (Offer.expires_at > now)).exists()
     onboarding = select(OnboardingTask.id).join(OnboardingTask.offer).join(Offer.application).where(
-        OnboardingTask.id == FollowUpTask.target_id, OnboardingTask.status == OnboardingStatus.OPEN,
+        _followup_target(OnboardingTask), OnboardingTask.status == OnboardingStatus.OPEN,
         Application.status == ApplicationStatus.ONBOARDING).exists()
     closed = ((FollowUpTask.target_type == "offer") & ~offer) | ((FollowUpTask.target_type == "onboarding") & ~onboarding)
     for task in session.scalars(select(FollowUpTask).where(FollowUpTask.status == FollowUpStatus.OPEN, closed)):

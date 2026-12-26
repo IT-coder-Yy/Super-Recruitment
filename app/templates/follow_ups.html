@@ -21,9 +21,9 @@
       <td>{{ row.owner or '未分配' }}</td><td class="nowrap">{{ task.due_at|beijing_label if task.due_at else '未设置' }}</td>
       {% set status = 'paused' if followup_paused(task, row.archived) else task.status.value %}
       <td><span class="status {% if status == 'open' %}status-warning{% elif status == 'resolved' %}status-success{% else %}status-primary{% endif %}">{{ {'open':'待处理','paused':'已暂停','resolved':'已完成','cancelled':'已取消'}[status] }}</span></td>
-      <td>{% if row.archived %}<span class="tag">已归档</span>{% else %}未归档{% endif %}</td>
-      <td class="action-cell">{% if status == 'open' %}<div class="button-row">
-        {% if row.candidate_id %}{% set label, href = followup_action(row) %}<a class="button button-primary button-sm" href="{{ href }}">{{ label }}</a>{% endif %}
+      <td>{% if not row.candidate_id %}—{% elif row.archived %}<span class="tag">已归档</span>{% else %}未归档{% endif %}</td>
+      <td class="action-cell">{% if not row.candidate_id %}<span class="muted">请核实归属</span>{% elif status == 'open' %}<div class="button-row">
+        {% set label, href = followup_action(row) %}<a class="button button-primary button-sm" href="{{ href }}">{{ label }}</a>
         <form method="post" action="/api/follow-ups/{{ task.id }}/resolve"><button class="button button-sm" type="submit">标记完成</button></form>
       </div>{% else %}<span class="muted">无需处理</span>{% endif %}</td>
     </tr>{% else %}<tr><td colspan="6"><div class="empty-state"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#check"/></svg><h3>当前没有跟进任务</h3><p>发现超时或需要提醒的招聘事项后，会在这里生成任务。</p><a class="button" href="/">返回工作台</a></div></td></tr>{% endfor %}

@@ -14,7 +14,7 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import case, delete, desc, func, or_, select, tuple_, update
+from sqlalchemy import delete, desc, func, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, contains_eager, defer, joinedload, load_only, selectinload
 from starlette.middleware.sessions import SessionMiddleware
@@ -155,7 +155,7 @@ from app.services.workflow import (
 from contextlib import asynccontextmanager
 from apscheduler.schedulers.background import BackgroundScheduler
 from app.services.periodic import (REVIEW_RULES, REVIEW_STATUSES, archive_review_tasks, can_retry_followup,
-                                   recover_inflight, run_account_followups)
+                                   followup_application_id, recover_inflight, run_account_followups)
 
 
 @asynccontextmanager
@@ -240,15 +240,6 @@ def _application_ids(recruitment_type: str):
     if recruitment_type != "all":
         statement = statement.join(Job).where(Job.recruitment_type == recruitment_type)
     return statement
-
-
-def _followup_application_id():
-    # 旧提醒直接关联面试、Offer 或入职事项，新提醒关联投递。
-    def linked(model):
-        return select(model.application_id).where(model.id == FollowUpTask.target_id).scalar_subquery()
-
-    return case({"application": FollowUpTask.target_id, "offer": linked(Offer),
-                 "onboarding": linked(OnboardingTask), "interview": linked(Interview)}, value=FollowUpTask.target_type)
 
 
 def startup() -> None:
@@ -661,7 +652,7 @@ def _navigation_counts(session: Session, recruitment_type: str) -> dict[str, int
     overdue = select(func.count(FollowUpTask.id)).where(FollowUpTask.status == FollowUpStatus.OPEN,
         FollowUpTask.due_at <= datetime.now(timezone.utc))
     if recruitment_type != "all":
-        overdue = overdue.where(_followup_application_id().in_(ids))
+        overdue = overdue.where(followup_application_id().in_(ids))
     failed = select(func.count(Notification.id)).where(Notification.status == NotificationStatus.FAILED)
     return dict(session.execute(select(pending.scalar_subquery().label("pending_review"),
         overdue.scalar_subquery().label("overdue"), failed.scalar_subquery().label("notification_failed"))).mappings().one())
@@ -1434,7 +1425,7 @@ def _followup_query(request, archived):
     is_archived = func.coalesce(Candidate.archived, False)
     query = (select(FollowUpTask, is_archived.label("archived"),
                     func.coalesce(User.username, FollowUpTask.owner).label("owner"))
-             .select_from(FollowUpTask).outerjoin(Application, Application.id == _followup_application_id())
+             .select_from(FollowUpTask).outerjoin(Application, Application.id == followup_application_id())
              .outerjoin(User, User.id == Application.owner_user_id)
              .outerjoin(Application.candidate))
     if recruitment_type != "all":

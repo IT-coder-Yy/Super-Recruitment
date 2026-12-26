@@ -781,6 +781,8 @@ def notify_internal(
         notification.provider_response = {"retry_of": retry_of.id}
         session.flush()
         retry_of.provider_response = {**(retry_of.provider_response or {}), "retry_id": notification.id}
+        write_audit_log(session, actor="HR", action="notification.retry_started", entity_type="notification",
+                        entity_id=notification.id, details={"previous_id": retry_of.id})
     session.commit()
     result = send_wecom_notification(f"{title}\n{content}")
     notification.status = NotificationStatus.SENT if result["ok"] else NotificationStatus.FAILED

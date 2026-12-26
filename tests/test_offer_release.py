@@ -15,7 +15,8 @@ from tests.test_account_isolation import secure_env, upload
 from tests.test_demo_contracts import delivery_fields, env, post, ready_offer
 
 
-def test_legacy_onboarding_reminders_open_the_corresponding_task(env):
+@pytest.fixture
+def legacy_onboarding_reminders(env):
     client, headers, factory = env
     with factory() as db:
         offer, _ = ready_offer(db)
@@ -23,6 +24,11 @@ def test_legacy_onboarding_reminders_open_the_corresponding_task(env):
     assert client.post(url + "/respond", data={"accepted": "true"}, follow_redirects=False).status_code == 303
     with factory.begin() as db:
         scan_offer_onboarding_reminders(db)
+    return env
+
+
+def test_legacy_onboarding_reminders_open_the_corresponding_task(legacy_onboarding_reminders):
+    client, _, _ = legacy_onboarding_reminders
     table = unescape(client.get("/follow-ups").text.split("<tbody>")[1].split("</tbody>")[0])
     rows = re.findall(r'<tr>(.*?)</tr>', table, re.S)
     assert len(rows) == 4
@@ -34,6 +40,25 @@ def test_legacy_onboarding_reminders_open_the_corresponding_task(env):
         titles.add(task.title)
     assert len(titles) == 4
     assert {item["reason"] for item in client.get("/api/follow-ups").json()} == titles
+
+
+def test_same_second_onboarding_reminders_close_only_completed_tasks(legacy_onboarding_reminders):
+    client, headers, factory = legacy_onboarding_reminders
+    with factory.begin() as db:
+        stamp = utc_now().strftime("%Y-%m-%d %H:%M:%S")
+        db.connection().exec_driver_sql("UPDATE onboarding_tasks SET created_at=?", (stamp,))
+        db.connection().exec_driver_sql("UPDATE follow_up_tasks SET created_at=? WHERE target_type='onboarding'", (stamp,))
+    run_followups(factory)
+    rows = client.get("/follow-ups").context["tasks"]
+    assert len(rows) == 4
+    assert all(row.FollowUpTask.status == FollowUpStatus.OPEN and row.application_id is None for row in rows)
+    done = rows[0].FollowUpTask.target_id
+    post(client, headers, f"/api/onboarding/{done}/complete")
+    with factory() as db:
+        query = select(FollowUpTask.target_id, FollowUpTask.status).filter_by(target_type="onboarding")
+        states = dict(db.execute(query).all())
+        assert states.pop(done) == FollowUpStatus.RESOLVED
+        assert list(states.values()) == [FollowUpStatus.OPEN] * 3
 
 
 def test_expired_offer_closes_pending_reminder(env):

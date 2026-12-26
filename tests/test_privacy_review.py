@@ -8,8 +8,10 @@ from sqlalchemy import select, update
 
 from app.db import create_db_engine, init_db
 from app.migrations import expire_backups
-from app.models import Application, AuditLog, Candidate, ExamResource, FollowUpStatus, FollowUpTask, ImportTask, Notification, NotificationStatus
+from app.models import Application, ApplicationStatus, AuditLog, Candidate, ExamResource, FollowUpStatus, FollowUpTask, ImportTask, Notification, NotificationStatus
 from app.ownership import account_scope
+from app.services.followups import scan_followups
+from app.services.periodic import run_account_followups
 from app.services.privacy import expire_purged_audits
 from app.services.workflow import get_or_create_follow_up
 from tests.test_account_isolation import secure_env, upload
@@ -78,6 +80,37 @@ def test_old_followup_cannot_target_a_reused_application(secure_env, same_second
     assert client.post(f"/api/candidates/{second['candidate_id']}/archive", headers=headers, data={"archived": True}).is_success
     with factory() as db:
         assert db.get(FollowUpTask, task.id).status == FollowUpStatus.OPEN
+
+
+@pytest.mark.parametrize("other_hr", [False, True])
+def test_reused_application_gets_its_own_onboarding_reminder(secure_env, monkeypatch, other_hr):
+    a, b, ha, hb, factory, (owner, other) = secure_env
+    now = datetime.now(timezone.utc)
+    day = (now + timedelta(days=2)).date().isoformat()
+    first = upload(a, ha)
+    aid = first["application_id"]
+    reminder, = scan_followups([{"id": aid, "status": "onboarding", "onboarding_date": day}], now=now)
+    with account_scope(owner), factory.begin() as db:
+        old, _ = get_or_create_follow_up(db, {
+            "target_type": "application", "target_id": aid,
+            "rule_code": reminder["rule_code"], "window_key": reminder["window_key"],
+        })
+        legacy_delete(db, first["candidate_id"])
+    client, headers, user = (b, hb, other) if other_hr else (a, ha, owner)
+    assert upload(client, headers, name="后来的人", phone="13900002222")["application_id"] == aid
+    with account_scope(user), factory.begin() as db:
+        current = db.get(Application, aid)
+        current.status = ApplicationStatus.ONBOARDING
+        current.extra_data = {"onboarding": {"expected_date": day}}
+    sent = []
+    monkeypatch.setattr("app.services.offers.send_wecom_notification", lambda text: sent.append(text) or {"ok": True})
+    assert run_account_followups(factory, now=now) == 1
+    assert run_account_followups(factory, now=now) == 0
+    assert len(sent) == 1 and "后来的人" in sent[0]
+    with factory() as db:
+        assert db.get(FollowUpTask, old.id).status == FollowUpStatus.RESOLVED
+        task = db.scalars(select(FollowUpTask).filter_by(status=FollowUpStatus.OPEN)).one()
+        assert (task.owner_user_id, task.target_id) == (user, aid)
 
 
 def test_simultaneous_followups_require_audit_order(secure_env):

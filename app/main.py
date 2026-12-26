@@ -84,7 +84,8 @@ from app.models import (
 )
 from app.schemas import (AuditListParams, CandidateListParams, EvaluationCreate, EvaluationDimension, ExportParams,
                          InterviewCreate, InterviewSlotCreate, ListParams, OfferListParams, OnboardingListParams)
-from app.workbench import STAGES, appointment_time, build_workbench_context, latest_application_record_id, pending_feedback
+from app.workbench import (STAGES, appointment_time, build_workbench_context, latest_application_record_id,
+                           latest_interview_id, pending_feedback)
 from app.interview_calendar import build_interview_calendar
 from app.services.auth import current_actor, current_user_id, normalize_username, verify_password
 from app.ownership import AccountAccessDenied, account_scope
@@ -490,7 +491,7 @@ def _applications_query(ids):
     return (select(Application, Evaluation, EvaluationAttempt, Interview).select_from(Application)
         .outerjoin(Evaluation, Evaluation.id == latest_application_record_id(Evaluation, Evaluation.created_at.desc(), Evaluation.id.desc()))
         .outerjoin(EvaluationAttempt, EvaluationAttempt.id == latest_application_record_id(EvaluationAttempt, EvaluationAttempt.id.desc()))
-        .outerjoin(Interview, Interview.id == latest_application_record_id(Interview, Interview.booking_number.desc()))
+        .outerjoin(Interview, Interview.id == latest_interview_id())
         .where(Application.id.in_(ids))
         .options(joinedload(Application.candidate).load_only(Candidate.name, Candidate.email, Candidate.phone),
                  joinedload(Application.job).load_only(Job.title, Job.recruitment_type),
@@ -1239,7 +1240,7 @@ def interviews_page(request: Request, only_pending: bool = Query(False, alias="p
         finished = Interview.status.in_((InterviewStatus.COMPLETED, InterviewStatus.CANCELLED))
         # 保留未核实结案的线上会议，以及待重约或安排下一轮的最后一次预约。
         to_schedule = (Application.status.in_((ApplicationStatus.INTERVIEW_PENDING, ApplicationStatus.NEXT_ROUND))
-                       & (Interview.id == latest_application_record_id(Interview, Interview.booking_number.desc())))
+                       & (Interview.id == latest_interview_id()))
         query = query.where(finished if history else ~finished | (Interview.meeting_status == "real_created") | to_schedule)
         if not history:
             query = query.order_by(finished)
@@ -1459,7 +1460,7 @@ def followups_page(request: Request, session: Session = Depends(get_db)):
     query = _followup_query(request, None).outerjoin(Application.job).add_columns(
         Application.id.label("application_id"), Candidate.id.label("candidate_id"), Candidate.name,
         Job.title, Job.recruitment_type,
-        latest_application_record_id(Interview, Interview.booking_number.desc()).label("interview_id"),
+        latest_interview_id().label("interview_id"),
         latest_application_record_id(Offer, Offer.created_at.desc(), Offer.id.desc()).label("offer_id"))
     rows = session.execute(query.order_by(FollowUpTask.status, FollowUpTask.due_at)).all()
     return _render(request, session, "follow_ups.html", "follow_ups", tasks=rows,

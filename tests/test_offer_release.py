@@ -1,5 +1,6 @@
 """核对页面实际确认的版本和收件人，旧链接不能再披露薪资或推进入职。"""
 from datetime import timedelta
+from html import unescape
 import re
 import smtplib
 
@@ -12,6 +13,27 @@ from app.services.offers import scan_offer_onboarding_reminders
 from app.services.periodic import recover_inflight, run_followups
 from tests.test_account_isolation import secure_env, upload
 from tests.test_demo_contracts import delivery_fields, env, post, ready_offer
+
+
+def test_legacy_onboarding_reminders_open_the_corresponding_task(env):
+    client, headers, factory = env
+    with factory() as db:
+        offer, _ = ready_offer(db)
+    url = post(client, headers, f"/api/offers/{offer.id}/share", version=1)["offer_url"]
+    assert client.post(url + "/respond", data={"accepted": "true"}, follow_redirects=False).status_code == 303
+    with factory.begin() as db:
+        scan_offer_onboarding_reminders(db)
+    table = unescape(client.get("/follow-ups").text.split("<tbody>")[1].split("</tbody>")[0])
+    rows = re.findall(r'<tr>(.*?)</tr>', table, re.S)
+    assert len(rows) == 4
+    titles = set()
+    for row in rows:
+        href = re.search(r'href="(/onboarding[^"]+)"', row)[1]
+        task, = client.get(href).context["tasks"]
+        assert task.title in row
+        titles.add(task.title)
+    assert len(titles) == 4
+    assert {item["reason"] for item in client.get("/api/follow-ups").json()} == titles
 
 
 def test_expired_offer_closes_pending_reminder(env):

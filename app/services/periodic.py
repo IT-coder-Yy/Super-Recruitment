@@ -40,6 +40,10 @@ def _followup_target(model, *, keep_unknown=False):
 
     target = event_id(func.max, task.target_type, task.target_id, task.target_type + ".created")
     reminder = event_id(func.min, "follow_up_task", task.id, "follow_up.created")
+    if keep_unknown and model is Application:
+        # 办结早于建档可以排除旧提醒，办结晚于建档不能证明归属。
+        resolved = event_id(func.max, "follow_up_task", task.id, "follow_up.resolved")
+        reminder = func.coalesce(reminder, case((task.status == FollowUpStatus.RESOLVED, resolved)))
     # 同秒缺少审计时，保留原待办和去重结果，但不开放档案或办理入口。
     ordered = func.coalesce(target < reminder, keep_unknown)
     return (model.id == task.target_id) & ((born < created) | ((born == created) & ordered))

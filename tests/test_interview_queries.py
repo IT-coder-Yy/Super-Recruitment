@@ -7,8 +7,35 @@ from app.models import ApplicationStatus, FollowUpStatus, FollowUpTask, Intervie
 from app.ownership import account_scope
 from app.services.offers import beijing_time
 from app.services.periodic import run_followups
+from app.workbench import appointment_time
 from tests.test_account_isolation import secure_env
+from tests.test_demo_contracts import env, post
 from tests.test_workbench import make_application
+
+
+def test_current_schedule_keeps_upcoming_interviews_ahead_of_pending_feedback(env):
+    client, headers, factory = env
+    now = beijing_time(utc_now())
+    ongoing, upcoming = now - timedelta(minutes=15), now + timedelta(hours=1)
+    ended = [now - timedelta(days=i) for i in range(1, 21)]
+    with factory.begin() as db:
+        for number, start in enumerate(ended + [upcoming, ongoing]):
+            row = make_application(db, ApplicationStatus.INTERVIEW_CONFIRMED, number)
+            db.add(Interview(application=row, status=InterviewStatus.CONFIRMED, confirmed_start_at=start,
+                             confirmed_end_at=start + timedelta(minutes=45)))
+    current = client.get("/interviews").context
+    assert current["pager"]["total"] == 22
+    assert [appointment_time(item.confirmed_start_at) for item in current["interviews"][:2]] == [ongoing, upcoming]
+    url = "/interviews?pending_feedback=true&recruitment_type=autumn&limit=19&page=2"
+    pending = client.get(url).context
+    assert pending["pager"]["total"] == 20
+    last, = pending["interviews"]
+    post(client, headers, f"/api/interviews/{last.id}/feedback", result="不通过", next_action="reject", comment="不匹配")
+    remaining = client.get(url).context
+    assert len(remaining["interviews"]) == remaining["pager"]["total"] == 19
+    assert all(item.id != last.id for item in remaining["interviews"])
+    stale = client.get(f"/interviews?pending_feedback=true&interview_id={last.id}").context
+    assert not stale["interview_id"] and len(stale["interviews"]) == 19
 
 
 def test_interview_pages_and_followups_use_bounded_queries(secure_env):

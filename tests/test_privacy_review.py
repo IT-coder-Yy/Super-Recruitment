@@ -8,9 +8,10 @@ from sqlalchemy import select, update
 
 from app.db import create_db_engine, init_db
 from app.migrations import expire_backups
-from app.models import AuditLog, Candidate, ExamResource, FollowUpTask, ImportTask, Notification, NotificationStatus
+from app.models import Application, AuditLog, Candidate, ExamResource, FollowUpStatus, FollowUpTask, ImportTask, Notification, NotificationStatus
 from app.ownership import account_scope
 from app.services.privacy import expire_purged_audits
+from app.services.workflow import get_or_create_follow_up
 from tests.test_account_isolation import secure_env, upload
 
 
@@ -49,6 +50,46 @@ def test_legacy_purge_removes_confirmed_reminders_and_delivery_copies(secure_env
         assert db.scalars(select(Notification.content)).all() == ["later"]
         assert db.get(FollowUpTask, follow.id) is None
     assert "old-copy" not in client.get("/notifications").text
+
+
+@pytest.mark.parametrize("same_second", [False, True])
+def test_old_followup_cannot_target_a_reused_application(secure_env, same_second):
+    client, _, headers, _, factory, (owner, _) = secure_env
+    first = upload(client, headers)
+    aid = first["application_id"]
+    with account_scope(owner), factory.begin() as db:
+        task, _ = get_or_create_follow_up(db, dict(target_type="application", target_id=aid,
+                                                   rule_code="new_resume_pending", window_key="old"))
+        failed = Notification(target_type="follow_up", target_id=task.id, channel="wecom",
+                              status=NotificationStatus.FAILED, content="原提醒")
+        db.add(failed)
+        legacy_delete(db, first["candidate_id"])
+    second = upload(client, headers, name="后来的人", phone="13900002222")
+    assert aid == second["application_id"]
+    if same_second:
+        with factory.begin() as db:
+            created = db.get(FollowUpTask, task.id).created_at = db.get(Application, aid).created_at
+            db.execute(update(AuditLog).where(AuditLog.action.in_(["application.created", "follow_up.created"]))
+                       .values(created_at=created))
+    table = client.get("/follow-ups").text.split("<tbody>")[1].split("</tbody>")[0]
+    assert "关联档案不可用" in table and "后来的人" not in table and "href=" not in table
+    assert not client.get("/api/follow-ups?recruitment_type=autumn").json()
+    assert client.post(f"/api/notifications/{failed.id}/retry", headers=headers).status_code == 409
+    assert client.post(f"/api/candidates/{second['candidate_id']}/archive", headers=headers, data={"archived": True}).is_success
+    with factory() as db:
+        assert db.get(FollowUpTask, task.id).status == FollowUpStatus.OPEN
+
+
+def test_simultaneous_followups_require_audit_order(secure_env):
+    client, _, headers, _, factory, (owner, _) = secure_env
+    aid = upload(client, headers)["application_id"]
+    with account_scope(owner), factory.begin() as db:
+        target = dict(target_type="application", target_id=aid, rule_code="new_resume_pending",
+                      created_at=db.get(Application, aid).created_at)
+        get_or_create_follow_up(db, dict(target, window_key="known"))
+        db.add(FollowUpTask(**target, window_key="unknown"))
+    rows = client.get("/follow-ups").context["tasks"]
+    assert {row.FollowUpTask.window_key: row.application_id for row in rows} == {"known": aid, "unknown": None}
 
 
 def test_purge_current_reused_ids_preserves_earlier_lifetime(secure_env):

@@ -1252,6 +1252,10 @@ def interviews_page(request: Request, only_pending: bool = Query(False, alias="p
     start = Interview.confirmed_start_at
     query = query.order_by((start.desc() if history else start).nulls_last(), Interview.created_at.desc(), Interview.id.desc())
     pager = _queue_page(session, query, ListParams(page=page, limit=limit))
+    # 提交后，指定的面试或末页可能已移出待反馈队列。
+    if only_pending and not pager["rows"] and (interview_id or page > 1):
+        url = request.url.remove_query_params("interview_id").include_query_params(page=pager["pages"])
+        return RedirectResponse(url.replace(fragment="main-content"))
     interviews = pager["rows"]
     booking_urls = {
         item.id: _preview_link(f"/schedule/{item.booking_token}")

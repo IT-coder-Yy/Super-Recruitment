@@ -127,7 +127,8 @@
     <div class="inline-form"><p class="card-subtitle">请先在候选人详情中点击“生成面试时段”，生成后这里会展示候选人预约链接。</p></div>
     {% endif %}
     {% if interview.status.value == 'confirmed' and interview.meeting_status not in ['real_updating','real_update_unknown','real_cancelling','real_cancel_unknown'] %}
-    <form class="inline-form" method="post" action="/api/interviews/{{ interview.id }}/feedback" data-feedback>
+    <form class="inline-form" method="post" action="/api/interviews/{{ interview.id }}/feedback" data-feedback
+          {% if only_pending %}data-redirect="{{ request.url.remove_query_params('interview_id') }}"{% endif %}>
       <div class="form-grid">
         <label class="field">反馈结论<select class="select" name="result" required><option value="">请选择结论</option>{% for outcome in feedback_actions %}<option>{{ outcome }}</option>{% endfor %}</select></label>
         <label class="field">下一步<select class="select" name="next_action" required><option value="">请选择下一步</option><option value="next_round">进入下一轮</option><option value="offer">拟定 Offer</option><option value="reject">淘汰</option></select></label>

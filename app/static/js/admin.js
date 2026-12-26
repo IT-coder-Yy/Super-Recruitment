@@ -246,8 +246,9 @@
           window.AdminUI.showToast("操作成功", data.message || data.detail || "操作已完成。", "success");
         }
         window.setTimeout(() => {
-          if (data.redirect) {
-            const target = new URL(data.redirect, window.location.href);
+          const redirect = data.redirect || form.dataset.redirect;
+          if (redirect) {
+            const target = new URL(redirect, window.location.href);
             if (target.origin === window.location.origin && target.pathname === window.location.pathname && target.search === window.location.search) {
               window.location.hash = target.hash;
               window.location.reload();

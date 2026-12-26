@@ -61,6 +61,41 @@ def test_same_second_onboarding_reminders_close_only_completed_tasks(legacy_onbo
         assert list(states.values()) == [FollowUpStatus.OPEN] * 3
 
 
+@pytest.mark.parametrize("scenario", ["sent", "sent_seconds", "resubmitted"])
+def test_legacy_offer_reminder_ends_when_stage_changes(env, scenario):
+    client, headers, factory = env
+    with factory() as db:
+        offer, terms = ready_offer(db)
+    path = f"/api/offers/{offer.id}"
+    if scenario == "resubmitted":
+        post(client, headers, path + "/send", **delivery_fields(offer))
+    else:
+        post(client, headers, path + "/terms", version=1, **terms)
+    with factory.begin() as db:
+        if scenario == "sent_seconds":
+            stamp = utc_now().replace(microsecond=0)
+            db.get(Offer, offer.id).created_at = stamp
+            db.add(FollowUpTask(target_type="offer", target_id=offer.id, rule_code="offer_approval_pending",
+                                window_key=f"offer_approval_pending:{offer.id}", created_at=stamp))
+        else:
+            scan_offer_onboarding_reminders(db)
+    assert run_followups(factory) == 0
+    with factory() as db:
+        assert db.scalars(select(FollowUpTask.status)).one() == FollowUpStatus.OPEN
+    if scenario == "resubmitted":
+        post(client, headers, path + "/revoke", version=1)
+        post(client, headers, path + "/terms", version=1, **terms)
+        expected = "offer_approval_pending"
+    else:
+        post(client, headers, path + "/approve", version=2)
+        post(client, headers, path + "/send", version=2, recipient=offer.candidate_email)
+        expected = "offer_confirmation_pending"
+    assert run_followups(factory, now=utc_now() + timedelta(hours=49)) == 1
+    with factory() as db:
+        active = select(FollowUpTask.rule_code).filter_by(status=FollowUpStatus.OPEN)
+        assert db.scalars(active).all() == [expected]
+
+
 def test_expired_offer_closes_pending_reminder(env):
     client, headers, factory = env
     with factory() as session:

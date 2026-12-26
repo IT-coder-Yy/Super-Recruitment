@@ -13,7 +13,7 @@ from app.ownership import account_scope
 from app.services.followups import scan_followups
 from app.services.periodic import run_account_followups
 from app.services.privacy import expire_purged_audits
-from app.services.workflow import get_or_create_follow_up
+from app.services.workflow import get_or_create_follow_up, resolve_follow_up
 from tests.test_account_isolation import secure_env, upload
 
 
@@ -82,8 +82,8 @@ def test_old_followup_cannot_target_a_reused_application(secure_env, same_second
         assert db.get(FollowUpTask, task.id).status == FollowUpStatus.OPEN
 
 
-@pytest.mark.parametrize("other_hr", [False, True])
-def test_reused_application_gets_its_own_onboarding_reminder(secure_env, monkeypatch, other_hr):
+@pytest.mark.parametrize("scenario", ["same_hr", "other_hr", "resolved_only"])
+def test_reused_application_gets_its_own_onboarding_reminder(secure_env, monkeypatch, scenario):
     a, b, ha, hb, factory, (owner, other) = secure_env
     now = datetime.now(timezone.utc)
     day = (now + timedelta(days=2)).date().isoformat()
@@ -91,15 +91,25 @@ def test_reused_application_gets_its_own_onboarding_reminder(secure_env, monkeyp
     aid = first["application_id"]
     reminder, = scan_followups([{"id": aid, "status": "onboarding", "onboarding_date": day}], now=now)
     with account_scope(owner), factory.begin() as db:
-        old, _ = get_or_create_follow_up(db, {
-            "target_type": "application", "target_id": aid,
-            "rule_code": reminder["rule_code"], "window_key": reminder["window_key"],
-        })
+        fields = dict(target_type="application", target_id=aid, rule_code=reminder["rule_code"],
+                      window_key=reminder["window_key"])
+        if scenario == "resolved_only":
+            old = FollowUpTask(**fields)  # 旧库只留下办结审计
+            db.add(old)
+            db.flush()
+            resolve_follow_up(db, old.id, actor="HR")
+        else:
+            old, _ = get_or_create_follow_up(db, fields)
         legacy_delete(db, first["candidate_id"])
-    client, headers, user = (b, hb, other) if other_hr else (a, ha, owner)
+    client, headers, user = (b, hb, other) if scenario == "other_hr" else (a, ha, owner)
     assert upload(client, headers, name="后来的人", phone="13900002222")["application_id"] == aid
     with account_scope(user), factory.begin() as db:
         current = db.get(Application, aid)
+        if scenario == "resolved_only":
+            stamp = now.replace(microsecond=0)
+            current.created_at = db.get(FollowUpTask, old.id).created_at = stamp
+            db.execute(update(AuditLog).where(AuditLog.action.in_(["application.created", "follow_up.resolved"]))
+                       .values(created_at=stamp))
         current.status = ApplicationStatus.ONBOARDING
         current.extra_data = {"onboarding": {"expected_date": day}}
     sent = []
@@ -121,8 +131,14 @@ def test_simultaneous_followups_require_audit_order(secure_env):
                       created_at=db.get(Application, aid).created_at)
         get_or_create_follow_up(db, dict(target, window_key="known"))
         db.add(FollowUpTask(**target, window_key="unknown"))
+        later = FollowUpTask(**target, window_key="resolved_after")
+        db.add(later)
+        db.flush()
+        resolve_follow_up(db, later.id, actor="HR")
     rows = client.get("/follow-ups").context["tasks"]
-    assert {row.FollowUpTask.window_key: row.application_id for row in rows} == {"known": aid, "unknown": None}
+    assert {row.FollowUpTask.window_key: row.application_id for row in rows} == {
+        "known": aid, "unknown": None, "resolved_after": None,
+    }
 
 
 def test_purge_current_reused_ids_preserves_earlier_lifetime(secure_env):

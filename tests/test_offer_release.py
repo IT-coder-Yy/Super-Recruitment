@@ -6,7 +6,7 @@ import smtplib
 import pytest
 from sqlalchemy import select
 
-from app.models import ApplicationStatus, FollowUpStatus, FollowUpTask, Notification, NotificationStatus, Offer, OfferStatus, OnboardingTask, utc_now
+from app.models import ApplicationStatus, AuditLog, FollowUpStatus, FollowUpTask, Notification, NotificationStatus, Offer, OfferStatus, OnboardingTask, utc_now
 from app.ownership import account_scope
 from app.services.offers import scan_offer_onboarding_reminders
 from app.services.periodic import recover_inflight, run_followups
@@ -82,6 +82,12 @@ def test_offer_reply_and_retry_commit_before_wecom(secure_env, monkeypatch, acce
         recover_inflight(db)
     result = post(a, ha, retry)
     assert result["status"] == "unknown" and attempts == [attempts[0], result["notification_id"]]
+    with factory() as db:
+        started, interrupted = db.scalars(select(AuditLog).filter_by(
+            entity_type="notification", entity_id=attempts[1]).order_by(AuditLog.id))
+        assert (started.actor, started.action, started.details) == (
+            f"{owner}:owner-a", "notification.retry_started", {"previous_id": attempts[0]})
+        assert (interrupted.actor, interrupted.action) == ("系统恢复", "notification.interrupted")
     post(a, ha, f"/api/notifications/{attempts[1]}/verify", delivered="true", note="群内核实")
     with factory() as db:
         assert db.get(Notification, attempts[1]).status == NotificationStatus.SENT

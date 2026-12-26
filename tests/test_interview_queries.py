@@ -1,10 +1,12 @@
 """面试翻页和后台跟进不能按投递逐条读取关联记录。"""
 from datetime import timedelta
+from unittest.mock import patch
 
 from sqlalchemy import event, select
 
 from app.models import ApplicationStatus, FollowUpStatus, FollowUpTask, Interview, InterviewStatus, utc_now
 from app.ownership import account_scope
+from app.services import periodic
 from app.services.offers import beijing_time
 from app.services.periodic import run_followups
 from app.workbench import appointment_time
@@ -38,7 +40,7 @@ def test_current_schedule_keeps_upcoming_interviews_ahead_of_pending_feedback(en
     assert not stale["interview_id"] and len(stale["interviews"]) == 19
 
 
-def test_interview_pages_and_followups_use_bounded_queries(secure_env):
+def test_interview_pages_and_followups_use_bounded_queries(secure_env, monkeypatch):
     client, other, _, _, factory, (owner, _) = secure_env
     now = utc_now()
     with account_scope(owner), factory.begin() as db:
@@ -80,11 +82,16 @@ def test_interview_pages_and_followups_use_bounded_queries(secure_env):
         assert not other.get(target).context["interviews"]
         assert not client.get(target + "&recruitment_type=internship").context["interviews"]
         queries.clear()
-        with account_scope(owner):
+        monkeypatch.setattr(periodic, "BATCH_SIZE", 10)
+        with account_scope(owner), patch.object(periodic, "scan_followups", wraps=periodic.scan_followups) as scan:
             assert run_followups(factory, now=now) == 0
+        # 一份待预约和二十份待初筛都要扫描，每批不超过十份。
+        assert [len(call.args[0]) for call in scan.call_args_list] == [10, 10, 1]
         assert len(queries) < 10
         with account_scope(owner), factory() as db:
             legacy = db.scalars(select(FollowUpTask.status).where(FollowUpTask.target_type == "offer")).all()
             assert legacy == [FollowUpStatus.RESOLVED] * 20
+            active = db.scalars(select(FollowUpTask.status).where(FollowUpTask.target_type == "application")).all()
+            assert active.count(FollowUpStatus.OPEN) == active.count(FollowUpStatus.RESOLVED) == 10
     finally:
         event.remove(engine, "before_cursor_execute", count)

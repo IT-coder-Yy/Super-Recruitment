@@ -27,7 +27,7 @@ RULES = DEFAULT_FOLLOWUP_RULES + (
 )
 
 
-def _followup_target(model):
+def _followup_target(model, *, keep_unknown=False):
     # 旧库可能复用编号。时间相同须有审计证明先建档、后提醒。
     task = FollowUpTask
     born, created = sqlite_timestamp(model.created_at), sqlite_timestamp(task.created_at)
@@ -40,7 +40,9 @@ def _followup_target(model):
 
     target = event_id(func.max, task.target_type, task.target_id, task.target_type + ".created")
     reminder = event_id(func.min, "follow_up_task", task.id, "follow_up.created")
-    return (model.id == task.target_id) & ((born < created) | ((born == created) & (target < reminder)))
+    # 同秒缺少审计时，保留原待办和去重结果，但不开放档案或办理入口。
+    ordered = func.coalesce(target < reminder, keep_unknown)
+    return (model.id == task.target_id) & ((born < created) | ((born == created) & ordered))
 
 
 def followup_application_id():
@@ -248,11 +250,11 @@ def _utc(value):
 def close_legacy_followups(session, *, now=None):
     now = (now or utc_now()).astimezone(timezone.utc)
     session.flush()  # 将刚办完的入职事项纳入本次查询。
-    offer = select(Offer.id).where(_followup_target(Offer),
+    offer = select(Offer.id).where(_followup_target(Offer, keep_unknown=True),
         Offer.status.in_((OfferStatus.PENDING_APPROVAL, OfferStatus.SENT)),
         Offer.expires_at.is_(None) | (Offer.expires_at > now)).exists()
     onboarding = select(OnboardingTask.id).join(OnboardingTask.offer).join(Offer.application).where(
-        _followup_target(OnboardingTask), OnboardingTask.status == OnboardingStatus.OPEN,
+        _followup_target(OnboardingTask, keep_unknown=True), OnboardingTask.status == OnboardingStatus.OPEN,
         Application.status == ApplicationStatus.ONBOARDING).exists()
     closed = ((FollowUpTask.target_type == "offer") & ~offer) | ((FollowUpTask.target_type == "onboarding") & ~onboarding)
     tasks = select(FollowUpTask).where(FollowUpTask.status == FollowUpStatus.OPEN, closed)

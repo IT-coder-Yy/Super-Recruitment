@@ -1243,7 +1243,7 @@ def interviews_page(request: Request, only_pending: bool = Query(False, alias="p
                        & (Interview.id == latest_interview_id()))
         query = query.where(finished if history else ~finished | (Interview.meeting_status == "real_created") | to_schedule)
         if not history:
-            query = query.order_by(finished)
+            query = query.order_by(finished, (Interview.confirmed_end_at <= appointment_time(now)).nulls_last())
     query = query.options(
         contains_eager(Interview.application).options(
             contains_eager(Application.job).load_only(Job.title, Job.recruitment_type),

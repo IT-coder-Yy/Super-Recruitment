@@ -4,7 +4,7 @@ from sqlalchemy import func, select
 
 from app.models import Application, ImportTask, Job, JobVersion
 from app.services.workflow import get_or_create_job_version
-from tests.test_demo_contracts import env, post
+from tests.test_demo_contracts import env, parse_and_confirm, post
 
 
 def upload_batch(client, headers, **values):
@@ -24,8 +24,7 @@ def upload_batch(client, headers, **values):
 
 
 def confirm(client, headers, task_id):
-    version = post(client, headers, f"/api/import/tasks/{task_id}/parse")["task"]["preview"]["revision"]
-    return post(client, headers, f"/api/import/tasks/{task_id}/confirm", version=version)["application_id"]
+    return parse_and_confirm(client, headers, task_id)["application_id"]
 
 
 @pytest.mark.parametrize("kind", ["autumn", "internship"])

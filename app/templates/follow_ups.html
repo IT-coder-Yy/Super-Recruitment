@@ -14,7 +14,7 @@
   <div class="table-wrap"><table class="data-table" id="followupTable"><thead><tr><th>任务与建议</th><th>负责人</th><th>截止时间</th><th>状态</th><th>候选人归档</th><th class="action-cell">操作</th></tr></thead><tbody>
     {% for row in tasks %}<tr>
       {% set task = row.FollowUpTask %}
-      <td class="workflow-description"><strong>{{ task.reason or task.rule_code }}</strong>
+      <td class="workflow-description"><strong>{{ row.reason or task.rule_code }}</strong>
         {% if row.candidate_id %}<small><a href="/candidates/{{ row.candidate_id }}?application_id={{ row.application_id }}">{{ row.name or '待补充姓名' }}</a> · {{ row.title }}</small>
         {% else %}<small>关联档案不可用</small>{% endif %}
         <p>{{ task.suggested_action or '请及时处理' }}</p></td>

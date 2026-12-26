@@ -37,6 +37,7 @@ class OfferListParams(ListParams):
 
 class OnboardingListParams(ListParams):
     application_id: int | None = Field(None, ge=1)
+    task_id: int | None = Field(None, ge=1, le=2**63 - 1)
     status: OnboardingStatus | Literal[""] = ""
 
 

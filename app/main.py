@@ -1361,6 +1361,8 @@ def _onboarding_page(session, kind, params):
              .where(OnboardingTask.application_id.in_(_application_ids(kind))))
     if params.application_id:
         query = query.where(OnboardingTask.application_id == params.application_id)
+    if params.task_id:
+        query = query.where(OnboardingTask.id == params.task_id)
     if params.status:
         query = query.where(OnboardingTask.status == params.status)
     if keyword := params.q.strip():
@@ -1424,8 +1426,11 @@ def _followup_query(request, archived):
     recruitment_type = _recruitment_type(request)
     is_archived = func.coalesce(Candidate.archived, False)
     query = (select(FollowUpTask, is_archived.label("archived"),
-                    func.coalesce(User.username, FollowUpTask.owner).label("owner"))
+                    func.coalesce(User.username, FollowUpTask.owner).label("owner"),
+                    func.coalesce(OnboardingTask.title, FollowUpTask.reason).label("reason"))
              .select_from(FollowUpTask).outerjoin(Application, Application.id == followup_application_id())
+             .outerjoin(OnboardingTask, (FollowUpTask.target_type == "onboarding")
+                        & (OnboardingTask.id == FollowUpTask.target_id) & (OnboardingTask.application_id == Application.id))
              .outerjoin(User, User.id == Application.owner_user_id)
              .outerjoin(Application.candidate))
     if recruitment_type != "all":
@@ -1444,6 +1449,8 @@ def _followup_action(row):
         ident = task.target_id if task.target_type == "offer" else row.offer_id
         return "查看 Offer", f"/offers?{scope}&offer_id={ident}"
     if task.target_type == "onboarding" or task.rule_code.startswith("onboarding_"):
+        if task.target_type == "onboarding":
+            scope += f"&task_id={task.target_id}"
         return "办理入职", f"/onboarding?{scope}&application_id={row.application_id}#onboarding-{row.application_id}"
     if task.rule_code == "exam_pending":
         return "办理考试", f"/exams?{scope}&application_id={row.application_id}"
@@ -2560,11 +2567,11 @@ def followups_api(request: Request, archived: bool | None = None, session: Sessi
             "archived": is_archived,
             "paused": _followup_paused(task, is_archived),
             "owner": owner,
-            "reason": task.reason,
+            "reason": reason,
             "suggested_action": task.suggested_action,
             "due_at": beijing_time(task.due_at).isoformat() if task.due_at else None,
         }
-        for task, is_archived, owner in tasks
+        for task, is_archived, owner, reason in tasks
     ]
 
 

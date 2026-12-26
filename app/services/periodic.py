@@ -262,6 +262,8 @@ def close_legacy_followups(session, *, now=None):
     session.flush()  # 将刚办完的入职事项纳入本次查询。
     offer = select(Offer.id).where(_followup_target(Offer, keep_unknown=True),
         Offer.status.in_((OfferStatus.PENDING_APPROVAL, OfferStatus.SENT)),
+        (FollowUpTask.rule_code != "offer_approval_pending") | (Offer.status == OfferStatus.PENDING_APPROVAL),
+        (FollowUpTask.rule_code != "offer_confirmation_pending") | (Offer.status == OfferStatus.SENT),
         Offer.expires_at.is_(None) | (Offer.expires_at > now)).exists()
     onboarding = select(OnboardingTask.id).join(OnboardingTask.offer).join(Offer.application).where(
         _followup_target(OnboardingTask, keep_unknown=True), OnboardingTask.status == OnboardingStatus.OPEN,

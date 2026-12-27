@@ -18,6 +18,11 @@ def _preview(client, headers, jd="Python"):
     return path, {"version": result["task"]["preview"]["revision"], "start_evaluation": True}
 
 
+def _set_jd(client, headers, job_id, jd):
+    post(client, headers, f"/api/jobs/{job_id}", revision=revision(client, job_id),
+         title="数据处理实习生", recruitment_type="internship", owner="HR", jd_raw=jd)
+
+
 def test_two_tabs_share_one_attempt_and_manual_retry_keeps_history(env, monkeypatch):
     client, headers, factory = env
     path, fields = _preview(client, headers)
@@ -94,3 +99,57 @@ def test_replaying_an_import_skipped_during_another_evaluation_never_starts_it_l
         db.scalars(select(EvaluationAttempt)).one().status = "failed"
     replay = post(client, headers, another + "/confirm", **fields)
     assert replay["evaluation_error"] == skipped["evaluation_error"] and replay["evaluation"] is None
+
+
+@pytest.mark.parametrize(("jd", "hint"), [
+    ("", "补充 JD"),
+    ("每周实习 4 天", "补充 JD"),
+    ("熟悉 Python，每周实习 4 天", "出勤与技术要求请用分号或换行分开"),
+    ("岗位：数据处理实习生，Python", "岗位标题与要求混写"),
+])
+def test_invalid_jd_does_not_call_model_and_can_be_corrected(env, monkeypatch, jd, hint):
+    client, headers, factory = env
+    path, fields = _preview(client, headers, jd)
+    send = httpx.post
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: pytest.fail("输入有误时不应请求模型"))
+    result = post(client, headers, path + "/confirm", **fields)
+    error = result["evaluation_error"]
+    assert result["evaluation"] is None and hint in error and "数据处理实习生" in error
+    assert "模型配置" not in error and hint in client.get(result["candidate_url"]).text
+    aid = result["application_id"]
+    url = f"/api/applications/{aid}/evaluate"
+    response = client.post(url, headers=headers)
+    assert response.status_code == 422 and hint in response.json()["detail"]
+    with factory() as db:
+        assert db.scalar(select(Evaluation.id)) is None
+        job_id = db.get(Application, aid).job_id
+    _set_jd(client, headers, job_id, "熟悉 Python；每周实习 4 天")
+    monkeypatch.setattr(httpx, "post", send)
+    assert post(client, headers, url)["is_stale"] is False
+
+
+@pytest.mark.parametrize(("error", "hint"), [
+    (httpx.ConnectError("unavailable"), "模型连接失败"),
+    (httpx.ReadTimeout("unavailable"), "模型请求超时"),
+    (httpx.HTTPStatusError("unavailable", request=httpx.Request("POST", "https://example.test"),
+                           response=httpx.Response(503)), "模型服务返回 HTTP 503"),
+])
+def test_model_error_is_distinct_and_only_explicit_retry_calls_again(env, monkeypatch, error, hint):
+    client, headers, _ = env
+    path, fields = _preview(client, headers)
+    send = httpx.post
+    calls = []
+
+    def offline(*args, **kwargs):
+        calls.append(1)
+        raise error
+
+    monkeypatch.setattr(httpx, "post", offline)
+    result = post(client, headers, path + "/confirm", **fields)
+    assert hint in result["evaluation_error"] and "unavailable" not in result["evaluation_error"]
+    assert post(client, headers, path + "/confirm", **fields)["evaluation_error"] == result["evaluation_error"]
+    assert len(calls) == 1
+    url = f"/api/applications/{result['application_id']}/evaluate"
+    assert client.post(url, headers=headers).status_code == 502 and len(calls) == 2
+    monkeypatch.setattr(httpx, "post", send)
+    assert post(client, headers, url)["evaluation_id"]

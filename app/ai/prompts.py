@@ -21,6 +21,10 @@ SCORING_DIMENSIONS: tuple[dict[str, Any], ...] = (
 )
 
 
+class ScoringInputError(ValueError):
+    """HR 可通过编辑岗位要求解决的问题。"""
+
+
 def build_scoring_contract(structured_data: dict[str, Any]) -> list[dict[str, Any]]:
     """按JD明确条款分组；候选人缺证不得使该条款或其权重消失。"""
     job = structured_data.get("job") or {}
@@ -44,7 +48,7 @@ def build_scoring_contract(structured_data: dict[str, Any]) -> list[dict[str, An
                 requirement = re.search(r"(?:任职要求|岗位要求|要求|职责|工作内容)\s*[:：]?", raw)
                 if not requirement:
                     if re.search(r"[，,]", raw):
-                        raise ValueError("岗位标题与要求混写，请用换行或分号分开")
+                        raise ScoringInputError("岗位标题与要求混写，请用换行或分号分开")
                     continue
                 raw = raw[requirement.end():]
             text = re.sub(r"^(?:任职要求|岗位要求|要求|职责|工作内容)\s*[:：]\s*", "", raw)
@@ -54,7 +58,7 @@ def build_scoring_contract(structured_data: dict[str, Any]) -> list[dict[str, An
             if re.search(r"每周|出勤|到岗|入职时间|实习时间", text):
                 # shortcut: 混合条款先由HR拆分，避免技术要求被静默归为零权重。
                 if re.search(r"[，,]|开发|熟悉|掌握|编程|技术|接口|测试|项目|经验", text):
-                    raise ValueError("出勤与技术要求混写，请用分号分开后再评分")
+                    raise ScoringInputError("岗位要求混写，出勤与技术要求请用分号或换行分开")
                 name = "communication_intent"
             elif re.match(r"^(?:业务领域|行业|domain)[:：]", text, re.I):
                 name = "domain_match"
@@ -151,8 +155,11 @@ def build_structure_messages(
 
 def build_evaluation_messages(
     structured_data: dict[str, Any],
+    *,
+    contract: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, str]]:
-    contract = build_scoring_contract(structured_data)
+    if contract is None:
+        contract = build_scoring_contract(structured_data)
     dimensions = [
         {"name": item["name"], "label": item["label"]}
         for item in SCORING_DIMENSIONS

@@ -76,6 +76,10 @@ class LLMConfigurationError(ValueError):
     """可展示给管理员的配置错误。"""
 
 
+class LLMRequestError(ValueError):
+    """可展示的模型请求错误，不包含地址、凭证或响应正文。"""
+
+
 class LLMClient:
     """同步调用配置的模型，并验证返回的 JSON。"""
 
@@ -129,6 +133,11 @@ class LLMClient:
                     "fallback_reason": None,
                 },
             }
+        except httpx.HTTPStatusError as error:
+            raise LLMRequestError(f"模型服务返回 HTTP {error.response.status_code}，请检查服务状态或配置") from error
+        except httpx.RequestError as error:
+            reason = "模型请求超时" if isinstance(error, httpx.TimeoutException) else "模型连接失败"
+            raise LLMRequestError(f"{reason}（{type(error).__name__}），请检查网络或稍后重试") from error
         except Exception as error:
             # 不把 HTTP 错误中的 URL、响应正文或凭证带入日志。
             raise ValueError(f"在线模型调用失败（{type(error).__name__}），请检查配置后重试") from error

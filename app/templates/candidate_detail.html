@@ -246,7 +246,7 @@
           <p>AI 只提供辅助意见，最终决定由 HR 或面试官作出。</p>
           {% if row.evaluation_running %}<p class="notice" role="status">已入库，正在进行 AI 评估。可稍后刷新查看结果。</p>{% endif %}
           {% if row.evaluation_stale %}<p class="notice notice-warning">资料、JD 或评分规则已更新，旧评估已过期，请重评后再复核。</p>{% endif %}
-          {% if row.evaluation_attempt and row.evaluation_attempt.status == 'failed' %}<p class="notice notice-warning">评估尝试 #{{ row.evaluation_attempt.id }} 失败：{{ row.evaluation_attempt.error }}。下方保留原评估，可重新评估。</p>{% endif %}
+          {% if row.evaluation_attempt and row.evaluation_attempt.status == 'failed' %}<p class="notice notice-warning">评估尝试 #{{ row.evaluation_attempt.id }} 失败：{{ row.evaluation_attempt.error }}。{% if row.evaluation_id %}原评估已保留，可重新评估。{% endif %}</p>{% endif %}
           <p class="muted">测评：{{ {'passed':'通过','failed':'不通过','skipped':'跳过'}.get(row.exam_decisions.get('assessment',{}).get('result'), '历史未记录 / 未办理') }}；笔试：{{ {'passed':'通过','failed':'不通过','skipped':'跳过'}.get(row.exam_decisions.get('written',{}).get('result'), '历史未记录 / 未办理') }}</p>
           <div class="button-row">
             {% if ai_enabled and not row.evaluation_running %}<form method="post" action="/api/applications/{{ row.id }}/evaluate"><button class="button" type="submit">运行 AI 评估</button></form>

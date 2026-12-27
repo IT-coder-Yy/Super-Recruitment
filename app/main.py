@@ -48,7 +48,7 @@ from app.services import meetings
 from app.services.privacy import (expire_purged_audits, finish_file_removals, purge_candidate, purge_orphan_import,
                                   queue_upload_removals, rejected_copies)
 from app.ai.service import AIService
-from app.ai.prompts import EVALUATION_VERSION
+from app.ai.prompts import EVALUATION_VERSION, ScoringInputError
 from app.db import SessionLocal, get_db, init_db, session_scope
 from app.migrations import expire_backups
 from app.models import (
@@ -1922,6 +1922,8 @@ def evaluate_application(
         raise HTTPException(404, "投递记录不存在")
     try:
         evaluation = evaluate_application_record(session, application)
+    except ScoringInputError as exc:
+        raise HTTPException(422, str(exc)) from exc
     except EvaluationInProgress as exc:
         raise HTTPException(409, str(exc)) from exc
     except ValueError as exc:

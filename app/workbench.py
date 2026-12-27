@@ -140,7 +140,9 @@ def build_workbench_context(
                     "evaluation_review": "辅助评估已完成，等待人工复核。",
                     "on_hold": "当前投递已暂缓，可查看已有决策记录。",
                 }[row["status"]]
-                if row.get("can_screen_manually"):
+                if row.get("evaluation_running"):
+                    card["note"] = "已入库，正在进行 AI 评估。可稍后刷新查看结果。"
+                elif row.get("can_screen_manually"):
                     card["action"] = "处理初筛"
                 elif row["status"] in {"needs_review", "evaluation_review"}:
                     card["tone"] = "warning"

@@ -397,6 +397,7 @@ def confirm_import_task(
         task.duplicate_json = {**current, "archived": False, "label": "已按确认恢复原档案并保留历史投递"}
     task.status = ImportTaskStatus.CONFIRMED
     task.confirmed_application_id = application.id
+    task.summary_json = {**metadata, "evaluation_requested": start_evaluation}
     write_audit_log(
         session,
         actor="本地管理员",

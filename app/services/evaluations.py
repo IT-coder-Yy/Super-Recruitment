@@ -6,8 +6,8 @@ from sqlalchemy.orm import Session
 
 from app.ai.client import LLMConfigurationError
 from app.ai.service import AIService
+from app.models import Application, ApplicationStatus, Candidate, Evaluation, EvaluationAttempt, ImportTask, JobVersion
 from app.services.candidates import application_resume, application_sources, candidate_facts
-from app.models import Application, ApplicationStatus, Candidate, EvaluationAttempt, JobVersion
 from app.services.imports import build_rule_parse
 from app.services.workflow import create_evaluation, lock_record, transition_application, write_audit_log
 
@@ -56,7 +56,32 @@ def matching_input(application: Application) -> dict:
     return structured
 
 
-def evaluate_application_record(session: Session, application: Application) -> dict:
+class EvaluationInProgress(ValueError):
+    """同一投递已有评估尚未完成。"""
+
+
+def import_evaluation_attempt(session: Session, task: ImportTask) -> EvaluationAttempt | None:
+    attempt_id = (task.summary_json or {}).get("evaluation_attempt_id")
+    if not attempt_id:
+        return None
+    return session.scalar(select(EvaluationAttempt).where(
+        EvaluationAttempt.id == attempt_id,
+        EvaluationAttempt.application_id == task.confirmed_application_id,
+    ))
+
+
+def evaluation_summary(evaluation: Evaluation, attempt: EvaluationAttempt, provider: str) -> dict:
+    return {"evaluation_id": evaluation.id, "attempt_id": attempt.id, "total_score": evaluation.total_score,
+            "reason": evaluation.reason, "provider": provider, "fallback": False, "is_stale": evaluation.is_stale}
+
+
+def evaluate_application_record(session: Session, application: Application, *, import_task: ImportTask | None = None) -> dict:
+    # 确认入库持有任务写锁。手动重评也在投递锁内核对，避免旧页面重复发起请求。
+    application = lock_record(session, Application, application.id)
+    if session.scalar(select(EvaluationAttempt.id).where(
+        EvaluationAttempt.application_id == application.id, EvaluationAttempt.status == "running",
+    )):
+        raise EvaluationInProgress("该投递正在进行 AI 评估，请稍后刷新查看结果")
     structured, migrated = _application_facts(application)
     if migrated:
         lock_record(session, Candidate, application.candidate_id)
@@ -82,6 +107,10 @@ def evaluate_application_record(session: Session, application: Application) -> d
     snapshot = matching_input(application)
     attempt = EvaluationAttempt(application_id=application.id, input_snapshot=snapshot, status="running")
     session.add(attempt)
+    if import_task is not None:
+        # 投递、首次尝试及其关联一起提交，模型请求期间不持有数据库写锁。
+        session.flush()
+        import_task.summary_json = {**import_task.summary_json, "evaluation_attempt_id": attempt.id}
     session.commit()
     try:
         result = AIService().evaluate_candidate(snapshot)
@@ -101,6 +130,8 @@ def evaluate_application_record(session: Session, application: Application) -> d
             latest[key] != snapshot[key] for key in ("job", "chat", "source_documents"))
         evaluation.is_stale = changed or bool(latest_jd and latest_jd.id != snapshot["input_version"]["job_version_id"])
         attempt.status, attempt.evaluation_id = "succeeded", evaluation.id
+        if import_task is not None:
+            import_task.summary_json = {**import_task.summary_json, "evaluation_provider": result["provider"]}
         sequence = [ApplicationStatus.CAPTURED, ApplicationStatus.PARSING, ApplicationStatus.NEEDS_REVIEW,
                     ApplicationStatus.PARSED, ApplicationStatus.DEDUPLICATED, ApplicationStatus.EVALUATING, ApplicationStatus.EVALUATION_REVIEW]
         if application.status in sequence[:-1]:
@@ -112,8 +143,7 @@ def evaluate_application_record(session: Session, application: Application) -> d
         write_audit_log(session, actor="岗位匹配Agent", action="evaluation.succeeded", entity_type="application", entity_id=application.id,
                         details={"attempt_id": attempt.id, "evaluation_id": evaluation.id, "input_version": snapshot["input_version"]})
         session.commit()
-        return {"evaluation_id": evaluation.id, "attempt_id": attempt.id, "total_score": evaluation.total_score,
-                "reason": evaluation.reason, "provider": result["provider"], "fallback": False, "is_stale": evaluation.is_stale}
+        return evaluation_summary(evaluation, attempt, result["provider"])
     except Exception as exc:
         session.rollback()
         attempt.status = "failed"

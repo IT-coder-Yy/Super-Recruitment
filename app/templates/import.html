@@ -196,6 +196,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (edits().length) event.preventDefault();
   });
   let activeTask;
+  let operation = 0;
   const escapeHtml = (value) => String(value ?? "")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
@@ -253,6 +254,10 @@ document.addEventListener("DOMContentLoaded", () => {
         <span class="status ${statusClass(task.status)}">${escapeHtml(task.status_label)}</span>
       </div>
       ${task.error_message ? `<p class="notice notice-danger" role="alert">${escapeHtml(task.error_message)}</p>` : ""}
+      ${task.evaluation_attempt?.status === "running" ? '<p class="notice" role="status" data-evaluation-progress>已入库，正在进行 AI 评估。可稍后刷新查看结果。</p>' : ""}
+      ${task.evaluation_attempt?.status === "succeeded" ? '<p class="notice" role="status">入库时的 AI 评估已完成，可在候选人详情查看评估记录。</p>' : ""}
+      ${task.summary?.evaluation_skipped ? `<p class="notice notice-warning" role="status">${escapeHtml(task.summary.evaluation_skipped)}</p>` : ""}
+      ${task.evaluation_attempt?.error ? `<p class="notice notice-warning" role="alert">首次评估未完成：${escapeHtml(task.evaluation_attempt.error)}</p>` : ""}
       ${task.resume_text ? `<details class="technical-details"><summary>核对简历原文</summary><pre>${escapeHtml(task.resume_text)}</pre></details>` : ""}
       <section class="stack-sm">
         <h3 class="section-title">简历摘要</h3>
@@ -302,13 +307,13 @@ document.addEventListener("DOMContentLoaded", () => {
     `;
   };
 
-  const fetchTask = async (taskId) => {
+  const readTask = async (taskId) => {
     const response = await fetch(`/api/import/tasks/${taskId}`, { headers: { Accept: "application/json" } });
     const data = await response.json();
     if (!response.ok) throw new Error(data.detail || "读取导入任务失败");
-    renderPreview(data);
     return data;
   };
+  const fetchTask = async (taskId) => renderPreview(await readTask(taskId));
 
   uploadForm?.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -328,6 +333,7 @@ document.addEventListener("DOMContentLoaded", () => {
       window.AdminUI?.showToast("请选择文件", "支持 txt、md、pdf、docx。", "error");
       return;
     }
+    operation++;
     workspace.inert = true;
     try {
       const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || "";
@@ -361,6 +367,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!canSwitch()) return;
     const pending = document.querySelectorAll('[data-import-row][data-state="uploaded"]');
     const button = event.currentTarget;
+    operation++;
     workspace.inert = true;
     let failed = 0;
     for (const [index, row] of pending.entries()) {
@@ -381,6 +388,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const action = button.dataset.importAction;
     if (["view", "parse", "parse-preview"].includes(action) && !canSwitch()) return;
     if (action.startsWith("confirm") && !document.getElementById("previewEdit").reportValidity()) return;
+    const currentOperation = ++operation;
     workspace.inert = true;
     try {
       if (action === "view") {
@@ -420,11 +428,35 @@ document.addEventListener("DOMContentLoaded", () => {
         }
         body.set("start_evaluation", action === "confirm-evaluate" ? "true" : "false");
         const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || "";
-        const response = await fetch(`/api/import/tasks/${taskId}/confirm`, { method: "POST", body, headers: { Accept: "application/json", "X-CSRF-Token": csrfToken } });
+        // 确认请求会等待模型返回，只有查到服务器已入库后才显示进度。
+        let waiting = true;
+        const showProgress = async () => {
+          const task = await readTask(taskId).catch(() => null);
+          if (!waiting) return;
+          if (task?.status !== "confirmed") {
+            timer = setTimeout(showProgress, 1000);
+            return;
+          }
+          renderPreview(task);
+          workspace.inert = false;
+          preview.querySelector("[data-evaluation-progress]")?.scrollIntoView({ block: "center" });
+        };
+        let timer;
+        if (action === "confirm-evaluate") {
+          button.textContent = "正在确认入库…";
+          timer = setTimeout(showProgress, 600);
+        }
+        const response = await fetch(`/api/import/tasks/${taskId}/confirm`, {
+          method: "POST", body, headers: { Accept: "application/json", "X-CSRF-Token": csrfToken }
+        }).finally(() => {
+          waiting = false;
+          clearTimeout(timer);
+          if (action === "confirm-evaluate") button.textContent = "入库并启动 AI 评估";
+        });
         const data = await response.json();
         if (!response.ok) throw new Error(data.detail || "入库失败");
         window.AdminUI?.showToast("已入库", data.message, "success");
-        window.location.href = data.candidate_url;
+        if (operation === currentOperation) window.location.href = data.candidate_url;
       } else if (action === "reject") {
         if (!confirm("废弃后不会入库，原件和预览将保留至手动清除。确认废弃？")) return;
         const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || "";
@@ -437,7 +469,7 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch (error) {
       window.AdminUI?.showToast("操作失败", error.message, "error");
     } finally {
-      workspace.inert = false;
+      if (operation === currentOperation) workspace.inert = false;
       if (["view", "parse", "parse-preview"].includes(action) && String(activeTask?.id) === taskId) {
         preview.focus({ preventScroll: true });
         if (window.matchMedia('(max-width: 979px)').matches) preview.scrollIntoView({ block: 'start' });

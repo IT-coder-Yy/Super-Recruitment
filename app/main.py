@@ -93,6 +93,8 @@ from app.services.candidates import (application_chat, application_resume, appli
                                      experience_text, normalize_name, normalize_phone, other_owner_notice,
                                      revise_candidate, separate_experiences, set_candidate_archived)
 from app.services.exporter import export_recruitment_csv, export_recruitment_xlsx
+from app.services.evaluations import (EvaluationInProgress, evaluate_application_record, evaluation_summary,
+                                      import_evaluation_attempt)
 from app.services.imports import (
     confirm_import_task,
     create_file_import_task,
@@ -426,7 +428,8 @@ def _latest(items: list[Any]) -> Any | None:
 
 def _manual_screening_ids():
     return (select(Application.id).join(ImportTask, ImportTask.confirmed_application_id == Application.id)
-            .where(Application.status == ApplicationStatus.CAPTURED, ImportTask.status == ImportTaskStatus.CONFIRMED))
+            .where(Application.status == ApplicationStatus.CAPTURED, ImportTask.status == ImportTaskStatus.CONFIRMED,
+                   ~Application.evaluation_attempts.any(EvaluationAttempt.status == "running")))
 
 
 def _candidate_rows(session, candidate):
@@ -443,8 +446,16 @@ def _application_row(application: Application, can_screen_manually: bool) -> dic
     return row
 
 
+def _attempt_summary(attempt: EvaluationAttempt | None) -> dict[str, Any] | None:
+    if not attempt:
+        return None
+    return {"id": attempt.id, "status": attempt.status, "error": attempt.error, "evaluation_id": attempt.evaluation_id}
+
+
 def _summary_row(application, evaluation, attempt, interview, can_screen_manually=False) -> dict[str, Any]:
     meeting_url, meeting_notice = meetings.meeting_entry(interview)
+    running = bool(attempt and attempt.status == "running")
+    screening = running and application.status == ApplicationStatus.CAPTURED
     return {
         "id": application.id,
         "candidate_id": application.candidate_id,
@@ -455,15 +466,16 @@ def _summary_row(application, evaluation, attempt, interview, can_screen_manuall
         "recruitment_type": application.job.recruitment_type,
         "recruitment_type_label": RECRUITMENT_TYPES[application.job.recruitment_type],
         "status": application.status.value,
-        "status_label": STATUS_LABELS.get(application.status.value, application.status.value),
+        "status_label": "AI 评估中" if screening else STATUS_LABELS.get(application.status.value, application.status.value),
         "owner": application.owner or "未分配",
         "channel": application.channel or "未知",
         "score": evaluation.total_score if evaluation else None,
         "evaluation_id": evaluation.id if evaluation else None,
-        "can_screen_manually": can_screen_manually,
+        "can_screen_manually": can_screen_manually and not running,
         "evaluation_stale": (evaluation.is_stale or evaluation.evaluation_version != EVALUATION_VERSION) if evaluation else False,
         "evaluation_version": evaluation.evaluation_version if evaluation else None,
-        "evaluation_attempt": {"id": attempt.id, "status": attempt.status, "error": attempt.error} if attempt else None,
+        "evaluation_attempt": _attempt_summary(attempt),
+        "evaluation_running": running,
         "workflow_revision": (application.extra_data or {}).get("workflow_revision", 0),
         "exam_decisions": (application.extra_data or {}).get("exams", {}),
         "evaluation_reason": evaluation.reason if evaluation else None,
@@ -1717,14 +1729,13 @@ def list_import_tasks(page: int = Query(1, ge=1, le=2_147_483_647), session: Ses
 
 @app.get("/api/import/tasks/{task_id}")
 def get_import_task(task_id: int, session: Session = Depends(get_db)) -> dict[str, Any]:
-    from app.models import ImportTask
-
     task = session.get(ImportTask, task_id)
     if task is None:
         raise HTTPException(404, "导入任务不存在")
     payload, = current_import_previews(session, [task])
     if task.confirmed_application_id:
         payload["candidate_id"] = session.scalar(select(Application.candidate_id).where(Application.id == task.confirmed_application_id))
+        payload["evaluation_attempt"] = _attempt_summary(import_evaluation_attempt(session, task))
     return payload
 
 
@@ -1790,20 +1801,37 @@ def confirm_import_task_api(
         notice = other_owner_notice(session, application.candidate.name, application.candidate.phone)
         if application.candidate.archived:
             notice += "档案已归档，请在候选人详情的「数据管理」中取消归档后继续。"
-        session.commit()
-        evaluation_result, evaluation_error = None, None
-        if start_evaluation:
+        # confirm_import_task 已锁定本任务。首次评估与入库记录一起提交，重复确认只读取原尝试。
+        task = session.get(ImportTask, task_id)
+        summary = task.summary_json or {}
+        evaluation_result, evaluation_error = None, summary.get("evaluation_skipped")
+        if (start_evaluation and summary.get("evaluation_requested")
+                and not summary.get("evaluation_attempt_id") and not evaluation_error):
             try:
-                evaluation_result = _evaluate_application_record(session, application)
+                evaluation_result = evaluate_application_record(session, application, import_task=task)
+            except EvaluationInProgress:
+                # 同岗的另一份简历正在评分。本次仅入库，重放确认不能稍后悄悄开始评分。
+                evaluation_error = "入库时该投递已有其他评估，未重复调用模型。请核对最新资料后手动重评。"
+                task.summary_json = {**summary, "evaluation_skipped": evaluation_error}
             except ValueError as exc:
                 evaluation_error = str(exc)
+        attempt = import_evaluation_attempt(session, task)
+        if attempt and attempt.error:
+            evaluation_error = attempt.error
+        if attempt and attempt.evaluation_id and not evaluation_result:
+            evaluation = session.get(Evaluation, attempt.evaluation_id)
+            evaluation_result = evaluation_summary(evaluation, attempt, summary["evaluation_provider"])
+        session.commit()
+        if attempt and attempt.status == "running":
+            notice += "正在进行 AI 评估，请稍后刷新查看结果。"
+        elif evaluation_result:
+            notice += "AI 评估已完成，可查看评估记录。"
         return {
             "ok": True,
-            "message": "已确认入库，候选人和投递记录已创建。"
-            + notice
-            + ("AI 评估已完成，等待人工审核。" if evaluation_result else evaluation_error or ""),
+            "message": "已确认入库。" + notice + (evaluation_error or ""),
             "candidate_id": application.candidate_id,
             "application_id": application.id,
+            "evaluation_attempt": _attempt_summary(attempt),
             "evaluation": evaluation_result,
             "evaluation_error": evaluation_error,
             "candidate_url": f"/candidates/{application.candidate_id}?application_id={application.id}",
@@ -1857,9 +1885,6 @@ def candidate_api(candidate_id: int, application_id: int | None = None, session:
     }
 
 
-from app.services.evaluations import evaluate_application_record as _evaluate_application_record
-
-
 @app.post("/api/applications/{application_id}/parse")
 def parse_application(
     application_id: int, session: Session = Depends(get_db)
@@ -1896,7 +1921,9 @@ def evaluate_application(
     if application is None:
         raise HTTPException(404, "投递记录不存在")
     try:
-        evaluation = _evaluate_application_record(session, application)
+        evaluation = evaluate_application_record(session, application)
+    except EvaluationInProgress as exc:
+        raise HTTPException(409, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(502, str(exc)) from exc
     session.commit()

@@ -33,7 +33,7 @@ from app.services.workflow import create_application, get_or_create_job_version,
 
 
 SUPPORTED_EXTENSIONS = {"txt", "md", "pdf", "docx"}
-PARSER_VERSION = "local-rule-2.2"
+PARSER_VERSION = "local-rule-2.3"
 
 
 @dataclass(frozen=True)
@@ -883,29 +883,49 @@ def _contains_term(text: str, term: str) -> bool:
     return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?:\d+(?:\.\d+)*)?(?![A-Za-z0-9_])", text, re.IGNORECASE))
 
 
+_NON_PERSONAL_OR_NEGATIVE = re.compile(
+    r"未|没有|不(?:会|熟|了解|掌握|具备|使用|懂|涉及)|无(?!障碍)|队友|他人|同事|非本人|计划|希望|打算"
+    r"|\b(?:not|no|never|without|teammate)\b", re.IGNORECASE,
+)
+_POSITIVE_SKILL = re.compile(r"(?:本人|我|只会|会|熟悉|熟练|已?掌握|精通|擅长|使用|用|负责|独立|了解|具备|可以|能|常用)")
+
+
 def _positive_fragments(text: str, *, for_skills: bool = False) -> list[str]:
-    # shortcut: 仅处理明确否定、意向和他人归属；复杂语义保留原文交HR核对。
     result = []
     intent_section = False
+    negative_list = False
     for line in text.splitlines():
         if for_skills:
             # 求职意向中的技术名不是技能自述，但此处的到岗天数仍可供意向校验使用。
+            line = line.lstrip(" \t-•*").rstrip(" \t；;。!?！？")
             heading = line.strip(" #*\t")
             if heading in {"意向", "求职意向", "应聘岗位"}:
                 intent_section = True
             elif re.match(r"^(?:#{1,3}\s|[\w /]{1,24}[:：\t])", line) or heading.endswith(("经历", "技能", "教育背景")):
                 intent_section = False
+                negative_list = False
             if intent_section or re.match(r"^#\s+\S.*\s[-—|｜]", line) or re.match(
                 r"(?:求职意向|应聘岗位|邮箱|电子邮件)\s*[:：\t]", heading
             ):
                 continue
         if re.match(r"\s*(?:声明|意向|求职|应聘|岗位|职位|目标|计划)\s*[:：\t]", line):
             continue
-        for fragment in re.split(r"[，,；;。!?！？\n]|但是|但|然而|\bbut\b", line, flags=re.IGNORECASE):
-            if re.search(r"未|没有|不(?:会|熟|了解|掌握|具备|使用|懂|涉及)|无(?!障碍)|队友|他人|同事|非本人|计划|希望|打算|\b(?:not|no|never|without|teammate)\b", fragment, re.IGNORECASE):
-                continue
-            if fragment.strip():
-                result.append(fragment.strip())
+        # 逗号、顿号可连接同一个否定列表。转折、新句或明确的肯定陈述才结束否定。
+        for index, clause in enumerate(re.split(r"[；;。!?！？]|但是?|然而|\bbut\b", line, flags=re.IGNORECASE)):
+            denied = negative_list and index == 0
+            for fragment in re.split(r"[，,、]" if for_skills else r"[，,]", clause):
+                fragment = fragment.strip()
+                if not fragment:
+                    continue
+                if _NON_PERSONAL_OR_NEGATIVE.search(fragment):
+                    denied = for_skills
+                    continue
+                if denied and not _POSITIVE_SKILL.match(fragment):
+                    continue
+                denied = False
+                result.append(fragment)
+        # 只有明确引出的清单或尚未列完的枚举才跨行延续。
+        negative_list = denied and (negative_list or bool(re.search(r"以下|下列|[，,、:：]\s*$", line)))
     return result
 
 

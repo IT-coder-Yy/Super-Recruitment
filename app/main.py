@@ -1380,9 +1380,10 @@ def _onboarding_page(session, kind, params):
     if params.status:
         query = query.where(OnboardingTask.status == params.status)
     if keyword := params.q.strip():
-        query = query.where(or_(*(column.icontains(keyword, autoescape=True)
-                                  for column in (Offer.candidate_name, Offer.job_title, OnboardingTask.title))))
-    query = query.options(joinedload(OnboardingTask.offer).joinedload(Offer.application).joinedload(Application.job))
+        query = query.join(Application.candidate).where(or_(*(column.icontains(keyword, autoescape=True)
+            for column in (Candidate.name, Offer.job_title, OnboardingTask.title))))
+    query = query.options(joinedload(OnboardingTask.offer).joinedload(Offer.application).options(
+        joinedload(Application.job), joinedload(Application.candidate)))
     return _queue_page(session, query.order_by((OnboardingTask.status == OnboardingStatus.OPEN).desc(),
                                               Application.status != ApplicationStatus.ONBOARDING,
                                               OnboardingTask.due_at, OnboardingTask.id), params)
@@ -2512,7 +2513,7 @@ def onboarding_api(request: Request, response: Response, filters: Annotated[Onbo
             "id": task.id,
             "offer_id": task.offer_id,
             "application_id": task.offer.application_id if task.offer else None,
-            "candidate_name": task.offer.candidate_name if task.offer else "",
+            "candidate_name": task.offer.application.candidate.name or "",
             "recruitment_type": task.offer.application.job.recruitment_type,
             "title": task.title,
             "status": task.status.value,

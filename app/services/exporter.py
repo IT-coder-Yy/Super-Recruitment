@@ -42,6 +42,7 @@ DEFAULT_RECRUITMENT_COLUMNS: tuple[ExportColumn, ...] = (
         "评分",
         ("evaluation.total_score", "total_score", "score"),
     ),
+    ExportColumn("score_status", "评分状态"),
     ExportColumn(
         "owner",
         "负责人",

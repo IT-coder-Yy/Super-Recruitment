@@ -2632,7 +2632,10 @@ def _export_rows(session: Session, recruitment_type: str, filters: CandidateList
             "job_title": row["job_title"],
             "recruitment_type": row["recruitment_type_label"],
             "status": row["status_label"],
-            "total_score": row["score"],
+            "total_score": None if row["evaluation_stale"] else row["score"],
+            "score_status": "已过期，待重评" if row["evaluation_stale"] else (
+                "有效" if row["score"] is not None else "评估中" if row["evaluation_running"] else "未评估"
+            ),
             "owner": row["owner"],
             "interview_time": appointment_time(row["interview_time"]) if row["interview_time"] else None,
             "assessment": row["exam_decisions"].get("assessment", {}).get("result", "历史未记录 / 未办理"),

@@ -664,7 +664,7 @@ def test_beijing_midnight_dashboard_exports_and_stage_filters(env, monkeypatch):
     workbook = load_workbook(BytesIO(client.get('/api/exports/recruitment.xlsx').content), read_only=True)
     xlsx_rows = [[str(value) if value is not None else '' for value in row] for row in workbook.active.values]
     assert csv_rows == xlsx_rows
-    assert csv_rows[0] == ['候选人', '岗位', '招聘类型', '状态', '测评结论', '笔试结论', '入职办理', '实际到岗日期', '评分', '负责人', '面试时间', '更新时间']
+    assert csv_rows[0] == ['候选人', '岗位', '招聘类型', '状态', '测评结论', '笔试结论', '入职办理', '实际到岗日期', '评分', '评分状态', '负责人', '面试时间', '更新时间']
     assert {row[0]: tuple(row[4:8]) for row in csv_rows[1:]} == expected
     rows = client.get('/api/candidates').json()
     assert sum(row['status'] == 'joined' for row in rows) == after['status_counts']['joined'] == 1

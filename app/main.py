@@ -155,7 +155,7 @@ from app.services.workflow import (
 
 from contextlib import asynccontextmanager
 from apscheduler.schedulers.background import BackgroundScheduler
-from app.services.periodic import (REVIEW_RULES, REVIEW_STATUSES, archive_review_tasks, can_retry_followup,
+from app.services.periodic import (REVIEW_RULES, REVIEW_STATUSES, can_retry_followup,
                                    followup_application_id, recover_inflight, run_account_followups)
 
 
@@ -1133,13 +1133,8 @@ def archive_candidate(candidate_id: int, archived: bool = Form(...), session: Se
     candidate = session.get(Candidate, candidate_id)
     if candidate is None:
         raise HTTPException(404, "候选人不存在")
-    if candidate.archived != archived:
-        candidate.archived = archived
-        session.flush()
-        archive_review_tasks(session, candidate.id, archived)
-        write_audit_log(session, actor="HR", action="candidate.archived" if archived else "candidate.restored",
-                        entity_type="candidate", entity_id=candidate.id)
-        session.commit()
+    set_candidate_archived(session, candidate, archived)
+    session.commit()
     return {"ok": True, "redirect": "/candidates?archived=" + str(archived).lower()}
 
 
@@ -1780,6 +1775,7 @@ async def supplement_import_api(task_id: int, request: Request, session: Session
 def confirm_import_task_api(
     task_id: int,
     start_evaluation: bool = Form(False),
+    restore_archived: bool = Form(False),
     version: int | None = Form(None),
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -1788,9 +1784,12 @@ def confirm_import_task_api(
             session,
             task_id,
             start_evaluation=start_evaluation,
+            restore_archived=restore_archived,
             version=version,
         )
         notice = other_owner_notice(session, application.candidate.name, application.candidate.phone)
+        if application.candidate.archived:
+            notice += "档案已归档，请在候选人详情的「数据管理」中取消归档后继续。"
         session.commit()
         evaluation_result, evaluation_error = None, None
         if start_evaluation:

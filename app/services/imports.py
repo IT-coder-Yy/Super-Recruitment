@@ -26,7 +26,7 @@ from app.models import (
 )
 from app.schemas import ApplicationCreate, CandidateCreate, CandidateSourceCreate, JobCreate
 from app.services.candidates import (ingest_candidate, matching_candidates, normalize_name, normalize_phone,
-                                     other_owner_notices, validate_identity)
+                                     other_owner_notices, set_candidate_archived, validate_identity)
 from app.services.redaction import iter_contacts
 from copy import deepcopy
 from app.services.workflow import create_application, get_or_create_job_version, hash_jd_content, lock_record, write_audit_log
@@ -263,6 +263,7 @@ def confirm_import_task(
     task_id: int,
     *,
     start_evaluation: bool = False,
+    restore_archived: bool = False,
     version: int | None = None,
 ) -> Application:
     task = lock_record(session, ImportTask, task_id)
@@ -285,7 +286,9 @@ def confirm_import_task(
     if current["status"] == "ambiguous":
         raise ValueError(current["label"])
     if _match_changed(previous, current):
-        raise ValueError("查重结果已变化，请重新解析并核对候选人和邮箱。已保存的人工补充会保留")
+        raise ValueError("查重结果已变化，请重新解析并核对候选人、归档状态和邮箱。已保存的人工补充会保留")
+    if current.get("archived") and not restore_archived:
+        raise ValueError("候选人已归档，请确认恢复档案后再入库，或取消本次导入")
     task.duplicate_json = current
     name = candidate_data["name"]
     job_data = structured.get("job") or {}
@@ -389,6 +392,9 @@ def confirm_import_task(
             # 同岗编辑项已变，旧详情页不能把原来的编辑框内容写回新版本。
             candidate.structured_data = {**profile, "revision": int(profile.get("revision", 0)) + 1}
         application.extra_data = {**(application.extra_data or {}), "confirmed_resume": resume}
+    if current.get("archived"):
+        set_candidate_archived(session, candidate, False)
+        task.duplicate_json = {**current, "archived": False, "label": "已按确认恢复原档案并保留历史投递"}
     task.status = ImportTaskStatus.CONFIRMED
     task.confirmed_application_id = application.id
     write_audit_log(
@@ -474,6 +480,7 @@ def current_import_previews(session, tasks, *, include_detail=True):
 
 def _match_changed(previous, current):
     return (current.get("candidate_id") != previous.get("candidate_id")
+            or current.get("archived", False) != previous.get("archived", False)
             or (previous.get("status") == "ambiguous") != (current.get("status") == "ambiguous")
             or current.get("email_conflict", False) != previous.get("email_conflict", False))
 
@@ -737,7 +744,9 @@ def _match_label(fields, matches, notice):
     conflict = candidate.email != fields.get("email")
     return {
         "status": "matched",
-        "label": notice + ("邮箱与已有档案不同，请核对。确认后将沿用原档案邮箱" if conflict else "疑似重复，确认后将复用候选人主记录"),
+        "label": notice + ("该候选人已归档。" if candidate.archived else "")
+                 + ("邮箱与已有档案不同，请核对。确认后将沿用原档案邮箱" if conflict else "疑似重复，确认后将复用候选人主记录"),
+        "archived": candidate.archived,
         "email_conflict": conflict,
         "candidate_id": candidate.id,
         "name": candidate.name,

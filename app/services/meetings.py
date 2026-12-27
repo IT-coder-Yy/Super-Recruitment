@@ -27,6 +27,8 @@ def meeting_entry(interview: Interview | None) -> tuple[str | None, str | None]:
     """历史链接只作记录。超过预定时间不代表已核实外部会议结束。"""
     if not interview or interview.meeting_status != "real_created":
         return None, None
+    if interview.status == InterviewStatus.NO_SHOW:
+        return None, "候选人未到场，请核实腾讯会议是否已结束"
     if not interview.meeting_url or (interview.meeting_request or {}).get("ended"):
         return None, "腾讯会议已结束"
     if interview.confirmed_end_at and appointment_time(interview.confirmed_end_at) <= datetime.now(timezone.utc):
@@ -122,6 +124,7 @@ def occupied_intervals(session: Session, interview: Interview | None = None) -> 
         request["change", "start_time"].as_string(), request["change", "end_time"].as_string(),
     ).where(
         Interview.status != InterviewStatus.CANCELLED,
+        (Interview.status != InterviewStatus.NO_SHOW) | (Interview.meeting_status == "real_created"),
         (Interview.confirmed_start_at.is_not(None)) | Interview.meeting_status.in_(PENDING),
     )
     if interview is not None:
@@ -281,7 +284,8 @@ def reconcile_booking(session: Session, interview_id: int, *, meeting_code: str 
     interview = lock_record(session, Interview, interview_id)
     if interview.meeting_status in CHANGE_PENDING:
         return reconcile_change(session, interview)
-    closing = interview.status == InterviewStatus.COMPLETED and interview.meeting_status == "real_created"
+    prior_status = interview.status
+    closing = prior_status in {InterviewStatus.COMPLETED, InterviewStatus.NO_SHOW} and interview.meeting_status == "real_created"
     if interview.meeting_status in {"real_created", "real_closed"} and not closing:
         return interview
     if closing and not interview.meeting_id:
@@ -310,7 +314,7 @@ def reconcile_booking(session: Session, interview_id: int, *, meeting_code: str 
         raise MeetingError("查询未确认已有会议，保留占用；请核实，不会自动重建") from None
     if closing:
         interview = lock_record(session, Interview, interview_id)
-        if (interview.meeting_status != "real_created" or interview.status != InterviewStatus.COMPLETED
+        if (interview.meeting_status != "real_created" or interview.status != prior_status
                 or interview.meeting_id != meeting_id or interview.meeting_request != snapshot):
             raise ValueError("会议记录已变化，请刷新后重新核实")
         interview.meeting_status = "real_closed"
@@ -321,21 +325,49 @@ def reconcile_booking(session: Session, interview_id: int, *, meeting_code: str 
     return _accept_result(session, interview_id, snapshot, result)
 
 
-def change_booking(session: Session, interview_id: int, *, action: str, revision: str,
-                   reason: str, start_at: datetime | None = None, end_at: datetime | None = None):
-    """HR显式改期/取消；持久化操作版本，重复表单不能再次发出写请求。"""
+def _record_no_show(session: Session, interview: Interview, reason: str, now: datetime):
+    """只登记缺席，已开始的线上会议仍需单独核实结束。"""
+    actor = current_actor.get() or "HR"
+    record = {"reason": reason, "actor": actor, "recorded_at": appointment_time(now).isoformat()}
+    interview.status = InterviewStatus.NO_SHOW
+    interview.calendar_status = "local_no_show"
+    interview.meeting_request = {**interview.meeting_request, "no_show": record, "revision": uuid4().hex}
+    if interview.meeting_status == "onsite_confirmed":
+        interview.meeting_status = "onsite_no_show"
+        release_slots(interview)
+    transition_application(session, interview.application_id, ApplicationStatus.INTERVIEW_PENDING,
+                           actor=actor, is_human_action=True, reason=reason)
+    resolve_feedback_reminders(session, interview, now)
+    write_audit_log(session, actor=actor, action="interview.no_show", entity_type="interview",
+                    entity_id=interview.id, after_data=record)
+    session.commit()
+    return interview
+
+
+def change_booking(session: Session, interview_id: int, *, action: str, revision: str, reason: str,
+                   start_at: datetime | None = None, end_at: datetime | None = None,
+                   no_show_confirmed: bool = False):
+    """HR 改期、取消或登记未到场，重复表单不能再次发出写请求。"""
     interview = lock_record(session, Interview, interview_id)
     snapshot = dict(interview.meeting_request or {})
     onsite = interview.meeting_status == "onsite_confirmed"
-    if (interview.status != InterviewStatus.CONFIRMED or interview.feedback
+    if (interview.status != InterviewStatus.CONFIRMED or interview.feedback or not interview.confirmed_start_at
             or interview.application.status != ApplicationStatus.INTERVIEW_CONFIRMED
             or not (onsite or (interview.meeting_status == "real_created" and interview.meeting_id))
             or not revision or revision != snapshot.get("revision", snapshot.get("attempt_id"))):
         raise ValueError("会议状态或操作版本已变化，请刷新；结果未知时只能查询核实")
+    now = datetime.now(timezone.utc)
+    started = appointment_time(interview.confirmed_start_at) <= now
+    if action == "no_show":
+        if not started:
+            raise ValueError("面试尚未开始，请协商改期或取消")
+        if not no_show_confirmed or not reason.strip():
+            raise ValueError("请先核实本轮未面试并填写未到场原因")
+        return _record_no_show(session, interview, reason.strip(), now)
     if action not in {"update", "cancel"} or not reason.strip():
         raise ValueError("请选择改期或取消，并填写原因")
-    if appointment_time(interview.confirmed_start_at) <= datetime.now(timezone.utc):
-        raise ValueError("已到开始时间的面试不能在此改期或取消，请与候选人核实")
+    if started:
+        raise ValueError("已到开始时间的面试不能在此改期或取消。若已核实未面试，请刷新后登记未到场")
     change = {"id": uuid4().hex, "action": action, "reason": reason.strip()[:300]}
     if action == "update":
         if start_at is None or end_at is None:

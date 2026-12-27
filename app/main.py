@@ -1242,7 +1242,7 @@ def interviews_page(request: Request, only_pending: bool = Query(False, alias="p
     if only_pending:
         query = query.where(pending_feedback(now))
     elif not interview_id:
-        finished = Interview.status.in_((InterviewStatus.COMPLETED, InterviewStatus.CANCELLED))
+        finished = Interview.status.in_((InterviewStatus.COMPLETED, InterviewStatus.CANCELLED, InterviewStatus.NO_SHOW))
         # 保留未核实结案的线上会议，以及待重约或安排下一轮的最后一次预约。
         to_schedule = (Application.status.in_((ApplicationStatus.INTERVIEW_PENDING, ApplicationStatus.NEXT_ROUND))
                        & (Interview.id == latest_interview_id()))
@@ -2176,15 +2176,19 @@ def reconcile_interview_meeting(interview_id: int, meeting_code: str = Form(""),
 @app.post("/api/interviews/{interview_id}/meeting/change")
 def change_interview_meeting(interview_id: int, action: str = Form(...), revision: str = Form(...),
                              reason: str = Form(..., max_length=300), start_at: datetime | None = Form(None),
-                             end_at: datetime | None = Form(None), session: Session = Depends(get_db)):
+                             end_at: datetime | None = Form(None), no_show_confirmed: bool = Form(False),
+                             session: Session = Depends(get_db)):
     try:
-        meetings.change_booking(session, interview_id, action=action, revision=revision,
-                                reason=reason, start_at=start_at, end_at=end_at)
+        interview = meetings.change_booking(session, interview_id, action=action, revision=revision,
+                                            reason=reason, start_at=start_at, end_at=end_at,
+                                            no_show_confirmed=no_show_confirmed)
     except MeetingError as exc:
         raise HTTPException(503, str(exc)) from None
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
-    return {"ok": True, "redirect": f"/interviews#interview-{interview_id}"}
+    # 另一标签页可能已经切换招聘类型，提交后仍应看到刚处理的预约。
+    kind = interview.application.job.recruitment_type
+    return {"ok": True, "redirect": f"/interviews?recruitment_type={kind}#interview-{interview_id}"}
 
 
 @app.post("/api/interviews/{interview_id}/send-invite")

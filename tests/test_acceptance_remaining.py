@@ -606,7 +606,8 @@ def test_onboarding_branches_restart_reminders_and_frozen_offer(env, tmp_path, b
         return
     if branch == 'needs_supplement':
         assert client.post(endpoint, headers=headers, data={'action': 'join', 'version': 2, 'actual_date': today, 'note': '材料未齐'}).status_code == 409
-    post(client, headers, endpoint, action='update', version=2, expected_date=today, location='虚构前台', note='补齐后继续')
+    action = 'confirm_supplement' if branch == 'needs_supplement' else 'update'
+    post(client, headers, endpoint, action=action, version=2, expected_date=today, location='虚构前台', note='补齐后继续')
     for task in tasks: post(client, headers, f'/api/onboarding/{task.id}/complete')
     post(client, headers, endpoint, action='join', version=3, actual_date=today, note='HR 现场核实')
     restart(factory, tmp_path)

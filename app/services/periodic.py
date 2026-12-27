@@ -7,6 +7,7 @@ from sqlalchemy.orm import aliased, load_only
 from app.models import Application, ApplicationStatus, AuditLog, Candidate, EvaluationAttempt, FollowUpStatus, FollowUpTask, Notification, NotificationStatus, Offer, OfferStatus, OnboardingTask, OnboardingStatus, Interview, sqlite_timestamp, utc_now
 from app.services.followups import DEFAULT_FOLLOWUP_RULES, FollowUpRule, scan_followups
 from app.services.meetings import renew_invitations
+from app.services.onboarding import recover_supplement_tasks, reporting_day
 from app.services.offers import notify_internal, offer_expired, record_offer_delivery
 from app.services.workflow import get_or_create_follow_up, write_audit_log
 from app.workbench import appointment_time, latest_application_record_id, pending_feedback
@@ -132,6 +133,7 @@ def recover_inflight(session):
     for mail in session.scalars(receipts):
         record_offer_delivery(session, mail.target_id, mail, actor="系统恢复")
     session.execute(update(EvaluationAttempt).where(EvaluationAttempt.status == "running").values(status="failed", error="上次评估中断，可重新评估"))
+    recover_supplement_tasks(session)
 
 
 def run_followups(session_factory, *, now=None):

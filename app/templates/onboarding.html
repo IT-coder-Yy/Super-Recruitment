@@ -19,7 +19,14 @@
 {% if accepted %}<p>录用通知线下签署 · {{ '已签署' if registration.get('signed_offer_id') == accepted.id else '未登记' }} · <a href="/offers?offer_id={{ accepted.id }}&amp;recruitment_type={{ a.job.recruitment_type }}">查看 Offer</a></p>{% endif %}
 {% if a.status.value == 'onboarding' %}<form method="post" action="/api/applications/{{ a.id }}/onboarding" class="form-grid">
 <input type="hidden" name="version" value="{{ registration.get('revision',0) }}">
-<label class="field">办理操作<select class="select" name="action"><option value="update">登记 / 补充完成</option><option value="needs_supplement">需补充材料</option><option value="defer">延期入职</option><option value="withdraw">放弃入职</option><option value="join">独立确认实际到岗</option></select></label>
+{% set missing = registration.get('state') == 'needs_supplement' %}
+<label class="field">办理操作<select class="select" name="action">
+  <option value="update">{{ '保存登记，仍待补件' if missing else '登记 / 更新资料' }}</option>
+  {% if missing %}<option value="confirm_supplement">确认材料已补齐</option>
+  {% else %}<option value="needs_supplement">需补充材料</option>{% endif %}
+  <option value="defer">延期入职</option><option value="withdraw">放弃入职</option>
+  <option value="join" {% if missing %}disabled{% endif %}>独立确认实际到岗</option>
+</select>{% if missing %}<small>请先核实材料并选择「确认材料已补齐」，保存后再单独确认到岗。</small>{% endif %}</label>
 <label class="field">预计到岗日期<input class="input" type="date" name="expected_date" value="{{ registration.get('expected_date', accepted.report_time if accepted else '') }}"></label>
 <label class="field">报到地点<input class="input" name="location" value="{{ registration.get('location', accepted.report_location if accepted else '') }}"></label>
 <label class="field">实际到岗日期（到岗确认时填写）<input class="input" type="date" name="actual_date"></label>
@@ -39,6 +46,8 @@
       <td><span class="status {% if task.status.value == 'done' %}status-success{% elif task.status.value == 'open' %}status-warning{% else %}status-primary{% endif %}">{{ {'open':'待完成','done':'已完成','cancelled':'已取消'}.get(task.status.value, task.status.value) }}</span></td>
       <td class="action-cell">
         {% if task.status.value != 'open' %}<span class="muted">无需处理</span>
+        {% elif (application.extra_data or {}).get('onboarding', {}).get('supplement_task_id') == task.id %}
+          <a class="button button-primary button-sm" href="{{ link }}#onboarding-{{ task.application_id }}">核实补件</a>
         {% else %}<form method="post" action="/api/onboarding/{{ task.id }}/complete"><button class="button button-primary button-sm" type="submit">确认完成</button></form>{% endif %}
       </td>
     </tr>

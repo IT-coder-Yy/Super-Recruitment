@@ -200,11 +200,21 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || '.test-runs/ui-flow
     await registration.locator('[name=expected_date]').fill(localDate());
     await registration.locator('[name=location]').fill('虚构前台'); await registration.locator('[name=note]').fill('虚构入职登记');
     await submit(registration);
-    for(const action of ['needs_supplement','update','defer','update']){
+    for(const action of ['needs_supplement','confirm_supplement','defer','update']){
       await registration.locator('[name=action]').selectOption(action);
-      await registration.locator('[name=expected_date]').fill(localDate(action==='defer'?10:0));
+      const expected=localDate(action==='defer'?10:action==='needs_supplement'?2:0);
+      await registration.locator('[name=expected_date]').fill(expected);
+      if(action==='needs_supplement') await registration.locator('[name=location]').fill('虚构三楼补件处');
       await registration.locator('[name=note]').fill('虚构办理：'+action);
       await submit(registration); await state('onboarding');
+      if(action==='needs_supplement'){
+        assert.equal(await registration.locator('[name=expected_date]').inputValue(),expected);
+        assert.equal(await registration.locator('[name=location]').inputValue(),'虚构三楼补件处');
+        await submit(registration);
+        assert.equal(await registration.locator('option[value=join]:disabled').count(),1);
+        await page.getByRole('link',{name:'核实补件'}).waitFor();
+        await shot('05-pending-supplement');
+      }
     }
     steps.push('需补充后补齐、延期后继续办理');
     const tasks=page.locator('#onboardingTable tr').filter({hasText:name});

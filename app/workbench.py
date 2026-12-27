@@ -113,9 +113,12 @@ def build_workbench_context(
         Offer.expires_at.is_(None) | (Offer.expires_at > now),
         True if recruitment_type == "all" else Offer.application_id.in_(scope)))
     latest_offers = {offer.application_id: offer for offer in session.scalars(offers)}
-    onboarding = dict(session.execute(select(OnboardingTask.application_id, func.count()).where(
-        OnboardingTask.status == OnboardingStatus.OPEN, OnboardingTask.application_id.in_(application_ids)
-    ).group_by(OnboardingTask.application_id)).all())
+    onboarding = {key: (registration or {}, count) for key, registration, count in session.execute(
+        select(Application.id, Application.extra_data["onboarding"], func.count(OnboardingTask.id))
+        .outerjoin(OnboardingTask, (OnboardingTask.application_id == Application.id)
+                   & (OnboardingTask.status == OnboardingStatus.OPEN))
+        .where(Application.id.in_(application_ids), Application.status.in_(("offer_accepted", "onboarding")))
+        .group_by(Application.id))}
     overdue_count = summary.get("overdue")
     if overdue_count is None:
         overdue_count = session.scalar(select(func.count(FollowUpTask.id)).where(
@@ -201,7 +204,12 @@ def build_workbench_context(
                 card["action"] = "查看方案" if offer else "查看候选人"
                 card["tone"] = "warning"
             else:
-                card["note"] = f"{onboarding[row['id']]} 项入职事项待完成。" if onboarding.get(row["id"]) else "当前没有未完成的入职事项。"
+                registration, count = onboarding.get(row["id"], ({}, 0))
+                if registration.get("state") == "needs_supplement":
+                    card["note"] = f"{count} 项入职事项待完成，需补充材料。"
+                    card["tone"] = "warning"
+                else:
+                    card["note"] = f"{count} 项入职事项待完成。" if count else "当前没有未完成的入职事项。"
                 card["action"] = "入职跟进"
                 card["action_href"] = f"/onboarding?recruitment_type={row.get('recruitment_type', 'autumn')}&application_id={row['id']}"
                 card["facts"].append(("负责人", row.get("owner") or "未分配"))

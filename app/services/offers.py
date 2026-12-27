@@ -584,8 +584,11 @@ def confirm_onboarding_task(
     application = lock_record(session, Application, task.application_id)
     if application.status != ApplicationStatus.ONBOARDING:
         raise ValueError("该投递已结束入职办理，不能修改遗留任务")
+    session.refresh(task)
     if task.status == OnboardingStatus.DONE:
         return task
+    if (application.extra_data or {}).get("onboarding", {}).get("supplement_task_id") == task.id:
+        raise ValueError("请在办理操作中选择「确认材料已补齐」")
     task.status = OnboardingStatus.DONE
     task.completed_at = utc_now()
     task.note = note

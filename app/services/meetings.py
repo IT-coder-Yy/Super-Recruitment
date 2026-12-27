@@ -103,6 +103,11 @@ def _same_resource(interview: Interview):
     room = (interview.meeting_request or {}).get("location")
     if room:
         match |= func.trim(Interview.meeting_request["location"].as_string()).collate("NOCASE") == room.strip()
+    # 一人可投递多个岗位。只按本账号的档案编号判断，不在账号间匹配姓名或联系方式。
+    match |= Interview.application_id.in_(select(Application.id).where(
+        Application.owner_user_id == interview.owner_user_id,
+        Application.candidate_id == interview.application.candidate_id,
+    ))
     return match
 
 

@@ -2560,7 +2560,7 @@ def confirm_booking(
     slot_id: int = Form(...),
     session: Session = Depends(get_db),
 ):
-    # 先获取 SQLite 写锁，再按面试官和地点复查时段占用。
+    # 先获取 SQLite 写锁，再按候选人、面试官和地点复查时段占用。
     from sqlalchemy import update
     session.execute(update(Interview).where(Interview.id == -1).values(id=Interview.id))
     try:

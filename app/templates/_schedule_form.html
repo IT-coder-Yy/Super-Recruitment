@@ -17,7 +17,7 @@
     <input name="location" class="input" maxlength="300" placeholder="请统一使用候选人可识别的地点"
       {% if onsite %}required value="{{ arrangement.meeting_request.location }}"{% else %}disabled{% endif %}>
   </label>
-  <p class="card-subtitle">同一面试官或会议室请使用一致的写法，系统会跨账号检查时段冲突。</p>
+  <p class="card-subtitle">系统会检查同一候选人在其他岗位的预约。面试官和会议室请使用一致的写法，便于跨账号检查冲突。</p>
   {% if arrangement %}<p class="card-subtitle">修改后旧预约链接将失效，请将新链接发给候选人。</p>{% endif %}
   <button class="button button-primary" type="submit">{{ '保存并更新时段' if arrangement else '生成面试时段' }}</button>
 </form>

@@ -36,6 +36,85 @@ def card(client, kind):
     return item
 
 
+@pytest.mark.parametrize("kind,finish", [("autumn", "join"), ("internship", "withdraw")])
+def test_onboarding_schedule_controls_tasks_and_one_current_reminder(env, kind, finish):
+    client, headers, factory = env
+    now = utc_now()
+    today = offers.beijing_time(now).date()
+    offer = accepted_tomorrow(env, today, kind)
+    path = f"/api/applications/{offer.application_id}/onboarding"
+
+    def check(day):
+        run_account_followups(factory, now=now)
+        assert run_account_followups(factory, now=now) == 0
+        reminders = [t for t in client.get("/api/follow-ups").json() if t["status"] == "open"]
+        if day is None:
+            assert not reminders
+            return
+        assert [r["due_at"][:10] for r in reminders] == [day]
+        assert ("预计报到", day) in card(client, kind)["facts"]
+        return reminders[0]["id"]
+
+    first = check(offer.report_time)
+    tasks = client.get("/api/onboarding").json()
+    assert len(tasks) == 4 and {t["due_at"][:10] for t in tasks} == {offer.report_time}
+    post(client, headers, f"/api/onboarding/{tasks[0]['id']}/complete")
+    for version, days in enumerate([1, 2, 10, 3, 1]):
+        day = (today + timedelta(days=days)).isoformat()
+        post(client, headers, path, action="defer" if days in (2, 10) else "update", version=version,
+             expected_date=day, location="一楼前台", note="与本人核实")
+        # 两次扫描之间打开跟进中心也不能看到过期安排。
+        pending = [r for r in client.get("/api/follow-ups").json() if r["status"] == "open"]
+        if version == 1:
+            assert [(r["id"], r["due_at"][:10]) for r in pending] == [(first, day)]
+        if days > 3:
+            assert not pending
+        current = check(day if days <= 3 else None)
+        if version in (0, 1):
+            assert current == first  # 原样登记、范围内延期均不重发
+        if days <= 3:
+            for item in client.get("/api/onboarding").json():
+                assert item["due_at"][:10] == (day if item["status"] == "open" else offer.report_time)
+    if finish == "join":
+        for task in tasks[1:]:
+            post(client, headers, f"/api/onboarding/{task['id']}/complete")
+    post(client, headers, path, action=finish, version=5, actual_date=today.isoformat(), note="已确认")
+    check(None)
+    with factory() as db:
+        assert offers.offer_snapshot(db.get(Offer, offer.id)) == offers.offer_snapshot(offer)
+
+
+def test_reporting_day_is_inclusive_and_manual_completion_survives_note_edits(env):
+    client, headers, factory = env
+    now = utc_now()
+    today = offers.beijing_time(now).date()
+    offer = accepted_tomorrow(env, today)
+    path = f"/api/applications/{offer.application_id}/onboarding"
+    post(client, headers, path, version=0, action="update", expected_date=today.isoformat(), location="前台")
+    assert run_account_followups(factory, now=now) == 1
+    reminder, = client.get("/api/follow-ups").json()
+    post(client, headers, f"/api/follow-ups/{reminder['id']}/resolve")
+    post(client, headers, path, version=1, action="update", note="已核实报到日")
+    assert run_account_followups(factory, now=now) == 0
+    assert [row["status"] for row in client.get("/api/follow-ups").json()] == ["resolved"]
+
+
+def test_daily_scans_replace_previous_reminder_instead_of_stacking_generic_followups(env):
+    client, headers, factory = env
+    now = utc_now()
+    today = offers.beijing_time(now).date()
+    offer = accepted_tomorrow(env, today)
+    day = (today + timedelta(days=3)).isoformat()
+    post(client, headers, f"/api/applications/{offer.application_id}/onboarding",
+         version=0, action="defer", expected_date=day, location="前台", note="本人已确认延期")
+    for offset in range(4):
+        scan = now + timedelta(days=offset)
+        assert run_account_followups(factory, now=scan) == 1
+        assert run_account_followups(factory, now=scan) == 0
+        reminder, = [r for r in client.get("/api/follow-ups").json() if r["status"] == "open"]
+        assert reminder["due_at"][:10] == day
+
+
 @pytest.mark.parametrize("kind", ["autumn", "internship"])
 def test_current_candidate_name_finds_all_tasks_without_rewriting_offer(secure_env, kind):
     client, other, headers, _, factory, _ = secure_env

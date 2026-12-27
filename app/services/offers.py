@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from app.adapters.notifications import send_wecom_notification
 from app.config import smtp_settings
 from app.services.auth import current_actor, current_user_id
-from app.services.onboarding import ensure_single_hire, issued_link
+from app.services.onboarding import ensure_single_hire, issued_link, preparation_due, reporting_day
 from app.models import (
     Application,
     ApplicationStatus,
@@ -922,7 +922,7 @@ def _ensure_onboarding_tasks(session: Session, offer: Offer) -> None:
     existing = session.scalar(select(OnboardingTask).where(OnboardingTask.offer_id == offer.id).limit(1))
     if existing:
         return
-    due = utc_now() + timedelta(days=3)
+    due = preparation_due(reporting_day({}, offer), utc_now())
     tasks = [
         "确认入职时间与报到地址",
         "核对入职材料",

@@ -79,6 +79,28 @@ def archive_review_tasks(session, candidate_id, archived):
             task.status, task.owner = FollowUpStatus.OPEN, owner
 
 
+def _arrival_due(application, day, now):
+    record = {"id": application.id, "status": application.status.value, "onboarding_date": day}
+    return next((item["due_at"].astimezone(timezone.utc) for item in scan_followups([record], now=now)
+                 if item["rule_code"] == "onboarding_approaching"), None)
+
+
+def reschedule_arrival(session, application, registration, now):
+    """改期时即刻调整未结提醒，同一窗口不重复发通知。人工完成记录始终保留。"""
+    tasks = session.scalars(select(FollowUpTask).join(Application, _followup_target(Application)).where(
+        Application.id == application.id, FollowUpTask.target_type == "application",
+        FollowUpTask.rule_code == "onboarding_approaching", FollowUpTask.status == FollowUpStatus.OPEN
+    ).order_by(FollowUpTask.id.desc())).all()
+    due = _arrival_due(application, registration["expected_date"], now)
+    if tasks and due:
+        tasks.pop(0).due_at = due
+    else:
+        # 当天重新调回近期时，只为新的报到安排生成一次提醒。
+        registration["date_revision"] = registration["revision"]
+    for task in tasks:
+        task.status, task.resolved_at = FollowUpStatus.RESOLVED, now
+
+
 def can_retry_followup(session, task):
     if not task or task.status != FollowUpStatus.OPEN:
         return False
@@ -91,9 +113,9 @@ def can_retry_followup(session, task):
     if task.rule_code in REVIEW_RULES:
         return not app.candidate.archived and app.status.value in REVIEW_RULES[task.rule_code].statuses
     # 报到日可能在两次扫描之间变化，重试时复用扫描规则。
-    record = {"id": app.id, "status": app.status.value,
-              "onboarding_date": (app.extra_data or {}).get("onboarding", {}).get("expected_date")}
-    return any(item["rule_code"] == task.rule_code for item in scan_followups([record], now=utc_now()))
+    offer = next((o for o in app.offers if o.status == OfferStatus.ACCEPTED), None)
+    day = reporting_day((app.extra_data or {}).get("onboarding", {}), offer)
+    return task.due_at is not None and _arrival_due(app, day, utc_now()) == _utc(task.due_at)
 
 
 def run_account_followups(session_factory, *, now=None):
@@ -155,7 +177,7 @@ def _scan_applications(session, now, started_at):
              .outerjoin(Offer, Offer.id == latest_offer)
              .outerjoin(Interview, pending_feedback(now))
              .where(trackable, Application.status.in_(statuses) | Interview.id.is_not(None))
-             .options(load_only(Offer.status, Offer.updated_at, Offer.expires_at))
+             .options(load_only(Offer.status, Offer.updated_at, Offer.expires_at, Offer.report_time))
              .order_by(Application.id).limit(BATCH_SIZE))
     new = after_id = 0
     while True:
@@ -164,8 +186,11 @@ def _scan_applications(session, now, started_at):
         last_id = batch[-1][0].id if len(batch) == BATCH_SIZE else None
         rows = []
         sources = {}
+        date_revisions = {}
         for application, name, offer, end in batch:
             extra = (application.extra_data or {}).get("onboarding", {})
+            if extra.get("date_revision"):
+                date_revisions[application.id] = extra["date_revision"]
             status = application.status.value
             if (offer and application.status in {ApplicationStatus.OFFER_PENDING, ApplicationStatus.OFFER_SENT}
                     and offer_expired(offer, now=now)):
@@ -181,11 +206,16 @@ def _scan_applications(session, now, started_at):
             rows.append({"id": application.id, "status": status, "candidate_name": name,
                          "offer_updated_at": _utc(offer.updated_at) if offer else None,
                          "owner": application.owner, "created_at": _utc(application.created_at), "applied_at": _utc(application.applied_at),
-                         "status_changed_at": _utc(application.status_changed_at), "onboarding_date": extra.get("expected_date"),
+                         "status_changed_at": _utc(application.status_changed_at), "onboarding_date": reporting_day(extra, offer),
                          "interview_end_at": appointment_time(end) if end else None})
         desired = scan_followups(rows, rules=RULES, now=now)
+        # 临近入职时优先显示有具体报到日的提醒，不再叠加通用催办。
+        approaching = {d["target_id"] for d in desired if d["rule_code"] == "onboarding_approaching"}
+        desired = [d for d in desired if d["rule_code"] != "onboarding_pending" or d["target_id"] not in approaching]
         # 旧库可能复用投递编号。新窗口加上投递创建时间，交接经办人时仍是同一份投递。
         for entry in desired:
+            if entry["rule_code"] == "onboarding_approaching" and entry["target_id"] in date_revisions:
+                entry["window_key"] += f"@{date_revisions[entry['target_id']]}"
             entry["window_key"] += "/" + sources[entry["target_id"]][0].isoformat()
         existing = _reconcile_followups(session, desired, after_id, last_id, now=now, started_at=started_at)
         session.commit()
@@ -240,7 +270,9 @@ def _reconcile_followups(session, desired, after_id, last_id, *, now, started_at
             window = active.get(key)
             if window and task.window_key in (window, window.partition("/")[0]):
                 existing.add(key)
-            elif task.status == FollowUpStatus.OPEN and task.rule_code in codes and (window is None or task.rule_code in REVIEW_RULES):
+            elif (task.status == FollowUpStatus.OPEN and task.rule_code in codes
+                  and (window is None or task.rule_code in REVIEW_RULES
+                       or task.rule_code in {"onboarding_approaching", "onboarding_pending"})):
                 closing.append(task.id)
         if closing:
             # 旧库归档后仍有未办提醒。与直接归档一样只暂停，不写完成时间。

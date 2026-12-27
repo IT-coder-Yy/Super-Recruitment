@@ -14,6 +14,7 @@ from app.models import (
     Offer, OfferStatus, OnboardingStatus, OnboardingTask,
 )
 from app.services.offers import offer_expired
+from app.services.onboarding import reporting_day
 from app.services.scheduling import DEFAULT_TIMEZONE
 
 
@@ -213,9 +214,8 @@ def build_workbench_context(
                 card["action"] = "入职跟进"
                 card["action_href"] = f"/onboarding?recruitment_type={row.get('recruitment_type', 'autumn')}&application_id={row['id']}"
                 card["facts"].append(("负责人", row.get("owner") or "未分配"))
-                offer = latest_offers.get(row["id"])
-                if offer and offer.report_time:
-                    card["facts"].append(("预计报到", offer.report_time))
+                if day := reporting_day(registration, latest_offers.get(row["id"])):
+                    card["facts"].append(("预计报到", day))
             jobs[card["job_id"]] = row["job_title"]
             cards.append(card)
         count = len(cards) if status_counts is None else sum(status_counts.get(status, 0) for status in statuses)

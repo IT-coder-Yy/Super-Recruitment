@@ -119,6 +119,8 @@ def recover_supplement_tasks(session):
 
 
 def _save_arrangement(session, application, registration, action, values, now):
+    from app.services.periodic import reschedule_arrival
+
     missing = registration.get("state") == "needs_supplement"
     if action == "confirm_supplement" and not missing:
         raise ValueError("当前没有待补材料，请刷新后核实")
@@ -136,7 +138,14 @@ def _save_arrangement(session, application, registration, action, values, now):
         raise ValueError("请填写实际办理的报到地点")
     day = expected.isoformat()
     ensure_single_hire(session, application, day)
+    if day != registration.get("expected_date"):
+        due = preparation_due(day, now)
+        for task in session.scalars(select(OnboardingTask).where(
+                OnboardingTask.application_id == application.id, OnboardingTask.status == OnboardingStatus.OPEN)):
+            task.due_at = due
     registration.update(expected_date=day, location=location)
+    if day != previous:
+        reschedule_arrival(session, application, registration, now)
 
     if action == "needs_supplement" or (missing and action != "confirm_supplement"):
         registration["state"] = "needs_supplement"

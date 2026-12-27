@@ -297,7 +297,7 @@ def confirm_import_task(
     jd_raw = task.jd_text or _build_jd_text(job_title, job_data)
     raw_text = "\n\n".join(file.raw_text or "" for file in task.files).strip()
 
-    candidate, source, _ = ingest_candidate(
+    candidate, source, candidate_created = ingest_candidate(
         session,
         candidate_data=CandidateCreate(
             name=name,
@@ -327,9 +327,6 @@ def confirm_import_task(
         ),
         actor="本地导入",
     )
-    if not candidate.structured_data:
-        candidate.structured_data = structured
-
     metadata = task.summary_json or {}
     if selected_job_id := _import_job_id(session, metadata):
         job, job_version = _selected_job(session, selected_job_id)
@@ -354,7 +351,7 @@ def confirm_import_task(
             ),
             actor="本地导入",
         )
-    application, _ = create_application(
+    application, application_created = create_application(
         session,
         ApplicationCreate(
             candidate_id=candidate.id,
@@ -372,6 +369,26 @@ def confirm_import_task(
         actor="本地导入",
     )
 
+    if not candidate_created:
+        # 身份沿用主档。本岗取本次确认的简历，旧原件和预览仍可通过来源记录追溯。
+        resume = {
+            "resume_source_id": source.id,
+            "preview_revision": version,
+            "schema_version": structured.get("schema_version", "1.0"),
+            "candidate": {k: v for k, v in candidate_data.items() if k not in {"name", "phone", "email"}},
+            "job": job_data,
+            "quality": structured.get("quality", {}),
+            "manual_fields": structured.get("manual_fields", []),
+            "confirmed": True,
+        }
+        profile = candidate.structured_data or {}
+        previous_resume = (application.extra_data or {}).get("confirmed_resume") or profile
+        previous_facts = previous_resume.get("candidate") or {}
+        if not application_created and any(previous_facts.get(key) != candidate_data.get(key)
+                                           for key in ("skills", "project_experience")):
+            # 同岗编辑项已变，旧详情页不能把原来的编辑框内容写回新版本。
+            candidate.structured_data = {**profile, "revision": int(profile.get("revision", 0)) + 1}
+        application.extra_data = {**(application.extra_data or {}), "confirmed_resume": resume}
     task.status = ImportTaskStatus.CONFIRMED
     task.confirmed_application_id = application.id
     write_audit_log(

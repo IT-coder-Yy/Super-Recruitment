@@ -272,6 +272,7 @@ document.addEventListener("DOMContentLoaded", () => {
           <div class="info-item"><span>联系方式</span><strong>${escapeHtml(summary.contact?.phone || "待补充")}</strong></div>
         </div>
         ${duplicate.email_conflict ? `<a href="/candidates/${encodeURIComponent(duplicate.candidate_id)}" target="_blank" rel="noopener">核对原档案邮箱</a>` : ""}
+        ${task.status === "needs_review" && duplicate.candidate_id ? '<p class="notice">姓名和联系方式沿用原档案。此次评估使用本次简历原文与上方核对的资料。同岗再次导入将更新当前简历，旧简历和历史评估仍可查阅。</p>' : ""}
         ${missing.length ? `<div class="notice notice-warning"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#alert"/></svg>缺失字段：${missing.map(escapeHtml).join("；")}</div>` : ""}
         ${warnings.length ? `<div class="notice"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#info"/></svg>${warnings.map(escapeHtml).join("；")}</div>` : ""}
       </section>

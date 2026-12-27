@@ -4,8 +4,6 @@
 {% block page_subtitle %}在同一处查看资料、核对评估证据并推进招聘流程{% endblock %}
 {% block topbar_actions %}<a class="button" href="/candidates">返回候选人</a>{% endblock %}
 {% block content %}
-{% set selected_id = request.query_params.get('application_id', '')|int %}
-{% set current = (rows|selectattr('id', 'equalto', selected_id)|first) or (rows[0] if rows else none) %}
 <div class="workflow-page detail-layout">
   <div class="stack">
     {% if exam_receipt %}<p class="notice" role="status">{{ exam_receipt }}</p>{% endif %}
@@ -33,6 +31,7 @@
       <summary><span><strong>补充资料</strong><small>{% if profile.missing_fields %}{{ profile.missing_fields|length }} 项信息待补充{% else %}修正联系方式、技能与沟通记录{% endif %}</small></span><span class="muted">编辑</span></summary>
       <div class="surface-body">
         <form method="post" action="/api/candidates/{{ candidate.id }}/supplement"><input type="hidden" name="version" value="{{ (candidate.structured_data or {}).get('revision',0) }}">{% if current %}<input type="hidden" name="application_id" value="{{ current.id }}">{% endif %}
+          {% if profile.structured.resume_source_id %}<p class="muted">技能和经历只修改本次投递的简历。姓名、联系方式和备注由所有投递共用。</p>{% endif %}
           <div class="form-grid">
             <div class="field"><label for="supplement-name">姓名</label><input class="input" id="supplement-name" name="name" value="{{ candidate.name or '' }}" placeholder="待补充姓名"></div>
             <div class="field"><label for="supplement-phone">手机号</label><input class="input" type="tel" id="supplement-phone" name="phone" value="{{ candidate.phone or '' }}" placeholder="待补充手机号"></div>
@@ -82,10 +81,10 @@
             <div class="info-grid">
               <div class="info-item"><span>可到岗/可面试</span><strong>{{ profile.availability }}</strong></div>
               <div class="info-item"><span>缺失字段</span><strong>{{ profile.missing_fields|join('；') if profile.missing_fields else '无明显缺失' }}</strong></div>
-              <div class="info-item"><span>数据来源</span><strong>{{ candidate.sources|length }} 条来源记录</strong></div>
+              <div class="info-item"><span>本次投递来源</span><strong>{{ profile.sources|length }} 条来源记录</strong></div>
             </div>
-            {% for source in candidate.sources if source.raw_resume %}
-            <details class="technical-details"><summary>简历原文 · 来源 #{{ source.id }} · {{ source.channel or source.platform }}</summary><pre>{{ source.raw_resume }}</pre></details>
+            {% for source in profile.sources if source.raw_resume %}
+            <details class="technical-details"><summary>{% if profile.structured.resume_source_id %}{{ "当前" if profile.structured.resume_source_id == source.id else "历史" }}{% endif %}简历原文 · 来源 #{{ source.id }} · {{ source.channel or source.platform }}</summary><pre>{{ source.raw_resume }}</pre></details>
             {% endfor %}
             {% if profile.warnings %}
             <div class="notice notice-warning">
@@ -224,7 +223,7 @@
         <section class="tab-panel" data-tab-panel="technical">
           <details class="technical-details">
             <summary>结构化 JSON、解析器输出和调试数据</summary>
-            <pre>{{ candidate.structured_data|default({}, true)|tojson(indent=2) }}</pre>
+            <pre>{{ profile.structured|tojson(indent=2) }}</pre>
           </details>
         </section>
       </div>

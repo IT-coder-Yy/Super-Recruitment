@@ -62,6 +62,19 @@ def other_owner_notice(session: Session, name: str | None, phone: str | None) ->
     return other_owner_notices(session, [key]).get(key, "") if all(key) else ""
 
 
+def set_candidate_archived(session: Session, candidate: Candidate, archived: bool) -> None:
+    from app.services.periodic import archive_review_tasks
+    from app.services.workflow import write_audit_log
+
+    if candidate.archived == archived:
+        return
+    candidate.archived = archived
+    session.flush()
+    archive_review_tasks(session, candidate.id, archived)
+    write_audit_log(session, actor="HR", action="candidate.archived" if archived else "candidate.restored",
+                    entity_type="candidate", entity_id=candidate.id)
+
+
 def find_duplicate_candidate(
     session: Session,
     *,
@@ -322,10 +335,31 @@ def candidate_facts(candidate: Candidate, *, sources: list[CandidateSource] | No
     return structured, migrated
 
 
-def candidate_for_edit(candidate: Candidate) -> tuple[dict, set[str]]:
+def application_resume(application: Application | None) -> dict | None:
+    """投递快照只保存本次确认的简历内容，联系方式、备注和编辑版本始终取主档。"""
+    from app.services.imports import build_human_summary
+
+    if application is None or not (stored := (application.extra_data or {}).get("confirmed_resume")):
+        return None
+    resume = deepcopy(stored)
+    candidate = application.candidate
+    profile = candidate.structured_data or {}
+    note = (profile.get("candidate") or {}).get("note", (profile.get("human_summary") or {}).get("note", ""))
+    resume["candidate"].update(name=candidate.name, phone=candidate.phone, email=candidate.email, note=note)
+    resume["revision"] = profile.get("revision", 0)
+    resume["human_summary"] = build_human_summary(resume)
+    return resume
+
+
+def application_sources(application: Application) -> list[CandidateSource]:
+    sources = [link.source for link in application.source_links]
+    return sources or ([application.source] if application.source else [])
+
+
+def candidate_for_edit(candidate: Candidate, *, sources: list[CandidateSource] | None = None) -> tuple[dict, set[str]]:
     """编辑和保存共用回填值，旧摘要只补缺失字段，不能覆盖主动清空的列表。"""
     stored = candidate.structured_data or {}
-    structured, migrated = candidate_facts(candidate)
+    structured, migrated = candidate_facts(candidate, sources=sources)
     facts = structured["candidate"]
     summary = stored.get("human_summary") or {}
     if not stored.get("candidate") and not stored.get("manual_supplement"):
@@ -346,7 +380,7 @@ def application_chat(application: Application) -> str:
     manual = (application.extra_data or {}).get("manual_chat")
     if manual is not None:
         return manual
-    return "\n".join(str(m.get("content", "")) for link in application.source_links for m in (link.source.raw_chat or []))
+    return "\n".join(str(m.get("content", "")) for source in application_sources(application) for m in (source.raw_chat or []))
 
 
 def experience_text(item: dict) -> str:
@@ -384,6 +418,25 @@ def _edited_projects(projects: list[dict], text: str, items: list[str] | None) -
     return result
 
 
+def _edit_resume_fields(facts: dict, changes: dict) -> set[str]:
+    changed = set()
+    old_skills = facts.get("skills") or []
+    if isinstance(old_skills, str):
+        old_skills = [old_skills]
+    if "skills" in changes and changes["skills"] != "；".join(old_skills):
+        skills = [x.strip() for x in re.split(r"[\n,，;；]", changes["skills"] or "") if x.strip()]
+        if skills != old_skills:
+            facts["skills"] = skills
+            changed.add("skills")
+    if "experience" in changes or "experience_items" in changes:
+        original = [item for item in facts.get("project_experience") or [] if isinstance(item, dict)]
+        projects = _edited_projects(original, changes.get("experience") or "", changes.get("experience_items"))
+        if projects != original:
+            facts["project_experience"] = projects
+            changed.add("experience")
+    return changed
+
+
 def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, Any], *, version: int, application_id: int | None = None) -> set[str]:
     from app.services.workflow import write_audit_log
     from app.services.imports import build_human_summary
@@ -401,45 +454,57 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
     duplicate = find_duplicate_candidate(session, name=identity["name"], phone=identity["phone"])
     if duplicate and duplicate.id != candidate.id:
         raise ValueError("姓名与手机号已属于其他候选人，请人工核对，未自动合并")
-    structured, migrated = candidate_for_edit(candidate)
+    applications = [a for a in candidate.applications if application_id is None or a.id == application_id]
+    application = applications[0] if len(applications) == 1 else None
+    if application_id is not None and application is None:
+        raise ValueError("投递与候选人不匹配，请刷新后核对")
+    if application is None and {"skills", "experience", "experience_items"} & changes.keys() and any(
+        (a.extra_data or {}).get("confirmed_resume") for a in applications
+    ):
+        raise ValueError("请指定本次投递，避免修改其他岗位的简历")
+    resume = (application.extra_data or {}).get("confirmed_resume") if application else None
+    if resume:
+        # 修改独立简历时只同步主档的身份和备注，勿用本次投递原文补写旧档案。
+        structured, migrated = deepcopy(before), set()
+        structured["candidate"] = structured.get("candidate") or {}
+        structured["candidate"].setdefault("note", (before.get("human_summary") or {}).get("note", ""))
+    else:
+        structured, migrated = candidate_for_edit(candidate, sources=application_sources(application) if application else None)
     facts = structured["candidate"]
     changed = migrated | {key for key, value in identity.items() if value != getattr(candidate, key)}
     facts.update(identity)
-    old_skills = facts.get("skills") or []
-    if isinstance(old_skills, str):
-        old_skills = [old_skills]
-    if "skills" in changes and changes["skills"] != "；".join(old_skills):
-        skills = [x.strip() for x in re.split(r"[\n,，;；]", changes["skills"] or "") if x.strip()]
-        if skills != old_skills:
-            facts["skills"] = skills
-            changed.add("skills")
-    if "experience" in changes or "experience_items" in changes:
-        original = [item for item in facts.get("project_experience") or [] if isinstance(item, dict)]
-        projects = _edited_projects(original, changes.get("experience") or "", changes.get("experience_items"))
-        if projects != original:
-            facts["project_experience"] = projects
-            changed.add("experience")
-    affected = []
+    affected = set()
+    updated = deepcopy(resume) if resume else structured
+    edits = _edit_resume_fields(updated["candidate"], changes)
+    if resume and edits:
+        updated["manual_fields"] = sorted(set(updated.get("manual_fields", [])) | edits)
+        application.extra_data = {**application.extra_data, "confirmed_resume": updated}
+        write_audit_log(session, actor="HR", action="application.resume_revised", entity_type="application",
+                        entity_id=application.id, before_data=resume, after_data=updated, details={"revision": revision + 1})
+        affected.add(application)
+    else:
+        changed |= edits
     if "chat_summary" in changes:
-        applications = [a for a in candidate.applications if application_id is None or a.id == application_id]
-        if len(applications) != 1:
+        if application is None:
             raise ValueError("沟通记录需要指定本次投递，避免混入其他岗位")
-        application = applications[0]
         if changes["chat_summary"].splitlines() != application_chat(application).splitlines():
             application.extra_data = {**(application.extra_data or {}), "manual_chat": changes["chat_summary"]}
             write_audit_log(session, actor="HR", action="application.chat_revised", entity_type="application", entity_id=application.id,
                             after_data={"manual_chat": changes["chat_summary"], "revision": revision + 1})
             changed.add("chat_summary")
-            affected = [application]
+            affected.add(application)
     if "note" in changes and changes["note"] != facts.get("note", ""):
         facts["note"] = changes["note"]
         changed.add("note")
     original_facts = before.get("candidate") or {}
-    if not {"skills", "project_experience"}.issubset(original_facts) and not migrated and not changed & {"skills", "experience"}:
+    if resume or (not {"skills", "project_experience"}.issubset(original_facts)
+                  and not migrated and not changed & {"skills", "experience"}):
         # 未确认的原文解析结果不能因改备注、联系方式而写成所有投递的共同事实。
         structured = {**before, "human_summary": dict(before.get("human_summary") or build_human_summary(structured))}
         if original_facts:
             structured["candidate"] = {**original_facts, **identity, "note": facts["note"]}
+        if resume and "contact" in structured["human_summary"]:
+            structured["human_summary"]["contact"] = {"phone": identity["phone"], "email": identity["email"]}
     else:
         structured["human_summary"] = build_human_summary(structured)
     structured["human_summary"]["note"] = facts.get("note", "")
@@ -451,7 +516,7 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
     candidate.normalized_phone = normalize_phone(candidate.phone)
     candidate.structured_data = structured
     if changed & {"skills", "experience"}:
-        affected = candidate.applications
+        affected.update(a for a in candidate.applications if not (a.extra_data or {}).get("confirmed_resume"))
     for application in affected:
         for evaluation in application.evaluations:
             evaluation.is_stale = True
@@ -460,4 +525,4 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
     session.flush()
     if changed & {"name", "phone"}:
         check_candidate_hires(session, candidate)
-    return changed
+    return changed | edits

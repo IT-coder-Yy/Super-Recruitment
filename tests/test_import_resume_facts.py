@@ -1,0 +1,163 @@
+"""同人复投只共用身份，匹配事实、证据和历史结果属于各次投递。"""
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+from sqlalchemy import select
+
+from app.models import (Application, ApplicationSource, AuditLog, Candidate, CandidateSource, Evaluation,
+                        EvaluationAttempt, ImportFile, ImportTask, ResumeParseRun)
+from app.services.evaluations import evaluate_application_record, matching_input
+from app.services.workflow import get_or_create_job_version
+from tests.test_acceptance_remaining import upload
+from tests.test_candidate_form import save_form
+from tests.test_demo_contracts import application, env, post
+from tests.test_hr_flow import upload as upload_resume
+from tests.test_legacy_candidate_regressions import legacy_record
+
+
+PROJECT = "本人用 Spring Boot 独立实现库存对账模块，每日核对商品差异。"
+
+
+@pytest.mark.parametrize("mode", ["first", "another_job", "same_job"])
+def test_confirmed_resume_is_used_in_detail_matching_and_evidence(env, mode):
+    client, headers, factory = env
+    identity = "姓名：程果\n手机号：13900009991\n邮箱：fruit@example.test"
+    with factory.begin() as db:
+        job, _, _ = get_or_create_job_version(db, {
+            "platform": "test", "source_job_id": "inventory", "title": "库存系统", "jd_raw": "Spring Boot",
+        })
+    if mode != "first":
+        with factory() as db:
+            original = application(db)
+            identity = "\n".join(original.source.raw_resume.splitlines()[:3])
+            previous = evaluate_application_record(db, original)
+            old_snapshot = deepcopy(db.get(Evaluation, previous["evaluation_id"]).input_snapshot)
+
+    job_id = original.job_id if mode == "same_job" else job.id
+    task, version = upload(client, headers, identity + "\n技能：Java\n项目：维护仓储表单", job_id)
+    path = f"/api/import/tasks/{task}"
+    preview = post(client, headers, path + "/supplement", version=version, skills="Java；Spring Boot",
+                   experience=f"维护仓储表单\n{PROJECT}")["task"]["preview"]
+    result = post(client, headers, path + "/confirm", version=preview["revision"], start_evaluation=True)
+    aid, cid = result["application_id"], result["candidate_id"]
+    page = client.get(result["candidate_url"])
+    assert PROJECT in page.text and page.context["profile"]["skills"] == ["Java", "Spring Boot"]
+    assert PROJECT in [item["description"] for item in page.context["profile"]["projects"]]
+    parsed = post(client, headers, f"/api/applications/{aid}/parse")["structured"]
+    current = client.get(f"/api/candidates/{cid}?application_id={aid}").json()["structured_data"]
+    with factory() as db:
+        record = db.get(Application, aid)
+        latest = db.get(Evaluation, result["evaluation"]["evaluation_id"])
+        snapshot = latest.input_snapshot
+        for data in (snapshot, parsed, current, matching_input(record)):
+            for field in ("skills", "project_experience"):
+                assert data["candidate"][field] == preview["candidate"][field]
+        assert any(PROJECT in text for key, text in snapshot["evidence_catalog"].items() if key.startswith("facts:"))
+        assert "FastAPI" not in str(snapshot["evidence_catalog"])
+        assert not latest.is_stale
+        if mode != "first":
+            assert cid == original.candidate_id and (aid == original.id) == (mode == "same_job")
+            old = db.get(Evaluation, previous["evaluation_id"])
+            assert old.input_snapshot == old_snapshot and old.is_stale == (mode == "same_job")
+            assert "FastAPI" in old.application.source.raw_resume
+        if mode == "same_job":
+            assert len(record.source_links) == 2 and "历史简历原文" in page.text
+            stale_form = client.post(f"/api/candidates/{cid}/profile", headers=headers,
+                                     data={"application_id": aid, "version": 1, "skills": "旧页改动"})
+            assert stale_form.status_code == 409
+        elif mode == "another_job":
+            assert [source.id for source in page.context["profile"]["sources"]] == [record.source_id]
+            assert PROJECT not in client.get(f"/candidates/{cid}?application_id={original.id}").text
+            padded = client.get(f"/candidates/{cid}?application_id=0{aid}")
+            assert padded.context["current"]["id"] == aid and padded.context["profile"]["skills"] == ["Java", "Spring Boot"]
+            assert matching_input(old.application) == old_snapshot
+
+    if mode == "another_job":
+        save_form(env, record, note="核对完成", email="new@example.test")
+        with factory() as db:
+            assert not db.get(Evaluation, latest.id).is_stale
+            assert "核对完成" not in str(matching_input(db.get(Application, aid)))
+        save_form(env, record, skills="Java", experience="", chat_summary="本周可面试")
+        with factory() as db:
+            assert db.get(Evaluation, latest.id).is_stale
+            assert not db.get(Evaluation, previous["evaluation_id"]).is_stale
+            updated = matching_input(db.get(Application, aid))
+            assert updated["candidate"]["skills"] == ["Java"] and not updated["candidate"]["project_experience"]
+            assert updated["chat"]["summary"] == "本周可面试"
+            other = matching_input(db.get(Application, original.id))
+            assert other["candidate"]["skills"] == old_snapshot["candidate"]["skills"]
+            assert other["candidate"]["email"] == "new@example.test" and not other["chat"]["summary"]
+
+
+def test_edit_original_resume_share_contact_and_purge_application_snapshots(env):
+    client, headers, factory = env
+    results = []
+    for title in ("数据采集", "库存核对"):
+        path = upload_resume(client, headers, recruitment_type="internship", job_title=title, jd_text="Python")
+        preview = post(client, headers, path + "/parse")["task"]["preview"]
+        if results:
+            preview = post(client, headers, path + "/supplement", version=preview["revision"],
+                           skills="Spring Boot", experience=PROJECT)["task"]["preview"]
+        results.append(post(client, headers, path + "/confirm", version=preview["revision"], start_evaluation=True))
+    with factory() as db:
+        first, second = [db.get(Application, result["application_id"]) for result in results]
+        assert first.candidate_id == second.candidate_id
+        files = [Path(path) for path in db.scalars(select(ImportFile.file_path))]
+        assert len(files) == 2 and all(path.exists() for path in files)
+    url = f"/api/candidates/{first.candidate_id}"
+    version = client.get(url).json()["structured_data"]["revision"]
+    for fields in ({}, {"application_id": second.id + 1}):
+        response = client.post(url + "/profile", headers=headers, data={**fields, "version": version, "skills": "误改"})
+        assert response.status_code == 409
+    save_form(env, first, skills="Python；SQL", experience="原岗维护数据校验脚本")
+    save_form(env, second, name="林小宇", note="内部备注禁止送评", phone="13900001888")
+    for result, skills in zip(results, (["Python", "SQL"], ["Spring Boot"])):
+        page = client.get(result["candidate_url"])
+        assert "林小宇" in page.text and "13900001888" in page.text
+        assert page.context["profile"]["structured"]["human_summary"]["contact"]["phone"] == "13900001888"
+        assert page.context["profile"]["note"] == "内部备注禁止送评"
+        assert page.context["profile"]["skills"] == skills
+    with factory() as db:
+        old, new = [db.get(Evaluation, result["evaluation"]["evaluation_id"]) for result in results]
+        assert old.is_stale and not new.is_stale
+        for record in (old.application, new.application):
+            data = matching_input(record)
+            assert data["candidate"]["name"] == "林小宇"
+            assert "内部备注禁止送评" not in str(data)
+        assert "原岗维护数据校验脚本" not in str(matching_input(new.application))
+    save_form(env, second, experience="复核后更正的库存项目")
+    post(client, headers, f"/api/applications/{second.id}/evaluate")
+    post(client, headers, url + "/delete", confirm="DELETE")
+    assert not any(path.exists() for path in files)
+    with factory() as db:
+        for model in (Candidate, Application, ApplicationSource, CandidateSource, Evaluation, EvaluationAttempt,
+                      ImportTask, ImportFile, ResumeParseRun):
+            assert db.scalar(select(model)) is None
+        audit = db.scalars(select(AuditLog).filter_by(action="application.resume_revised")).one()
+        assert audit.purged_at and not (audit.before_data or audit.after_data or audit.details)
+        events = str(db.execute(select(AuditLog.before_data, AuditLog.after_data, AuditLog.details)).all())
+        for value in (PROJECT, "林小宇", "13900001888", "内部备注禁止送评", "复核后更正的库存项目"):
+            assert value not in events
+
+
+def test_new_resume_cannot_migrate_legacy_facts_from_another_job(env):
+    client, headers, factory = env
+    with factory() as db:
+        old, _ = legacy_record(db, missing_facts=True)
+        original = deepcopy(old.candidate.structured_data)
+        identity = "\n".join(old.source.raw_resume.splitlines()[:3])
+    with factory.begin() as db:
+        job, _, _ = get_or_create_job_version(db, {
+            "platform": "test", "source_job_id": "stock", "title": "库存研发", "jd_raw": "Java",
+        })
+    task, version = upload(client, headers, identity + "\n技能：Java\n项目：仅用于库存岗", job.id)
+    result = post(client, headers, f"/api/import/tasks/{task}/confirm", version=version, start_evaluation=True)
+    with factory() as db:
+        new = db.get(Application, result["application_id"])
+        assert new.candidate.structured_data == original
+        assert new.evaluations[-1].input_snapshot["candidate"]["skills"] == ["Java"]
+    save_form(env, new, skills="Java；SQL", note="只更正本次技能")
+    with factory() as db:
+        profile = matching_input(db.get(Application, old.id))
+        assert "仅用于库存岗" not in str(profile) and profile["candidate"]["skills"] == ["Rust"]

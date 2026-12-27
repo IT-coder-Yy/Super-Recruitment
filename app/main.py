@@ -89,8 +89,9 @@ from app.workbench import (STAGES, appointment_time, build_workbench_context, la
 from app.interview_calendar import build_interview_calendar
 from app.services.auth import current_actor, current_user_id, normalize_username, verify_password
 from app.ownership import AccountAccessDenied, account_scope
-from app.services.candidates import (application_chat, candidate_for_edit, experience_text, normalize_name, normalize_phone,
-                                     other_owner_notice, revise_candidate, separate_experiences)
+from app.services.candidates import (application_chat, application_resume, application_sources, candidate_for_edit,
+                                     experience_text, normalize_name, normalize_phone, other_owner_notice,
+                                     revise_candidate, separate_experiences, set_candidate_archived)
 from app.services.exporter import export_recruitment_csv, export_recruitment_xlsx
 from app.services.imports import (
     confirm_import_task,
@@ -529,16 +530,18 @@ def _candidate_page(session: Session, kind: str, params: CandidateListParams, *,
             "rows": _application_rows(session, ids=ids), "status_counts": counts, "job_options": jobs}
 
 
-def _candidate_profile(candidate: Candidate) -> dict[str, Any]:
-    structured = candidate.structured_data or {}
+def _candidate_profile(candidate: Candidate, application: Application | None = None) -> dict[str, Any]:
+    sources = application_sources(application) if application else candidate.sources
+    resume = application_resume(application)
+    structured = resume or candidate.structured_data or {}
     human_summary = structured.get("human_summary") if isinstance(structured, dict) else None
-    editable = candidate_for_edit(candidate)[0]["candidate"] if isinstance(structured, dict) else {}
+    editable = (resume or candidate_for_edit(candidate, sources=sources)[0])["candidate"] if isinstance(structured, dict) else {}
     skills = editable.get("skills") or []
     # 编辑框必须使用完整经历，摘要最多只有六条。
     projects = _profile_experiences(editable.get("project_experience"))
 
     raw_chat_lines: list[str] = []
-    for source in candidate.sources:
+    for source in sources:
         for message in source.raw_chat or []:
             content = message.get("content") if isinstance(message, dict) else None
             if content:
@@ -570,12 +573,14 @@ def _candidate_profile(candidate: Candidate) -> dict[str, Any]:
     if isinstance(skills, str):
         skills = [skills]
     if not headline:
-        latest_resume = next((source.raw_resume for source in candidate.sources if source.raw_resume), "")
+        latest_resume = next((source.raw_resume for source in sources if source.raw_resume), "")
         headline = latest_resume[:240] if latest_resume else "暂无简历摘要"
     if not chat_summary:
         chat_summary = "；".join(raw_chat_lines) if raw_chat_lines else "暂无聊天记录，本地上传任务可后续补充。"
 
     return {
+        "sources": sources,
+        "structured": structured,
         "headline": headline,
         "skills": skills,
         "education": education,
@@ -1038,17 +1043,17 @@ def _saved_exam_receipt(session: Session, application: Application, kind: str) -
 
 @app.get("/candidates/{candidate_id}")
 def candidate_detail(
-    candidate_id: int, request: Request, session: Session = Depends(get_db)
+    candidate_id: int, request: Request, application_id: int | None = None, session: Session = Depends(get_db)
 ):
     candidate = session.get(Candidate, candidate_id)
     if candidate is None:
         raise HTTPException(404, "候选人不存在")
     rows = _candidate_rows(session, candidate)
-    profile = _candidate_profile(candidate)
-    selected = next((a for a in candidate.applications if str(a.id) == request.query_params.get("application_id")), None)
+    selected = next((a for a in candidate.applications if a.id == application_id), None)
     kind = request.query_params.get("exam_receipt")
     exam_receipt = _saved_exam_receipt(session, selected, kind) if selected and kind in exams.KINDS else None
     selected = selected or next(iter(candidate.applications), None)
+    profile = _candidate_profile(candidate, selected)
     if selected:
         profile["chat_summary"] = application_chat(selected)
     audits = session.scalars(
@@ -1070,6 +1075,7 @@ def candidate_detail(
         other_owner_notice=other_owner_notice(session, candidate.name, candidate.phone),
         rejected_tasks=rejected_copies(session, candidate),
         profile=profile,
+        current=next((row for row in rows if row["id"] == selected.id), None) if selected else None,
         exam_receipt=exam_receipt,
         rows=rows,
         audits=audits,
@@ -1834,17 +1840,20 @@ def candidates_api(request: Request, response: Response, filters: Annotated[Cand
 
 
 @app.get("/api/candidates/{candidate_id}")
-def candidate_api(candidate_id: int, session: Session = Depends(get_db)) -> dict[str, Any]:
+def candidate_api(candidate_id: int, application_id: int | None = None, session: Session = Depends(get_db)) -> dict[str, Any]:
     candidate = session.get(Candidate, candidate_id)
     if candidate is None:
         raise HTTPException(404, "候选人不存在")
+    selected = next((a for a in candidate.applications if application_id is None or a.id == application_id), None)
+    if application_id is not None and selected is None:
+        raise HTTPException(404, "投递记录不存在")
     return {
         "id": candidate.id,
         "name": candidate.name,
         "phone": candidate.phone,
         "email": candidate.email,
         "dedup_status": candidate.dedup_status.value,
-        "structured_data": candidate.structured_data,
+        "structured_data": application_resume(selected) or candidate.structured_data,
         "applications": _candidate_rows(session, candidate),
     }
 
@@ -1864,7 +1873,7 @@ def parse_application(
         str(item.get("content", "")) for item in (source.raw_chat or [])
     ) if source else ""
     # 已确认资料仅重新展示；解析不能覆盖人工事实或倒退招聘阶段。
-    structured = application.candidate.structured_data
+    structured = application_resume(application) or application.candidate.structured_data
     if not structured:
         structured = build_rule_parse(source.raw_resume if source else "", job_title=application.job.title, jd_text=application.job_version.jd_raw)
         application.candidate.structured_data = structured

@@ -6,8 +6,8 @@ from sqlalchemy.orm import Session
 
 from app.ai.client import LLMConfigurationError
 from app.ai.service import AIService
+from app.services.candidates import application_resume, application_sources, candidate_facts
 from app.models import Application, ApplicationStatus, Candidate, EvaluationAttempt, JobVersion
-from app.services.candidates import candidate_facts
 from app.services.imports import build_rule_parse
 from app.services.workflow import create_evaluation, lock_record, transition_application, write_audit_log
 
@@ -16,16 +16,16 @@ def _scoring_facts(snapshot: dict) -> dict:
     return {key: value for key, value in snapshot["candidate"].items() if key not in {"name", "phone", "email"}}
 
 
-def _application_sources(application: Application):
-    sources = [link.source for link in application.source_links]
-    if not sources and application.source:
-        sources = [application.source]
-    return sources
+def _application_facts(application: Application):
+    # 有独立简历时，不能用这份原文触发另一岗位的旧档案迁移。
+    if resume := application_resume(application):
+        return resume, set()
+    return candidate_facts(application.candidate, sources=application_sources(application))
 
 
 def matching_input(application: Application) -> dict:
-    sources = _application_sources(application)
-    structured, _ = candidate_facts(application.candidate, sources=sources)
+    sources = application_sources(application)
+    structured, _ = _application_facts(application)
     structured["candidate"].update(name=application.candidate.name, phone=application.candidate.phone, email=application.candidate.email)
     structured["job"] = build_rule_parse("", job_title=application.job.title, jd_text=application.job_version.jd_raw)["job"]
     structured["job"]["raw_jd"] = application.job_version.jd_raw
@@ -34,6 +34,9 @@ def matching_input(application: Application) -> dict:
                           "messages": [m for s in sources for m in (s.raw_chat or [])]}
     if structured["chat"]["summary"]:
         structured["chat"]["summary_source"] = "hr_manual"
+    # 同一岗位的历史沟通仍有效，旧版简历原文不再混入本次引用证据。
+    if source_id := structured.get("resume_source_id"):
+        sources = [source for source in sources if source.id == source_id]
     structured["source_documents"] = [{"source_id": s.id, "text": s.raw_resume or ""} for s in sources]
     structured.pop("human_summary", None)
     structured["candidate"].pop("note", None)
@@ -54,16 +57,18 @@ def matching_input(application: Application) -> dict:
 
 
 def evaluate_application_record(session: Session, application: Application) -> dict:
-    structured, migrated = candidate_facts(application.candidate, sources=_application_sources(application))
+    structured, migrated = _application_facts(application)
     if migrated:
         lock_record(session, Candidate, application.candidate_id)
-        structured, migrated = candidate_facts(application.candidate, sources=_application_sources(application))
+        structured, migrated = _application_facts(application)
     if migrated:
         structured["revision"] = int(structured.get("revision", 0)) + 1
         before = application.candidate.structured_data
         application.candidate.structured_data = structured
         if migrated & {"skills", "experience"}:
             for record in application.candidate.applications:
+                if (record.extra_data or {}).get("confirmed_resume"):
+                    continue
                 for evaluation in record.evaluations:
                     evaluation.is_stale = True
         write_audit_log(session, actor="system", action="candidate.legacy_supplement_migrated", entity_type="candidate",

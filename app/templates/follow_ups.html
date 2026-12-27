@@ -12,13 +12,20 @@
     <select class="select" aria-label="归档筛选" data-table-select="#followupTable" data-column="4"><option value="">全部归档状态</option><option>未归档</option><option>已归档</option></select>
   </div>
   <div class="table-wrap"><table class="data-table" id="followupTable"><thead><tr><th>任务与建议</th><th>负责人</th><th>截止时间</th><th>状态</th><th>候选人归档</th><th class="action-cell">操作</th></tr></thead><tbody>
-    {% for task in tasks %}<tr>
-      <td class="workflow-description"><strong>{{ task.reason or task.rule_code }}</strong><small>对象：{{ task.target_type }} #{{ task.target_id }}</small><p>{{ task.suggested_action or '请及时处理' }}</p></td>
-      <td>{{ task.owner or '未分配' }}</td><td class="nowrap">{{ task.due_at|beijing_label if task.due_at else '未设置' }}</td>
-      {% set status = 'paused' if task.id in paused_ids else task.status.value %}
+    {% for row in tasks %}<tr>
+      {% set task = row.FollowUpTask %}
+      <td class="workflow-description"><strong>{{ row.reason or task.rule_code }}</strong>
+        {% if row.candidate_id %}<small><a href="/candidates/{{ row.candidate_id }}?application_id={{ row.application_id }}">{{ row.name or '待补充姓名' }}</a> · {{ row.title }}</small>
+        {% else %}<small>关联档案不可用</small>{% endif %}
+        <p>{{ task.suggested_action or '请及时处理' }}</p></td>
+      <td>{{ row.owner or '未分配' }}</td><td class="nowrap">{{ task.due_at|beijing_label if task.due_at else '未设置' }}</td>
+      {% set status = 'paused' if followup_paused(task, row.archived) else task.status.value %}
       <td><span class="status {% if status == 'open' %}status-warning{% elif status == 'resolved' %}status-success{% else %}status-primary{% endif %}">{{ {'open':'待处理','paused':'已暂停','resolved':'已完成','cancelled':'已取消'}[status] }}</span></td>
-      <td>{% if task.id in archived_ids %}<span class="tag">已归档</span>{% else %}未归档{% endif %}</td>
-      <td class="action-cell">{% if status == 'open' %}<form method="post" action="/api/follow-ups/{{ task.id }}/resolve"><button class="button button-primary button-sm" type="submit">标记完成</button></form>{% else %}<span class="muted">无需处理</span>{% endif %}</td>
+      <td>{% if not row.candidate_id %}—{% elif row.archived %}<span class="tag">已归档</span>{% else %}未归档{% endif %}</td>
+      <td class="action-cell">{% if not row.candidate_id %}<span class="muted">请核实归属</span>{% elif status == 'open' %}<div class="button-row">
+        {% set label, href = followup_action(row) %}<a class="button button-primary button-sm" href="{{ href }}">{{ label }}</a>
+        <form method="post" action="/api/follow-ups/{{ task.id }}/resolve"><button class="button button-sm" type="submit">标记完成</button></form>
+      </div>{% else %}<span class="muted">无需处理</span>{% endif %}</td>
     </tr>{% else %}<tr><td colspan="6"><div class="empty-state"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#check"/></svg><h3>当前没有跟进任务</h3><p>发现超时或需要提醒的招聘事项后，会在这里生成任务。</p><a class="button" href="/">返回工作台</a></div></td></tr>{% endfor %}
   </tbody></table></div>
 </section>

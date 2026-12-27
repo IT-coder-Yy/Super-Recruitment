@@ -8,9 +8,12 @@ from sqlalchemy import select, update
 
 from app.db import create_db_engine, init_db
 from app.migrations import expire_backups
-from app.models import AuditLog, Candidate, ExamResource, FollowUpTask, ImportTask, Notification, NotificationStatus
+from app.models import Application, ApplicationStatus, AuditLog, Candidate, ExamResource, FollowUpStatus, FollowUpTask, ImportTask, Notification, NotificationStatus
 from app.ownership import account_scope
+from app.services.followups import scan_followups
+from app.services.periodic import run_account_followups
 from app.services.privacy import expire_purged_audits
+from app.services.workflow import get_or_create_follow_up, resolve_follow_up
 from tests.test_account_isolation import secure_env, upload
 
 
@@ -49,6 +52,93 @@ def test_legacy_purge_removes_confirmed_reminders_and_delivery_copies(secure_env
         assert db.scalars(select(Notification.content)).all() == ["later"]
         assert db.get(FollowUpTask, follow.id) is None
     assert "old-copy" not in client.get("/notifications").text
+
+
+@pytest.mark.parametrize("same_second", [False, True])
+def test_old_followup_cannot_target_a_reused_application(secure_env, same_second):
+    client, _, headers, _, factory, (owner, _) = secure_env
+    first = upload(client, headers)
+    aid = first["application_id"]
+    with account_scope(owner), factory.begin() as db:
+        task, _ = get_or_create_follow_up(db, dict(target_type="application", target_id=aid,
+                                                   rule_code="new_resume_pending", window_key="old"))
+        failed = Notification(target_type="follow_up", target_id=task.id, channel="wecom",
+                              status=NotificationStatus.FAILED, content="原提醒")
+        db.add(failed)
+        legacy_delete(db, first["candidate_id"])
+    second = upload(client, headers, name="后来的人", phone="13900002222")
+    assert aid == second["application_id"]
+    if same_second:
+        with factory.begin() as db:
+            created = db.get(FollowUpTask, task.id).created_at = db.get(Application, aid).created_at
+            db.execute(update(AuditLog).where(AuditLog.action.in_(["application.created", "follow_up.created"]))
+                       .values(created_at=created))
+    table = client.get("/follow-ups").text.split("<tbody>")[1].split("</tbody>")[0]
+    assert "关联档案不可用" in table and "后来的人" not in table and "href=" not in table
+    assert not client.get("/api/follow-ups?recruitment_type=autumn").json()
+    assert client.post(f"/api/notifications/{failed.id}/retry", headers=headers).status_code == 409
+    assert client.post(f"/api/candidates/{second['candidate_id']}/archive", headers=headers, data={"archived": True}).is_success
+    with factory() as db:
+        assert db.get(FollowUpTask, task.id).status == FollowUpStatus.OPEN
+
+
+@pytest.mark.parametrize("scenario", ["same_hr", "other_hr", "resolved_only"])
+def test_reused_application_gets_its_own_onboarding_reminder(secure_env, monkeypatch, scenario):
+    a, b, ha, hb, factory, (owner, other) = secure_env
+    now = datetime.now(timezone.utc)
+    day = (now + timedelta(days=2)).date().isoformat()
+    first = upload(a, ha)
+    aid = first["application_id"]
+    reminder, = scan_followups([{"id": aid, "status": "onboarding", "onboarding_date": day}], now=now)
+    with account_scope(owner), factory.begin() as db:
+        fields = dict(target_type="application", target_id=aid, rule_code=reminder["rule_code"],
+                      window_key=reminder["window_key"])
+        if scenario == "resolved_only":
+            old = FollowUpTask(**fields)  # 旧库只留下办结审计
+            db.add(old)
+            db.flush()
+            resolve_follow_up(db, old.id, actor="HR")
+        else:
+            old, _ = get_or_create_follow_up(db, fields)
+        legacy_delete(db, first["candidate_id"])
+    client, headers, user = (b, hb, other) if scenario == "other_hr" else (a, ha, owner)
+    assert upload(client, headers, name="后来的人", phone="13900002222")["application_id"] == aid
+    with account_scope(user), factory.begin() as db:
+        current = db.get(Application, aid)
+        if scenario == "resolved_only":
+            stamp = now.replace(microsecond=0)
+            current.created_at = db.get(FollowUpTask, old.id).created_at = stamp
+            db.execute(update(AuditLog).where(AuditLog.action.in_(["application.created", "follow_up.resolved"]))
+                       .values(created_at=stamp))
+        current.status = ApplicationStatus.ONBOARDING
+        current.extra_data = {"onboarding": {"expected_date": day}}
+    sent = []
+    monkeypatch.setattr("app.services.offers.send_wecom_notification", lambda text: sent.append(text) or {"ok": True})
+    assert run_account_followups(factory, now=now) == 1
+    assert run_account_followups(factory, now=now) == 0
+    assert len(sent) == 1 and "后来的人" in sent[0]
+    with factory() as db:
+        assert db.get(FollowUpTask, old.id).status == FollowUpStatus.RESOLVED
+        task = db.scalars(select(FollowUpTask).filter_by(status=FollowUpStatus.OPEN)).one()
+        assert (task.owner_user_id, task.target_id) == (user, aid)
+
+
+def test_simultaneous_followups_require_audit_order(secure_env):
+    client, _, headers, _, factory, (owner, _) = secure_env
+    aid = upload(client, headers)["application_id"]
+    with account_scope(owner), factory.begin() as db:
+        target = dict(target_type="application", target_id=aid, rule_code="new_resume_pending",
+                      created_at=db.get(Application, aid).created_at)
+        get_or_create_follow_up(db, dict(target, window_key="known"))
+        db.add(FollowUpTask(**target, window_key="unknown"))
+        later = FollowUpTask(**target, window_key="resolved_after")
+        db.add(later)
+        db.flush()
+        resolve_follow_up(db, later.id, actor="HR")
+    rows = client.get("/follow-ups").context["tasks"]
+    assert {row.FollowUpTask.window_key: row.application_id for row in rows} == {
+        "known": aid, "unknown": None, "resolved_after": None,
+    }
 
 
 def test_purge_current_reused_ids_preserves_earlier_lifetime(secure_env):

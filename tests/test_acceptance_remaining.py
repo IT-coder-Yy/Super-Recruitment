@@ -126,14 +126,15 @@ def test_mixed_batch_extractor_failure_retry_is_local(env, monkeypatch):
             raise OSError('synthetic extractor failure')
         return original(path, kind)
     monkeypatch.setattr(imports, 'extract_text_from_file', fail_once)
-    states = [post(client, headers, f'/api/import/tasks/{i}/parse')['task']['status'] for i in ids]
-    assert states == ['needs_review', 'failed', 'failed']
-    confirmed = post(client, headers, f'/api/import/tasks/{ids[0]}/confirm')
+    parsed = [post(client, headers, f'/api/import/tasks/{i}/parse')['task'] for i in ids]
+    assert [task['status'] for task in parsed] == ['needs_review', 'failed', 'failed']
+    confirmed = post(client, headers, f'/api/import/tasks/{ids[0]}/confirm', version=parsed[0]['preview']['revision'])
     with factory() as session:
         count = session.scalar(select(func.count(ResumeParseRun.id)).where(ResumeParseRun.task_id == ids[0]))
     monkeypatch.setattr(imports, 'extract_text_from_file', original)
-    assert post(client, headers, f'/api/import/tasks/{ids[2]}/parse')['task']['status'] == 'needs_review'
-    recovered = post(client, headers, f'/api/import/tasks/{ids[2]}/confirm')
+    retried = post(client, headers, f'/api/import/tasks/{ids[2]}/parse')['task']
+    assert retried['status'] == 'needs_review'
+    recovered = post(client, headers, f'/api/import/tasks/{ids[2]}/confirm', version=retried['preview']['revision'])
     assert recovered['application_id'] != confirmed['application_id']
     assert post(client, headers, f'/api/import/tasks/{ids[0]}/confirm')['application_id'] == confirmed['application_id']
     with factory() as session:

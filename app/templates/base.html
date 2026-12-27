@@ -84,6 +84,9 @@
         {% if active_page in ['workbench','dashboard','jobs','candidates','evaluations','interviews','offers','onboarding','follow_ups','exams'] %}
         <form class="toolbar" method="get" action="{{ request.url.path }}" aria-label="招聘类型筛选" autocomplete="off">
           {% if active_page == 'dashboard' and calendar is defined %}<input type="hidden" name="calendar_month" value="{{ calendar.month }}"><input type="hidden" name="calendar_date" value="{{ calendar.selected_date }}">{% endif %}
+          {% if active_page == 'interviews' and (only_pending or history) %}
+          <input type="hidden" name="{{ 'pending_feedback' if only_pending else 'history' }}" value="true">
+          {% endif %}
           <label for="recruitment-type">招聘类型</label>
           <select class="select" id="recruitment-type" name="recruitment_type" disabled style="width:auto">{% for value,label in recruitment_types.items() %}<option value="{{ value }}" {% if recruitment_type == value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select>
         </form>

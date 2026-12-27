@@ -124,6 +124,36 @@ def test_onsite_reschedule_to_released_slot_and_cancel(env, monkeypatch):
         row = session.get(Interview, ident)
         assert row.meeting_status == "onsite_cancelled" and not meetings.occupied_intervals(session)
         assert row.application.status == ApplicationStatus.INTERVIEW_PENDING
+    schedule_path = f"/api/applications/{row.application_id}/schedule"
+    rebooked = post(client, headers, schedule_path, **dict(ONSITE, interviewer="张老师"))
+    assert client.post(rebooked["booking_url"] + "/confirm", data={"slot_id": rebooked["slots"][0]["id"]}).status_code == 200
+    post(client, headers, f"/api/interviews/{rebooked['interview_id']}/feedback",
+         result="通过", next_action="next_round", **early_feedback())
+    assert "安排下一轮" in client.get("/interviews").text
+    next_round = post(client, headers, schedule_path, **ONSITE)
+    with factory() as session:
+        history = session.scalars(select(Interview).order_by(Interview.booking_number)).all()
+        assert [(i.round, i.status.value) for i in history] == [(1, "cancelled"), (1, "completed"), (2, "invited")]
+        assert history[0].id == ident and history[0].confirmed_start_at == row.confirmed_start_at
+        assert history[2].id == next_round["interview_id"]
+
+
+def test_legacy_bookings_keep_numbers_and_cancelled_rounds(tmp_path):
+    from app.db import create_db_engine
+    from app.migrations import prepare_upgrade
+
+    engine = create_db_engine(f"sqlite:///{(tmp_path / 'legacy.db').as_posix()}")
+    with engine.begin() as db:
+        db.exec_driver_sql("""CREATE TABLE interviews (id INTEGER PRIMARY KEY, application_id INTEGER,
+            round INTEGER NOT NULL, status TEXT, UNIQUE(application_id, round))""")
+        db.exec_driver_sql("""INSERT INTO interviews VALUES (1, 1, 1, 'cancelled'), (2, 1, 2, 'completed'),
+            (3, 1, 3, 'cancelled'), (4, 1, 4, 'invited'), (5, 2, 1, 'invited')""")
+    assert prepare_upgrade(engine).is_file()
+    prepare_upgrade(engine)
+    with engine.connect() as db:
+        assert db.exec_driver_sql("SELECT booking_number, round FROM interviews ORDER BY id").all() == [
+            (1, 1), (2, 1), (3, 2), (4, 2), (1, 1)]
+    engine.dispose()
 
 
 def common_start(first, second):

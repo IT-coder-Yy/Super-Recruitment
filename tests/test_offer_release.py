@@ -1,15 +1,99 @@
 """核对页面实际确认的版本和收件人，旧链接不能再披露薪资或推进入职。"""
 from datetime import timedelta
+from html import unescape
 import re
 import smtplib
 
 import pytest
 from sqlalchemy import select
 
-from app.models import ApplicationStatus, FollowUpStatus, FollowUpTask, Notification, Offer, OfferStatus, OnboardingTask, utc_now
+from app.models import ApplicationStatus, AuditLog, FollowUpStatus, FollowUpTask, Notification, NotificationStatus, Offer, OfferStatus, OnboardingTask, utc_now
+from app.ownership import account_scope
 from app.services.offers import scan_offer_onboarding_reminders
 from app.services.periodic import recover_inflight, run_followups
+from tests.test_account_isolation import secure_env, upload
 from tests.test_demo_contracts import delivery_fields, env, post, ready_offer
+
+
+@pytest.fixture
+def legacy_onboarding_reminders(env):
+    client, headers, factory = env
+    with factory() as db:
+        offer, _ = ready_offer(db)
+    url = post(client, headers, f"/api/offers/{offer.id}/share", version=1)["offer_url"]
+    assert client.post(url + "/respond", data={"accepted": "true"}, follow_redirects=False).status_code == 303
+    with factory.begin() as db:
+        scan_offer_onboarding_reminders(db)
+    return env
+
+
+def test_legacy_onboarding_reminders_open_the_corresponding_task(legacy_onboarding_reminders):
+    client, _, _ = legacy_onboarding_reminders
+    table = unescape(client.get("/follow-ups").text.split("<tbody>")[1].split("</tbody>")[0])
+    rows = re.findall(r'<tr>(.*?)</tr>', table, re.S)
+    assert len(rows) == 4
+    titles = set()
+    for row in rows:
+        href = re.search(r'href="(/onboarding[^"]+)"', row)[1]
+        task, = client.get(href).context["tasks"]
+        assert task.title in row
+        titles.add(task.title)
+    assert len(titles) == 4
+    assert {item["reason"] for item in client.get("/api/follow-ups").json()} == titles
+
+
+def test_same_second_onboarding_reminders_close_only_completed_tasks(legacy_onboarding_reminders):
+    client, headers, factory = legacy_onboarding_reminders
+    with factory.begin() as db:
+        stamp = utc_now().strftime("%Y-%m-%d %H:%M:%S")
+        db.connection().exec_driver_sql("UPDATE onboarding_tasks SET created_at=?", (stamp,))
+        db.connection().exec_driver_sql("UPDATE follow_up_tasks SET created_at=? WHERE target_type='onboarding'", (stamp,))
+    run_followups(factory)
+    rows = client.get("/follow-ups").context["tasks"]
+    assert len(rows) == 4
+    assert all(row.FollowUpTask.status == FollowUpStatus.OPEN and row.application_id is None for row in rows)
+    done = rows[0].FollowUpTask.target_id
+    post(client, headers, f"/api/onboarding/{done}/complete")
+    with factory() as db:
+        query = select(FollowUpTask.target_id, FollowUpTask.status).filter_by(target_type="onboarding")
+        states = dict(db.execute(query).all())
+        assert states.pop(done) == FollowUpStatus.RESOLVED
+        assert list(states.values()) == [FollowUpStatus.OPEN] * 3
+
+
+@pytest.mark.parametrize("scenario", ["sent", "sent_seconds", "resubmitted"])
+def test_legacy_offer_reminder_ends_when_stage_changes(env, scenario):
+    client, headers, factory = env
+    with factory() as db:
+        offer, terms = ready_offer(db)
+    path = f"/api/offers/{offer.id}"
+    if scenario == "resubmitted":
+        post(client, headers, path + "/send", **delivery_fields(offer))
+    else:
+        post(client, headers, path + "/terms", version=1, **terms)
+    with factory.begin() as db:
+        if scenario == "sent_seconds":
+            stamp = utc_now().replace(microsecond=0)
+            db.get(Offer, offer.id).created_at = stamp
+            db.add(FollowUpTask(target_type="offer", target_id=offer.id, rule_code="offer_approval_pending",
+                                window_key=f"offer_approval_pending:{offer.id}", created_at=stamp))
+        else:
+            scan_offer_onboarding_reminders(db)
+    assert run_followups(factory) == 0
+    with factory() as db:
+        assert db.scalars(select(FollowUpTask.status)).one() == FollowUpStatus.OPEN
+    if scenario == "resubmitted":
+        post(client, headers, path + "/revoke", version=1)
+        post(client, headers, path + "/terms", version=1, **terms)
+        expected = "offer_approval_pending"
+    else:
+        post(client, headers, path + "/approve", version=2)
+        post(client, headers, path + "/send", version=2, recipient=offer.candidate_email)
+        expected = "offer_confirmation_pending"
+    assert run_followups(factory, now=utc_now() + timedelta(hours=49)) == 1
+    with factory() as db:
+        active = select(FollowUpTask.rule_code).filter_by(status=FollowUpStatus.OPEN)
+        assert db.scalars(active).all() == [expected]
 
 
 def test_expired_offer_closes_pending_reminder(env):
@@ -46,6 +130,50 @@ def test_review_warns_when_wecom_fails_without_undoing_decision(env, monkeypatch
         assert "企业微信提醒发送失败" in result["message"]
     with factory() as session:
         assert session.get(Offer, offer.id).status == OfferStatus.DRAFT
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_offer_reply_and_retry_commit_before_wecom(secure_env, monkeypatch, accepted):
+    a, b, ha, hb, factory, (owner, _) = secure_env
+    other = upload(b, hb)
+    with account_scope(owner), factory() as db:
+        offer, _ = ready_offer(db)
+    url = post(a, ha, f"/api/offers/{offer.id}/share", version=1)["offer_url"] + "/respond"
+    attempts = []
+
+    def send(_):
+        with factory() as db:
+            assert db.get(Offer, offer.id).status == (OfferStatus.ACCEPTED if accepted else OfferStatus.DECLINED)
+            notice = db.scalars(select(Notification).filter_by(status=NotificationStatus.SENDING)).one()
+            attempts.append(notice.id)
+        # 在通知返回之前让另一位 HR 完成写入，不依赖机器速度判断锁是否被释放。
+        path = f"/api/candidates/{other['candidate_id']}"
+        version = b.get(path).json()["structured_data"]["revision"]
+        post(b, hb, path + "/supplement", version=version, note=f"备注 {notice.id}")
+        if len(attempts) == 1:
+            return {"ok": False, "error": {"message": "调用超时"}}
+        raise RuntimeError("模拟进程中断")
+
+    monkeypatch.setattr("app.services.offers.send_wecom_notification", send)
+    for _ in range(2):
+        assert a.post(url, data={"accepted": str(accepted).lower()}, follow_redirects=False).status_code == 303
+    retry = f"/api/notifications/{attempts[0]}/retry"
+    with pytest.raises(RuntimeError, match="模拟进程中断"):
+        a.post(retry, headers=ha)
+    with factory.begin() as db:
+        recover_inflight(db)
+    result = post(a, ha, retry)
+    assert result["status"] == "unknown" and attempts == [attempts[0], result["notification_id"]]
+    with factory() as db:
+        started, interrupted = db.scalars(select(AuditLog).filter_by(
+            entity_type="notification", entity_id=attempts[1]).order_by(AuditLog.id))
+        assert (started.actor, started.action, started.details) == (
+            f"{owner}:owner-a", "notification.retry_started", {"previous_id": attempts[0]})
+        assert (interrupted.actor, interrupted.action) == ("系统恢复", "notification.interrupted")
+    post(a, ha, f"/api/notifications/{attempts[1]}/verify", delivered="true", note="群内核实")
+    with factory() as db:
+        assert db.get(Notification, attempts[1]).status == NotificationStatus.SENT
+        assert db.get(Offer, offer.id).sent_at is None
 
 
 def test_returned_version_and_stale_send_forms_cannot_release(env, monkeypatch):

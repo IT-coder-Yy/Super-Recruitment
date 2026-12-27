@@ -193,7 +193,9 @@ def assert_import_removed(factory, tid, path):
 @pytest.mark.parametrize("first, delayed", [("confirm", "reject"), ("reject", "confirm")])
 def test_confirm_and_reject_cannot_both_succeed(secure_env, first, delayed):
     client, _, headers, _, factory, _ = secure_env
-    tid = preview(client, headers)["id"]
+    parsed = preview(client, headers)
+    tid = parsed["id"]
+    data = {"version": parsed["preview"]["revision"]}
     engine = factory.kw["bind"]
     paused, release = Event(), Event()
     def pause_first_write(conn, cursor, statement, parameters, context, executemany):
@@ -203,10 +205,10 @@ def test_confirm_and_reject_cannot_both_succeed(secure_env, first, delayed):
     event.listen(engine, "before_cursor_execute", pause_first_write)
     try:
         with ThreadPoolExecutor(1) as worker:
-            other = worker.submit(client.post, f"/api/import/tasks/{tid}/{delayed}", headers=headers)
+            other = worker.submit(client.post, f"/api/import/tasks/{tid}/{delayed}", headers=headers, data=data)
             try:
                 assert paused.wait(5)
-                result = client.post(f"/api/import/tasks/{tid}/{first}", headers=headers)
+                result = client.post(f"/api/import/tasks/{tid}/{first}", headers=headers, data=data)
                 assert result.status_code == 200
             finally:
                 release.set()

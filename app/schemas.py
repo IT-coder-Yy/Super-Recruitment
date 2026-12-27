@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -37,7 +37,22 @@ class OfferListParams(ListParams):
 
 class OnboardingListParams(ListParams):
     application_id: int | None = Field(None, ge=1)
+    task_id: int | None = Field(None, ge=1, le=2**63 - 1)
     status: OnboardingStatus | Literal[""] = ""
+
+
+class AuditListParams(ListParams):
+    actor: str = Field("", max_length=120)
+    action: str = Field("", max_length=120)
+    entity_id: Annotated[int, Field(ge=1, le=2**63 - 1)] | Literal[""] = ""
+    date_from: date | Literal[""] = ""
+    date_to: date | Literal[""] = ""
+
+    @model_validator(mode="after")
+    def check_date_range(self):
+        if self.date_from and self.date_to and self.date_from > self.date_to:
+            raise ValueError("开始日期不能晚于结束日期")
+        return self
 
 
 class CandidateListParams(ListParams):
@@ -223,6 +238,7 @@ class EvaluationRead(ORMModel):
 
 class InterviewCreate(BaseModel):
     round: int = Field(default=1, ge=1)
+    booking_number: int | None = Field(default=None, ge=1)
     interviewers: list[dict[str, Any]] = Field(default_factory=list)
     booking_token: str | None = Field(default=None, max_length=255)
     booking_token_expires_at: datetime | None = None

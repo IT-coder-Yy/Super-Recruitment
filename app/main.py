@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import delete, desc, func, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, defer, joinedload, load_only
+from sqlalchemy.orm import Session, contains_eager, defer, joinedload, load_only, selectinload
 from starlette.middleware.sessions import SessionMiddleware
 
 from app.config import (
@@ -80,10 +80,12 @@ from app.models import (
     OnboardingStatus,
     OnboardingTask,
     User,
+    sqlite_timestamp,
 )
-from app.schemas import (CandidateListParams, EvaluationCreate, EvaluationDimension, ExportParams, InterviewCreate,
-                         InterviewSlotCreate, OfferListParams, OnboardingListParams)
-from app.workbench import STAGES, appointment_time, build_workbench_context, latest_application_record_id, pending_feedback
+from app.schemas import (AuditListParams, CandidateListParams, EvaluationCreate, EvaluationDimension, ExportParams,
+                         InterviewCreate, InterviewSlotCreate, ListParams, OfferListParams, OnboardingListParams)
+from app.workbench import (STAGES, appointment_time, build_workbench_context, latest_application_record_id,
+                           latest_interview_id, pending_feedback)
 from app.interview_calendar import build_interview_calendar
 from app.services.auth import current_actor, current_user_id, normalize_username, verify_password
 from app.ownership import AccountAccessDenied, account_scope
@@ -153,7 +155,7 @@ from app.services.workflow import (
 from contextlib import asynccontextmanager
 from apscheduler.schedulers.background import BackgroundScheduler
 from app.services.periodic import (REVIEW_RULES, REVIEW_STATUSES, archive_review_tasks, can_retry_followup,
-                                   recover_inflight, run_account_followups)
+                                   followup_application_id, recover_inflight, run_account_followups)
 
 
 @asynccontextmanager
@@ -238,15 +240,6 @@ def _application_ids(recruitment_type: str):
     if recruitment_type != "all":
         statement = statement.join(Job).where(Job.recruitment_type == recruitment_type)
     return statement
-
-
-def _followup_scope(application_ids):
-    return or_(
-        (FollowUpTask.target_type == "application") & FollowUpTask.target_id.in_(application_ids),
-        (FollowUpTask.target_type == "offer") & FollowUpTask.target_id.in_(select(Offer.id).where(Offer.application_id.in_(application_ids))),
-        (FollowUpTask.target_type == "onboarding") & FollowUpTask.target_id.in_(select(OnboardingTask.id).where(OnboardingTask.application_id.in_(application_ids))),
-        (FollowUpTask.target_type == "interview") & FollowUpTask.target_id.in_(select(Interview.id).where(Interview.application_id.in_(application_ids))),
-    )
 
 
 def startup() -> None:
@@ -443,7 +436,7 @@ def _candidate_rows(session, candidate):
 def _application_row(application: Application, can_screen_manually: bool) -> dict[str, Any]:
     evaluation = _latest(application.evaluations)
     attempt = max(application.evaluation_attempts, key=lambda a: a.id) if application.evaluation_attempts else None
-    interview = max(application.interviews, key=lambda item: item.round) if application.interviews else None
+    interview = max(application.interviews, key=lambda item: item.booking_number, default=None)
     row = _summary_row(application, evaluation, attempt, interview, can_screen_manually)
     row["offer_id"] = max((item.id for item in application.offers), default=None)
     return row
@@ -489,7 +482,7 @@ def _applications_query(ids):
     return (select(Application, Evaluation, EvaluationAttempt, Interview).select_from(Application)
         .outerjoin(Evaluation, Evaluation.id == latest_application_record_id(Evaluation, Evaluation.created_at.desc(), Evaluation.id.desc()))
         .outerjoin(EvaluationAttempt, EvaluationAttempt.id == latest_application_record_id(EvaluationAttempt, EvaluationAttempt.id.desc()))
-        .outerjoin(Interview, Interview.id == latest_application_record_id(Interview, Interview.round.desc()))
+        .outerjoin(Interview, Interview.id == latest_interview_id())
         .where(Application.id.in_(ids))
         .options(joinedload(Application.candidate).load_only(Candidate.name, Candidate.email, Candidate.phone),
                  joinedload(Application.job).load_only(Job.title, Job.recruitment_type),
@@ -659,7 +652,7 @@ def _navigation_counts(session: Session, recruitment_type: str) -> dict[str, int
     overdue = select(func.count(FollowUpTask.id)).where(FollowUpTask.status == FollowUpStatus.OPEN,
         FollowUpTask.due_at <= datetime.now(timezone.utc))
     if recruitment_type != "all":
-        overdue = overdue.where(_followup_scope(ids))
+        overdue = overdue.where(followup_application_id().in_(ids))
     failed = select(func.count(Notification.id)).where(Notification.status == NotificationStatus.FAILED)
     return dict(session.execute(select(pending.scalar_subquery().label("pending_review"),
         overdue.scalar_subquery().label("overdue"), failed.scalar_subquery().label("notification_failed"))).mappings().one())
@@ -1222,12 +1215,39 @@ def evaluations_page(request: Request, session: Session = Depends(get_db)):
 
 @app.get("/interviews")
 def interviews_page(request: Request, only_pending: bool = Query(False, alias="pending_feedback"),
+                    history: bool = False, interview_id: int | None = Query(None, ge=1, le=2**63 - 1),
+                    page: int = Query(1, ge=1, le=2_147_483_647), limit: int = Query(20, ge=1, le=200),
                     session: Session = Depends(get_db)):
     now = datetime.now(timezone.utc)
-    query = select(Interview).where(Interview.application_id.in_(_application_ids(_recruitment_type(request))))
+    kind = _recruitment_type(request)
+    query = select(Interview).join(Interview.application).join(Application.job)
+    if kind != "all":
+        query = query.where(Job.recruitment_type == kind)
+    if interview_id:
+        query = query.where(Interview.id == interview_id)
     if only_pending:
-        query = query.join(Interview.application).where(pending_feedback(now))
-    interviews = session.scalars(query.order_by(desc(Interview.created_at))).all()
+        query = query.where(pending_feedback(now))
+    elif not interview_id:
+        finished = Interview.status.in_((InterviewStatus.COMPLETED, InterviewStatus.CANCELLED))
+        # 保留未核实结案的线上会议，以及待重约或安排下一轮的最后一次预约。
+        to_schedule = (Application.status.in_((ApplicationStatus.INTERVIEW_PENDING, ApplicationStatus.NEXT_ROUND))
+                       & (Interview.id == latest_interview_id()))
+        query = query.where(finished if history else ~finished | (Interview.meeting_status == "real_created") | to_schedule)
+        if not history:
+            query = query.order_by(finished, (Interview.confirmed_end_at <= appointment_time(now)).nulls_last())
+    query = query.options(
+        contains_eager(Interview.application).options(
+            contains_eager(Application.job).load_only(Job.title, Job.recruitment_type),
+            joinedload(Application.candidate).load_only(Candidate.name, Candidate.email)),
+        selectinload(Interview.slots).load_only(InterviewSlot.status))
+    start = Interview.confirmed_start_at
+    query = query.order_by((start.desc() if history else start).nulls_last(), Interview.created_at.desc(), Interview.id.desc())
+    pager = _queue_page(session, query, ListParams(page=page, limit=limit))
+    # 提交后，指定的面试或末页可能已移出待反馈队列。
+    if only_pending and not pager["rows"] and (interview_id or page > 1):
+        url = request.url.remove_query_params("interview_id").include_query_params(page=pager["pages"])
+        return RedirectResponse(url.replace(fragment="main-content"))
+    interviews = pager["rows"]
     booking_urls = {
         item.id: _preview_link(f"/schedule/{item.booking_token}")
         for item in interviews
@@ -1239,7 +1259,7 @@ def interviews_page(request: Request, only_pending: bool = Query(False, alias="p
         "interviews.html",
         "interviews",
         now=now, only_pending=only_pending, feedback_actions=FEEDBACK_ACTIONS,
-        interviews=interviews,
+        interviews=interviews, pager=pager, history=history, interview_id=interview_id,
         meeting_entry=meetings.meeting_entry,
         booking_urls=booking_urls,
     )
@@ -1251,7 +1271,7 @@ def _active_reviewer_id(user_id: int):
                                  User.is_admin | User.can_approve_offers).correlate(None).scalar_subquery()
 
 
-def _set_web_limit(request: Request, filters: OfferListParams | OnboardingListParams):
+def _set_web_limit(request: Request, filters: ListParams):
     # 网页默认每页 20 条，接口保留原有的 200 条。
     if "limit" not in request.query_params:
         filters.limit = 20
@@ -1341,6 +1361,8 @@ def _onboarding_page(session, kind, params):
              .where(OnboardingTask.application_id.in_(_application_ids(kind))))
     if params.application_id:
         query = query.where(OnboardingTask.application_id == params.application_id)
+    if params.task_id:
+        query = query.where(OnboardingTask.id == params.task_id)
     if params.status:
         query = query.where(OnboardingTask.status == params.status)
     if keyword := params.q.strip():
@@ -1402,27 +1424,79 @@ def _followup_paused(task, archived):
 
 def _followup_query(request, archived):
     recruitment_type = _recruitment_type(request)
-    is_archived = _followup_scope(select(Application.id).join(Application.candidate).where(Candidate.archived))
-    query = select(FollowUpTask, is_archived.label("archived"))
+    is_archived = func.coalesce(Candidate.archived, False)
+    query = (select(FollowUpTask, is_archived.label("archived"),
+                    func.coalesce(User.username, FollowUpTask.owner).label("owner"),
+                    func.coalesce(OnboardingTask.title, FollowUpTask.reason).label("reason"))
+             .select_from(FollowUpTask).outerjoin(Application, Application.id == followup_application_id())
+             .outerjoin(OnboardingTask, (FollowUpTask.target_type == "onboarding")
+                        & (OnboardingTask.id == FollowUpTask.target_id) & (OnboardingTask.application_id == Application.id))
+             .outerjoin(User, User.id == Application.owner_user_id)
+             .outerjoin(Application.candidate))
     if recruitment_type != "all":
-        query = query.where(_followup_scope(_application_ids(recruitment_type)))
+        query = query.where(Application.id.in_(_application_ids(recruitment_type)))
     return query if archived is None else query.where(is_archived == archived)
+
+
+def _followup_action(row):
+    task = row.FollowUpTask
+    scope = f"recruitment_type={row.recruitment_type}"
+    if task.target_type == "interview" or (task.rule_code.startswith("interview_") and row.interview_id):
+        ident = task.target_id if task.target_type == "interview" else row.interview_id
+        label = "填写反馈" if task.rule_code == "interview_feedback_pending" else "查看预约"
+        return label, f"/interviews?{scope}&interview_id={ident}#interview-{ident}"
+    if task.target_type == "offer" or (task.rule_code.startswith("offer_") and row.offer_id):
+        ident = task.target_id if task.target_type == "offer" else row.offer_id
+        return "查看 Offer", f"/offers?{scope}&offer_id={ident}"
+    if task.target_type == "onboarding" or task.rule_code.startswith("onboarding_"):
+        if task.target_type == "onboarding":
+            scope += f"&task_id={task.target_id}"
+        return "办理入职", f"/onboarding?{scope}&application_id={row.application_id}#onboarding-{row.application_id}"
+    if task.rule_code == "exam_pending":
+        return "办理考试", f"/exams?{scope}&application_id={row.application_id}"
+    return "处理投递", f"/candidates/{row.candidate_id}?application_id={row.application_id}#application-{row.application_id}"
 
 
 @app.get("/follow-ups")
 def followups_page(request: Request, session: Session = Depends(get_db)):
-    rows = session.execute(_followup_query(request, None).order_by(FollowUpTask.status, FollowUpTask.due_at)).all()
-    return _render(request, session, "follow_ups.html", "follow_ups", tasks=[task for task, _ in rows],
-                   archived_ids={task.id for task, archived in rows if archived},
-                   paused_ids={task.id for task, archived in rows if _followup_paused(task, archived)})
+    query = _followup_query(request, None).outerjoin(Application.job).add_columns(
+        Application.id.label("application_id"), Candidate.id.label("candidate_id"), Candidate.name,
+        Job.title, Job.recruitment_type,
+        latest_interview_id().label("interview_id"),
+        latest_application_record_id(Offer, Offer.created_at.desc(), Offer.id.desc()).label("offer_id"))
+    rows = session.execute(query.order_by(FollowUpTask.status, FollowUpTask.due_at)).all()
+    return _render(request, session, "follow_ups.html", "follow_ups", tasks=rows,
+                   followup_paused=_followup_paused, followup_action=_followup_action)
+
+
+def _audit_page(session: Session, filters: AuditListParams):
+    query = select(AuditLog)
+    if keyword := filters.q.strip():
+        query = query.where(or_(*(column.icontains(keyword, autoescape=True)
+                                  for column in (AuditLog.actor, AuditLog.action, AuditLog.entity_type))))
+    if actor := filters.actor.strip():
+        query = query.where(AuditLog.actor.icontains(actor, autoescape=True))
+    if filters.action:
+        query = query.where(AuditLog.action == filters.action)
+    if filters.entity_id:
+        query = query.where(AuditLog.entity_id == filters.entity_id)
+    beijing = ZoneInfo("Asia/Shanghai")
+    if filters.date_from and filters.date_from > datetime.min.date():
+        start = datetime.combine(filters.date_from, datetime.min.time(), beijing)
+        query = query.where(AuditLog.created_at >= sqlite_timestamp(start.astimezone(timezone.utc)))
+    if filters.date_to:
+        end = datetime.combine(filters.date_to, datetime.max.time(), beijing)
+        query = query.where(AuditLog.created_at <= end.astimezone(timezone.utc))
+    return _queue_page(session, query.order_by(AuditLog.created_at.desc(), AuditLog.id.desc()), filters)
 
 
 @app.get("/audit")
-def audit_page(request: Request, session: Session = Depends(get_db)):
-    logs = session.scalars(
-        select(AuditLog).order_by(desc(AuditLog.created_at)).limit(200)
-    ).all()
-    return _render(request, session, "audit.html", "audit", logs=logs)
+def audit_page(request: Request, filters: Annotated[AuditListParams, Query()], session: Session = Depends(get_db)):
+    _set_web_limit(request, filters)
+    pager = _audit_page(session, filters)
+    actors = session.scalars(select(AuditLog.actor).distinct().order_by(AuditLog.actor)).all()
+    actions = session.scalars(select(AuditLog.action).distinct().order_by(AuditLog.action)).all()
+    return _render(request, session, "audit.html", "audit", logs=pager["rows"], pager=pager, actors=actors, actions=actions)
 
 
 @app.get("/settings")
@@ -1914,11 +1988,16 @@ def schedule_application(
             {"application_id": application.id},
             SESSION_SECRET,
         )
+        last = max(application.interviews, key=lambda i: i.booking_number, default=None)
+        round_number = last.round if last else 1
+        if last and (last.feedback or {}).get("next_action") == "next_round":
+            round_number += 1
         interview, _ = create_interview(
             session,
             application.id,
             InterviewCreate(
-                round=max((i.round for i in application.interviews), default=0) + 1,
+                round=round_number,
+                booking_number=last.booking_number + 1 if last else 1,
                 booking_token=token,
                 booking_token_expires_at=datetime.now(timezone.utc) + timedelta(hours=48),
             ),
@@ -2487,12 +2566,12 @@ def followups_api(request: Request, archived: bool | None = None, session: Sessi
             "status": task.status.value,
             "archived": is_archived,
             "paused": _followup_paused(task, is_archived),
-            "owner": task.owner,
-            "reason": task.reason,
+            "owner": owner,
+            "reason": reason,
             "suggested_action": task.suggested_action,
             "due_at": beijing_time(task.due_at).isoformat() if task.due_at else None,
         }
-        for task, is_archived in tasks
+        for task, is_archived, owner, reason in tasks
     ]
 
 
@@ -2578,10 +2657,10 @@ def dashboard_summary(request: Request, session: Session = Depends(get_db)) -> d
 
 
 @app.get("/api/audit")
-def audit_api(session: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    logs = session.scalars(
-        select(AuditLog).order_by(desc(AuditLog.created_at)).limit(200)
-    ).all()
+def audit_api(response: Response, filters: Annotated[AuditListParams, Query()],
+              session: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    pager = _audit_page(session, filters)
+    response.headers["X-Total-Count"] = str(pager["total"])
     return [
         {
             "id": log.id,
@@ -2592,7 +2671,7 @@ def audit_api(session: Session = Depends(get_db)) -> list[dict[str, Any]]:
             "details": log.details,
             "created_at": beijing_time(log.created_at).isoformat(),
         }
-        for log in logs
+        for log in pager["rows"]
     ]
 
 
@@ -2800,7 +2879,7 @@ def verify_delivery(notification_id: int, delivered: str = Form(...), note: str 
         notification.status = NotificationStatus.SENT if delivered == "true" else NotificationStatus.FAILED
         write_audit_log(session, actor="HR", action="notification.verified", entity_type="notification", entity_id=notification.id,
                         after_data={"delivered": delivered, "note": note})
-        if delivered == "true" and notification.target_type == "offer":
+        if delivered == "true" and notification.channel == "email" and notification.target_type == "offer":
             record_offer_delivery(session, notification.target_id, notification)
         session.commit()
         return {"ok": True, "message": "核实已保存；确认未送达后可从原业务入口重试"}
@@ -2826,13 +2905,8 @@ def retry_internal_notification(notification_id: int, session: Session = Depends
             if not can_retry_followup(session, task):
                 raise ValueError("该跟进事项已关闭或已不在提醒期内，无需重发提醒")
         notification = notify_internal(session, title=previous.subject or "内部提醒", content=content,
-                                       target_type=previous.target_type, target_id=previous.target_id)
-        notification.template = template
-        previous.provider_response = {**(previous.provider_response or {}), "retry_id": notification.id}
-        notification.provider_response = {**(notification.provider_response or {}), "retry_of": previous.id}
-        write_audit_log(session, actor="HR", action="notification.retried", entity_type="notification", entity_id=notification.id,
-                        details={"previous_id": previous.id, "status": notification.status.value})
-        session.commit()
+                                       target_type=previous.target_type, target_id=previous.target_id,
+                                       dedupe_template=template, retry_of=previous)
         return notification_result(notification)
     except ValueError as exc:
         session.rollback()

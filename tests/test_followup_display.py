@@ -1,12 +1,16 @@
 """跟进扫描与首页共用面试结束条件，预约钟面时间和 UTC 事件分别转换。"""
 from datetime import datetime, timedelta, timezone
+from html import unescape
 from io import BytesIO
 
 from openpyxl import load_workbook
 
-from app.models import ApplicationStatus, AuditLog, Interview, InterviewStatus, utc_now
+from app.accounts import assign_data
+from app.models import ApplicationStatus, AuditLog, Interview, InterviewStatus, User, utc_now
 from app.services.offers import beijing_time
-from app.services.periodic import run_followups
+from app.services.periodic import run_account_followups, run_followups
+from tests.test_account_isolation import secure_env
+from tests.test_candidate_scope import import_for_job
 from tests.test_demo_contracts import env, post
 from tests.test_workbench import make_application
 
@@ -34,10 +38,36 @@ def test_end_of_interview_and_feedback_share_one_queue(env):
     assert reminder["count"] == summary["pending_feedback"] == 1
     assert summary["by_recruitment_type"]["internship"]["pending_feedback"] == 0
     assert [r.id for r in client.get(reminder["href"]).context["interviews"]] == [due.id]
+    follow = unescape(client.get("/follow-ups").text)
+    href = f"/interviews?recruitment_type=autumn&interview_id={due.id}#interview-{due.id}"
+    assert "候选人 0" in follow and "岗位 0" in follow and f'href="{href}"' in follow
+    assert client.get("/api/follow-ups").json()[0]["owner"] == "demo-hr"
+    assert f'action="/api/interviews/{due.id}/feedback"' in client.get(href).text
     post(client, headers, f"/api/interviews/{due.id}/feedback", result="不通过", next_action="reject", comment="岗位不符")
     assert client.get("/api/follow-ups").json()[0]["status"] == "resolved"
+    assert "填写反馈" not in client.get("/follow-ups").text
     assert client.get("/").context["summary"]["pending_feedback"] == 0
     assert not client.get(reminder["href"]).context["interviews"]
+
+
+def test_followup_keeps_application_and_current_owner_after_archived_handover(secure_env, monkeypatch):
+    a, b, ha, _, factory, (aid, bid) = secure_env
+    monkeypatch.setattr("app.services.offers.send_wecom_notification", lambda _: {"ok": True})
+    job = post(a, ha, "/api/jobs", title="测试研发", jd_raw="Python", recruitment_type="autumn")
+    item = import_for_job(a, ha, job["job_id"])
+    assert run_account_followups(factory, now=utc_now() + timedelta(hours=5)) == 1
+    action = f"{item['candidate_url']}#application-{item['application_id']}"
+    assert f'href="{action}"' in a.get("/follow-ups").text
+    assert f'id="application-{item["application_id"]}"' in a.get(action).text
+    post(a, ha, f"/api/candidates/{item['candidate_id']}/archive", archived=True)
+    with factory.begin() as db:
+        assign_data(db, db.get(User, bid), source=db.get(User, aid))
+    assert "虚构甲" not in a.get("/follow-ups").text
+    assert "虚构甲" not in b.get("/follow-ups?recruitment_type=internship").text
+    table = b.get("/follow-ups?recruitment_type=autumn").text.split("<tbody>")[1]
+    assert all(value in table for value in ("已暂停", "虚构甲", "测试研发", "owner-b", item["candidate_url"]))
+    assert "owner-a" not in table and action not in table and b.get(item["candidate_url"]).status_code == 200
+    assert b.get("/api/follow-ups?archived=true").json()[0]["owner"] == "owner-b"
 
 
 def test_beijing_times_cross_midnight_in_audit_and_exports(env):

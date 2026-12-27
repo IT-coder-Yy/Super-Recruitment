@@ -118,14 +118,16 @@ def test_batch_import_correction_and_table_docx(env):
         assert parsed.json()["ok"], parsed.text
     table = client.get(f"/api/import/tasks/{second}").json()
     assert table["preview"]["candidate"]["email"] == "table@example.test"
-    assert client.post(f"/api/import/tasks/{first}/confirm", headers=headers).status_code == 422
     preview = client.get(f"/api/import/tasks/{first}").json()["preview"]
+    assert client.post(f"/api/import/tasks/{first}/confirm", headers=headers, data={"version": preview["revision"]}).status_code == 422
     corrected = client.post(f"/api/import/tasks/{first}/supplement", headers=headers,
                             data={"version": preview["revision"], "email": "corrected@example.test", "skills": "Rust"})
     assert corrected.status_code == 200
     assert client.post(f"/api/import/tasks/{first}/supplement", headers=headers, data={"version": preview["revision"], "email": "old@example.test"}).status_code == 409
     reparsed = client.post(f"/api/import/tasks/{first}/parse", headers=headers).json()["task"]["preview"]
     assert reparsed["candidate"]["skills"] == ["Rust"]
+    for data in ({"version": preview["revision"]}, {}):
+        assert client.post(f"/api/import/tasks/{first}/confirm", headers=headers, data=data).status_code == 422
     confirmed = client.post(f"/api/import/tasks/{first}/confirm", headers=headers, data={"version": reparsed["revision"]})
     assert confirmed.status_code == 200, confirmed.text
     assert client.post(f"/api/import/tasks/{first}/confirm", headers=headers).json()["application_id"] == confirmed.json()["application_id"]
@@ -562,6 +564,12 @@ def post(client, headers, path, **values):
     result = client.post(path, headers=headers, data=values)
     assert result.status_code == 200, result.text
     return result.json()
+
+
+def parse_and_confirm(client, headers, task_id, *, start_evaluation=False):
+    path = f"/api/import/tasks/{task_id}"
+    preview = post(client, headers, path + "/parse")["task"]["preview"]
+    return post(client, headers, path + "/confirm", version=preview["revision"], start_evaluation=start_evaluation)
 
 
 def early_feedback():
@@ -1117,7 +1125,7 @@ def test_fresh_process_restart_preserves_business_records_and_can_continue(env, 
     assert snapshot()==before and pending.file_path.read_bytes()==file_before
     with factory() as session:
         decide_exam(session,assess.id,kind="assessment",resource_id=paper.id,result="passed",note="重启后 HR 核实",version=0)
-        confirmed=imports.confirm_import_task(session,task.id); session.commit()
+        confirmed=imports.confirm_import_task(session,task.id,version=task.preview_json["revision"]); session.commit()
         assert session.get(Application,assess.id).status==ApplicationStatus.WRITTEN_PENDING
         assert confirmed.candidate.email=="restart@example.test"
 

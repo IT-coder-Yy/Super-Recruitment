@@ -59,7 +59,7 @@ def test_import_supplement_is_cleared_or_reported(secure_env, missing_creation):
     preview = client.post(url + "/parse", headers=headers).json()["task"]["preview"]
     saved = client.post(url + "/supplement", headers=headers, data={"version": preview["revision"], "email": email})
     assert saved.status_code == 200
-    cid = client.post(url + "/confirm", headers=headers).json()["candidate_id"]
+    cid = client.post(url + "/confirm", headers=headers, data={"version": saved.json()["task"]["preview"]["revision"]}).json()["candidate_id"]
     with account_scope(owner), factory.begin() as db:
         path = Path(db.get(ImportTask, tid).files[0].file_path)
         if missing_creation:

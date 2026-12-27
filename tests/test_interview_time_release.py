@@ -109,6 +109,6 @@ def test_cancel_removes_current_time_and_rebooking_restores_only_new_slot(env):
     start = appointment_time(datetime.fromisoformat(slot["start_at"]))
     api, card, csv_time, xlsx_time = current_times(client)
     assert appointment_time(datetime.fromisoformat(api)) == start
-    assert card == start.strftime("%m月%d日 %H:%M")
+    assert card == f"{start.month:02d}月{start.day:02d}日 {start.hour:02d}:{start.minute:02d}"
     assert csv_time == xlsx_time == start.isoformat()
     assert row.confirmed_start_at.strftime("%Y-%m-%d %H:%M") in client.get("/interviews?history=true").text

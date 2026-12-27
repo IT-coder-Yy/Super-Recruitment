@@ -4,17 +4,18 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select, update
 from sqlalchemy.orm import Session
 
 from app.adapters.tencent_meeting import CLOSED_STATES, MeetingError, MeetingQuotaError, TencentMeetingAdapter, verified_meeting
 from app.config import session_secret
-from app.models import (Application, ApplicationStatus, Candidate, Interview, InterviewSlot, InterviewSlotStatus,
-                        InterviewStatus, Notification, NotificationStatus)
+from app.models import (Application, ApplicationStatus, Candidate, FollowUpStatus, FollowUpTask, Interview,
+                        InterviewSlot, InterviewSlotStatus, InterviewStatus, Notification, NotificationStatus)
+from app.services.auth import current_actor
 from app.services.scheduling import (DEFAULT_BUFFER_MINUTES, BookingTokenError, create_booking_token, is_slot_available,
                                      verify_booking_token)
 from app.services.workflow import add_interview_slot, lock_record, transition_application, write_audit_log
-from app.workbench import appointment_time
+from app.workbench import appointment_time, calendar_end
 
 
 CREATION_PENDING = {"real_creating", "real_unknown"}
@@ -113,8 +114,10 @@ def _same_resource(interview: Interview):
 
 def occupied_intervals(session: Session, interview: Interview | None = None) -> list[dict]:
     request = Interview.meeting_request
+    # 线上会议在平台核实结束之前仍保留原占用，即便已提交提前反馈。
+    end_at = case((Interview.meeting_status == "real_created", Interview.confirmed_end_at), else_=calendar_end())
     query = select(
-        Interview.confirmed_start_at, Interview.confirmed_end_at, Interview.meeting_status,
+        Interview.confirmed_start_at, end_at, Interview.meeting_status,
         request["start_time"].as_string(), request["end_time"].as_string(),
         request["change", "start_time"].as_string(), request["change", "end_time"].as_string(),
     ).where(
@@ -128,6 +131,8 @@ def occupied_intervals(session: Session, interview: Interview | None = None) -> 
         rows = session.execute(query)
     intervals = []
     for start, end, status, held_start, held_end, new_start, new_end in rows:
+        if start and end and end <= start:
+            continue
         if start:
             intervals.append({"start_at": start, "end_at": end})
         elif held_start:
@@ -146,6 +151,18 @@ def available_slots(session: Session, interview: Interview) -> list[InterviewSlo
         if slot.status == InterviewSlotStatus.AVAILABLE and appointment_time(slot.start_at) > now
         and is_slot_available(slot.start_at, slot.end_at, busy, buffer_minutes=DEFAULT_BUFFER_MINUTES)
     ), key=lambda slot: slot.start_at)
+
+
+def release_slots(interview: Interview) -> None:
+    for slot in interview.slots:
+        slot.status = InterviewSlotStatus.RELEASED
+
+
+def resolve_feedback_reminders(session: Session, interview: Interview, now: datetime) -> None:
+    session.execute(update(FollowUpTask).where(
+        FollowUpTask.target_type == "application", FollowUpTask.target_id == interview.application_id,
+        FollowUpTask.rule_code == "interview_feedback_pending", FollowUpTask.status == FollowUpStatus.OPEN,
+    ).values(status=FollowUpStatus.RESOLVED, resolved_at=now))
 
 
 def complete_booking(session: Session, interview: Interview, slot: InterviewSlot, url: str | None):
@@ -297,6 +314,7 @@ def reconcile_booking(session: Session, interview_id: int, *, meeting_code: str 
                 or interview.meeting_id != meeting_id or interview.meeting_request != snapshot):
             raise ValueError("会议记录已变化，请刷新后重新核实")
         interview.meeting_status = "real_closed"
+        release_slots(interview)
         _audit(session, interview, "closed", meeting_id=meeting_id, status=result["status"])
         session.commit()
         return interview
@@ -404,8 +422,7 @@ def _apply_change(session, interview, snapshot, change):
         interview.status = InterviewStatus.CANCELLED
         interview.meeting_status = "onsite_cancelled" if snapshot.get("mode") == "onsite" else "real_cancelled"
         interview.calendar_status, interview.booking_token = "local_cancelled", None
-        for slot in interview.slots:
-            slot.status = InterviewSlotStatus.RELEASED
+        release_slots(interview)
         transition_application(session, interview.application_id, ApplicationStatus.INTERVIEW_PENDING,
                                actor="HR", is_human_action=True, reason=change["reason"])
     else:

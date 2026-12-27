@@ -6,7 +6,7 @@ from datetime import datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import JSON, case, func, select
+from sqlalchemy import JSON, DateTime, case, func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.models import (
@@ -61,6 +61,20 @@ def latest_application_record_id(model, *ordering):
 
 def latest_interview_id():
     return latest_application_record_id(Interview, Interview.booking_number.desc())
+
+
+def calendar_end():
+    """在读日程时截短已提前结束的预约，历史记录仍保留原计划。"""
+    # 反馈时间带时区，SQLite 中的排期存的是北京时间钟面值。
+    actual = func.datetime(Interview.feedback["actual_end_at"].as_string(), "+08:00", type_=DateTime)
+    early = (Interview.status == InterviewStatus.COMPLETED) & (actual < Interview.confirmed_end_at)
+    return case((early, actual), else_=Interview.confirmed_end_at)
+
+
+def on_calendar():
+    # 已在原定开始时间前面完的场次不再出现在原日程中。
+    return Interview.status.in_([InterviewStatus.CONFIRMED, InterviewStatus.COMPLETED]) & (
+        Interview.confirmed_end_at.is_(None) | (calendar_end() > Interview.confirmed_start_at))
 
 
 def pending_feedback(now: datetime):
@@ -157,7 +171,7 @@ def build_workbench_context(
                 card["tone"] = "info"
                 if pending_interview:
                     card["status"], card["status_label"] = "feedback_pending", "待反馈"
-                if row.get("interview_id"):
+                if row.get("interview_id") and row["status"] != "interview_pending":
                     card["action_href"] = f"/interviews?recruitment_type={row.get('recruitment_type', 'autumn')}#interview-{row['interview_id']}"
                     card["action"] = "补充反馈" if card["status"] == "feedback_pending" else "查看面试"
                 else:
@@ -201,7 +215,7 @@ def build_workbench_context(
 
     order = (Interview.confirmed_start_at, Interview.id)
     today_filter = (
-        Interview.status.in_([InterviewStatus.CONFIRMED, InterviewStatus.COMPLETED]),
+        on_calendar(),
         Interview.confirmed_start_at >= day_start,
         Interview.confirmed_start_at < day_end,
         True if recruitment_type == "all" else Interview.application_id.in_(scope),

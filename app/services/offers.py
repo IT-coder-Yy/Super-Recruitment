@@ -23,8 +23,6 @@ from app.models import (
     AuditLog,
     ExportRun,
     ExportRunStatus,
-    FollowUpStatus,
-    FollowUpTask,
     Interview,
     InterviewStatus,
     Notification,
@@ -65,7 +63,7 @@ def submit_interview_feedback(
     actual_confirmed: bool = False,
     actor: str = "本地管理员",
 ) -> dict[str, Any]:
-    from app.services.meetings import CHANGE_PENDING
+    from app.services.meetings import CHANGE_PENDING, release_slots, resolve_feedback_reminders
     from app.workbench import appointment_time
 
     interview = lock_record(session, Interview, interview_id)
@@ -95,6 +93,10 @@ def submit_interview_feedback(
     application = interview.application
     interview.feedback = {**feedback, "actor": actor, "submitted_at": now.isoformat()}
     interview.status = InterviewStatus.COMPLETED
+    if (interview.meeting_status == "onsite_confirmed" and actual_end_at and interview.confirmed_end_at
+            and actual_end_at < appointment_time(interview.confirmed_end_at)):
+        release_slots(interview)
+        interview.calendar_status = "local_completed"
 
     _move_to_feedback_pending(session, application, actor=actor)
     if next_action == "next_round":
@@ -126,10 +128,7 @@ def submit_interview_feedback(
         )
         offer = create_offer(session, application.id, actor=actor)
 
-    session.execute(update(FollowUpTask).where(
-        FollowUpTask.target_type == "application", FollowUpTask.target_id == application.id,
-        FollowUpTask.rule_code == "interview_feedback_pending", FollowUpTask.status == FollowUpStatus.OPEN,
-    ).values(status=FollowUpStatus.RESOLVED, resolved_at=now))
+    resolve_feedback_reminders(session, interview, now)
     write_audit_log(
         session,
         actor=actor,

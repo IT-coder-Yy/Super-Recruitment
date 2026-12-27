@@ -482,7 +482,8 @@ def _summary_row(application, evaluation, attempt, interview, can_screen_manuall
         "dimensions": evaluation.scores if evaluation else [],
         "missing_information": evaluation.missing_information if evaluation else [],
         "interview_id": interview.id if interview else None,
-        "interview_time": interview.confirmed_start_at if interview else None,
+        "interview_status": interview.status.value if interview else None,
+        "interview_time": interview.confirmed_start_at if interview and interview.status == InterviewStatus.CONFIRMED else None,
         "meeting_url": meeting_url,
         "meeting_notice": meeting_notice,
         "meeting_status": interview.meeting_status if interview else None,
@@ -500,7 +501,7 @@ def _applications_query(ids):
         .options(joinedload(Application.candidate).load_only(Candidate.name, Candidate.email, Candidate.phone),
                  joinedload(Application.job).load_only(Job.title, Job.recruitment_type),
                  defer(Evaluation.input_snapshot), defer(EvaluationAttempt.input_snapshot),
-                 load_only(Interview.id, Interview.confirmed_start_at, Interview.confirmed_end_at, Interview.meeting_url,
+                 load_only(Interview.id, Interview.status, Interview.confirmed_start_at, Interview.confirmed_end_at, Interview.meeting_url,
                            Interview.meeting_status, Interview.meeting_request))
         .order_by(Application.updated_at.desc(), Application.id.desc()))
 

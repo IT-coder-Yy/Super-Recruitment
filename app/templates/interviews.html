@@ -23,11 +23,12 @@
     {% set candidate_url = '/candidates/%s?application_id=%s'|format(interview.application.candidate_id, interview.application.id) %}
     <details class="interview-record" id="interview-{{ interview.id }}" {% if loop.first %}open{% endif %}>
     <summary class="calendar-row">
-      <div><strong>{{ interview.application.candidate.name }}</strong><small class="muted">第 {{ interview.round }} 轮 · 展开处理</small></div>
+      <div><strong>{{ interview.application.candidate.name }}</strong><small class="muted">第 {{ interview.round }} 轮 · 展开</small></div>
       <div><strong>{{ interview.application.job.title }}</strong><span class="tag">{{ recruitment_types[interview.application.job.recruitment_type] }}</span>
         <small class="muted">{{ '线下' if onsite else '线上' }} ·
           {% if interview.confirmed_start_at %}
           {% set start = interview.confirmed_start_at|appointment_time %}
+          {% if interview.status.value in ['completed','cancelled','no_show'] %}原定 {% endif %}
           {{ start.strftime('%Y-%m-%d %H:%M') }}{% if interview.confirmed_end_at %}{% set end = interview.confirmed_end_at|appointment_time %} – {{ end.strftime('%Y-%m-%d %H:%M' if end.date() != start.date() else '%H:%M') }}{% endif %} 北京时间
           {% else %}候选时段 {{ interview.slots|selectattr('status.value', 'equalto', 'available')|list|length }} 个{% endif %}
         </small>

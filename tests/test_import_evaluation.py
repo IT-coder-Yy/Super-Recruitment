@@ -1,6 +1,7 @@
 """导入确认、岗位要求校验和人工重评共用真实数据库事务。"""
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -105,43 +106,62 @@ def test_replaying_an_import_skipped_during_another_evaluation_never_starts_it_l
     ("", "补充 JD"),
     ("岗位职责：\n任职要求：\n必备技能：", "补充 JD"),
     ("岗位要求\n工作内容", "补充 JD"),
+    ("任职条件\n岗位描述", "补充 JD"),
+    ("招聘要求、岗位描述", "补充 JD"),
+    ("一、任职条件\n二、岗位描述", "补充 JD"),
+    ("任职条件：无\n岗位描述：暂无", "补充 JD"),
     ("每周实习 4 天", "补充 JD"),
     ("熟悉 Python，每周实习 4 天", "出勤与技术要求请用分号或换行分开"),
     ("SQL；Python 每周实习 4 天", "出勤与技术要求请用分号或换行分开"),
     ("SQL；Go 每周实习 4 天", "出勤与技术要求请用分号或换行分开"),
     ("SQL；每周实习 4 天，使用 Rust", "出勤与技术要求请用分号或换行分开"),
     ("SQL；每周出勤 4 天，Python", "出勤与技术要求请用分号或换行分开"),
+    ("SQL；Kotlin，每周4天", "出勤与技术要求请用分号或换行分开"),
+    ("SQL；每周4天写 Shell 脚本", "出勤与技术要求请用分号或换行分开"),
+    ("SQL；每周4天，需求分析", "出勤与技术要求请用分号或换行分开"),
+    ("Python；每周4天，能独立完成日志分析", "出勤与技术要求请用分号或换行分开"),
+    ("Python；每周4天负责需求分析", "出勤与技术要求请用分号或换行分开"),
     ("岗位：数据处理实习生，Python", "岗位标题与要求混写"),
 ])
 def test_invalid_jd_does_not_call_model_and_can_be_corrected(env, monkeypatch, jd, hint):
     client, headers, factory = env
     path, fields = _preview(client, headers, jd)
-    send = httpx.post
-    monkeypatch.setattr(httpx, "post", lambda *a, **k: pytest.fail("输入有误时不应请求模型"))
+    send = Mock(wraps=httpx.post)
+    monkeypatch.setattr(httpx, "post", send)
     result = post(client, headers, path + "/confirm", **fields)
+    send.assert_not_called()
     error = result["evaluation_error"]
     assert result["evaluation"] is None and hint in error and "数据处理实习生" in error
     assert "模型配置" not in error and hint in client.get(result["candidate_url"]).text
     aid = result["application_id"]
     url = f"/api/applications/{aid}/evaluate"
     response = client.post(url, headers=headers)
+    send.assert_not_called()
     assert response.status_code == 422 and hint in response.json()["detail"]
     with factory() as db:
         assert db.scalar(select(Evaluation.id)) is None
         job_id = db.get(Application, aid).job_id
     _set_jd(client, headers, job_id, "熟悉 Python；每周实习 4 天")
-    monkeypatch.setattr(httpx, "post", send)
     assert post(client, headers, url)["is_stale"] is False
+    send.assert_called_once()
 
 
-def test_attendance_can_contain_commas_after_a_separate_skill(env):
+@pytest.mark.parametrize(("skill", "attendance"), [
+    ("Python", "每周实习 4 天，可连续实习 3 个月，与 HR 协调 ASAP 到岗"),
+    ("Kotlin", "每周4天，项目期内可到岗"),
+    ("Shell", "项目启动前到岗，每周4天，9:00-18:00"),
+    ("Python", "每周4天，早九晚六"),
+    ("Python", "每周4天，需线下办公"),
+    ("Python", "每周4天，项目上线前需坐班，节假日除外"),
+])
+def test_attendance_can_contain_commas_after_a_separate_skill(env, skill, attendance):
     client, headers, factory = env
-    path, fields = _preview(client, headers, "Python；每周实习 4 天，可连续实习 3 个月，与 HR 协调 ASAP 到岗")
+    path, fields = _preview(client, headers, f"{skill}；{attendance}")
     result = post(client, headers, path + "/confirm", **fields)
     assert not result["evaluation_error"]
     with factory() as db:
         scores = db.scalars(select(Evaluation)).one().scores
-        assert scores[0]["jd_requirement"] == "Python" and scores[0]["weight"] == 1
+        assert scores[0]["jd_requirement"] == skill and scores[0]["weight"] == 1
         assert scores[-1]["weight"] == 0
 
 

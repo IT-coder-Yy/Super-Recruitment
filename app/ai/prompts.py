@@ -25,6 +25,26 @@ class ScoringInputError(ValueError):
     """HR 可通过编辑岗位要求解决的问题。"""
 
 
+def _attendance_only(text: str) -> bool:
+    from app.services.imports import known_skills
+
+    # 技术名不一定在简历词表内。未识别的术语或独立条款不能随出勤一起变成零权重。
+    words = set(re.findall(r"[a-z]+", text.lower().replace("on-site", "onsite")))
+    if words - {"hr", "asap", "am", "pm", "wfh", "remote", "onsite", "hybrid",
+                "mon", "tue", "wed", "thu", "fri", "sat", "sun"} or known_skills(text):
+        return False
+    project_time = r"项目(?:期|启动|开始|结束|上线)"
+    if re.search(r"开发|熟悉|掌握|编程|技术|接口|测试|项目|经验|经历|编写|独立完成|算法|负责|背景|能力|分析|设计|维护",
+                 re.sub(project_time, "", text)):
+        return False
+    # 按时间表达判断，避免把“日志”“实时”中的单字当成日期或时段。
+    number = r"[\d一二三四五六七八九十两半]"
+    schedule = (rf"[朝早晚周]{number}|{number}\s*(?:个月|小时|[年月周天日点时:：/.-])|[每上本下]周|周[末日天]|"
+                rf"{project_time}|长期|节假日|工作日|时间|出勤|到岗|实习|入职|[全兼]职|[排轮倒值上下加坐]班|[单双调]休|"
+                r"办公|线[上下]工作|远程|现场|协[调商]|调整|沟通|弹性|灵活|[a-zA-Z]")
+    return all(re.search(schedule, part) for part in re.split(r"[，,]", text) if part.strip())
+
+
 def build_scoring_contract(structured_data: dict[str, Any]) -> list[dict[str, Any]]:
     """按JD明确条款分组；候选人缺证不得使该条款或其权重消失。"""
     job = structured_data.get("job") or {}
@@ -44,9 +64,11 @@ def build_scoring_contract(structured_data: dict[str, Any]) -> list[dict[str, An
             raw = raw.strip(" \t-•")
             if not raw or raw == job.get("title") or re.fullmatch(r"[^，,：:；;]*(?:工程师|实习生)", raw):
                 continue
-            heading = raw.strip(" \t#*【】")
-            if heading.endswith(("：", ":")) or re.fullmatch(
-                r"(?:(?:任职|岗位|职位|工作|技能|技术)?(?:要求|职责|内容|描述|资格)|必备技能|加分项|岗位职责与要求)", heading
+            heading = re.sub(r"^[\s#*【]*[（(第]?[\d一二三四五六七八九十]+[条章）)、.．]", "", raw).strip(" \t#*【】")
+            heading = re.sub(r"\s*[:：]\s*(?:暂无|无|待补充)$", "", heading)
+            if heading.endswith(("：", ":")) or all(
+                re.fullmatch(r"(?:(?:任职|岗位|职位|工作|技能|技术|招聘)?(?:要求|职责|内容|描述|资格|条件)|必备技能|加分项)", part.strip())
+                for part in re.split(r"[、，,与和及/]", heading)
             ):
                 continue
             if re.match(r"^(?:(?:岗位|职位)(?:名称)?|job title)\s*[:：]", raw, re.I):
@@ -61,11 +83,7 @@ def build_scoring_contract(structured_data: dict[str, Any]) -> list[dict[str, An
                 continue
             seen.add(text)
             if re.search(r"每周|出勤|到岗|入职时间|实习时间", text):
-                # 出勤和时长可以用逗号连接，技术要求不能随出勤一起变成零权重。
-                from app.services.imports import known_skills
-                if known_skills(text) or re.search(
-                    r"开发|熟悉|掌握|编程|技术|接口|测试|项目|经验|编写|算法|(?<![a-z])(?:Go|Rust|C\+\+|C#)(?![a-z])", text, re.I
-                ):
+                if not _attendance_only(text):
                     raise ScoringInputError("岗位要求混写，出勤与技术要求请用分号或换行分开")
                 name = "communication_intent"
             elif re.match(r"^(?:业务领域|行业|domain)[:：]", text, re.I):

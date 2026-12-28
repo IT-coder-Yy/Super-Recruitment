@@ -34,7 +34,7 @@ from app.services.workflow import create_application, get_or_create_job_version,
 
 
 SUPPORTED_EXTENSIONS = {"txt", "md", "pdf", "docx"}
-PARSER_VERSION = "local-rule-2.4"
+PARSER_VERSION = "local-rule-2.5"
 
 
 @dataclass(frozen=True)
@@ -903,25 +903,48 @@ def _contains_term(text: str, term: str) -> bool:
     return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?:\d+(?:\.\d+)*)?(?![A-Za-z0-9_])", text, re.IGNORECASE))
 
 
+_SKILL_VERB = r"(?:会用|学会|常用|使用|用过|熟悉|熟练|精通|擅长|掌握|了解|懂)"
 _NON_PERSONAL_OR_NEGATIVE = re.compile(
-    r"未|没(?:有|学|用|接触)|不(?:会|熟|了解|掌握|具备|使用|懂|涉及)|无(?!障碍)|队友|他人|同事|非本人|计划|希望|打算"
+    rf"未|没有|[不没](?:[是算]?(?:[太很大够甚]|特别|非常|十分|怎么)|算)?(?:{_SKILL_VERB}|会|熟|学|用|接触|具备|涉及|能|可以)"
+    r"|无(?!障碍)|队友|他人|同事|其他成员|(?:非|不[是由])(?:我|本人)|计划|希望|打算|在学习(?=\s*[a-z])"
     r"|\b(?:not|no|never|without|teammate)\b", re.IGNORECASE,
 )
 _POSITIVE_SKILL = re.compile(
-    r"(?:^|[:：])\s*(?:本人|我)?(?:只会|会|熟悉|熟练|已?掌握|精通|擅长|使用|用|负责|独立|了解|具备|可以|能|常用)"
-    r"|(?:已(?:经)?掌握|已学会|熟练(?:使用)?|熟悉|精通|擅长)了?$"
+    rf"(?:^|[:：])\s*(?:本人|我)?(?:[只仅]|已(?:经)?)?(?:{_SKILL_VERB}|会|用|负责|独立|具备|可以|能|有[^:：、]+经验)"
+    r"|(?:本人|我)(?:独立|负责)|[只仅](?:会|用|使用)"
+    rf"|[都均皆](?:能|可以|已经|已)?(?:{_SKILL_VERB}|有[^:：、]*经验)"
+    rf"|(?:{_SKILL_VERB}|能用|可以用|[都均皆我也]会|(?<![\u4e00-\u9fff])会)了?$"
 )
+_SHARED_PREDICATE = re.compile(r"[都均皆]|全(?=[部不没未无会])|由(?:队友|同事|他人)")
 
 
 def _skill_fragments(clause: str):
-    for group in re.split(r"[，,]", clause):
-        # “Java、Redis 都已掌握”共用谓语，“不会 Python、Java 已掌握”要分开。
+    pending = []
+    groups = re.split(r"[，,]", clause)
+    for i, group in enumerate(groups):
+        # “不会 Python、Java，Redis 都会用”中，后半句只有一个技能名，需向前找“都”的范围。
+        following = groups[i + 1] if "、" in group and i + 1 < len(groups) else ""
+        shared = _SHARED_PREDICATE.search(following)
         parts = [part.strip() for part in group.split("、")]
-        if (any(_NON_PERSONAL_OR_NEGATIVE.match(p) or _POSITIVE_SKILL.match(p) for p in parts[1:])
-                or (_NON_PERSONAL_OR_NEGATIVE.search(group) and _POSITIVE_SKILL.search(group))):
-            yield from parts
-        else:
-            yield group
+        marks = [_NON_PERSONAL_OR_NEGATIVE.search(p) or _POSITIVE_SKILL.search(p) for p in parts]
+        if (sum(map(bool, marks)) < 2 and not any(m and m.start() == 0 for m in marks[1:])
+                and not (shared and len(known_skills(following[:shared.start()])) == 1)):
+            parts = [group.strip()]
+        for index, part in enumerate(parts):
+            # “Java，Redis 都会用”和“Java，Redis 都不太熟悉”都要等读到末尾才知道范围。
+            negative = _NON_PERSONAL_OR_NEGATIVE.search(part)
+            mark = negative or _POSITIVE_SKILL.search(part)
+            if not mark:
+                pending.append(part)
+                continue
+            if (mark.group() == part or (index and mark.start()) or (negative and negative.end() == len(part))
+                    or _SHARED_PREDICATE.search(part)):
+                part = "、".join([*pending, part])
+            else:
+                yield from pending
+            pending.clear()
+            yield part
+    yield from pending
 
 
 def _positive_fragments(text: str, *, for_skills: bool = False) -> list[str]:
@@ -947,24 +970,17 @@ def _positive_fragments(text: str, *, for_skills: bool = False) -> list[str]:
         # 逗号、顿号可连接同一个否定列表。转折、新句或明确的肯定陈述才结束否定。
         for index, clause in enumerate(re.split(r"[；;。!?！？]|但是?|然而|\bbut\b", line, flags=re.IGNORECASE)):
             denied = negative_list and index == 0
-            list_start = len(result)
             for fragment in _skill_fragments(clause) if for_skills else re.split(r"[，,]", clause):
                 fragment = fragment.strip()
                 if not fragment:
                     continue
                 if _NON_PERSONAL_OR_NEGATIVE.search(fragment):
-                    # “Python、Java 都不会”否定整个枚举，保留前面独立的肯定陈述。
-                    if for_skills and re.search(r"[都均皆全]\s*(?:不|未|没|无)", fragment):
-                        del result[list_start:]
                     denied = for_skills
                     continue
-                affirmed = for_skills and _POSITIVE_SKILL.search(fragment)
-                if denied and not affirmed:
+                if denied and not _POSITIVE_SKILL.search(fragment):
                     continue
                 denied = False
                 result.append(fragment)
-                if affirmed:
-                    list_start = len(result)
         # 只有明确引出的清单或尚未列完的枚举才跨行延续。
         negative_list = denied and (negative_list or bool(re.search(r"以下|下列|[，,、:：]\s*$", line)))
     return result

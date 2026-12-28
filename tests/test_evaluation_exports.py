@@ -5,15 +5,17 @@ from io import BytesIO, StringIO
 from openpyxl import load_workbook
 from sqlalchemy import select
 
+from app.db import init_db
 from app.models import Application, Evaluation
 from tests.test_demo_contracts import env, post
 from tests.test_import_evaluation import _preview, _set_jd
+from tests.test_import_resume_facts import import_two_resumes
 
 
-def _exported_scores(client):
-    data = client.get("/api/exports/recruitment.csv").content.decode("utf-8-sig")
+def _exported_scores(client, suffix=""):
+    data = client.get("/api/exports/recruitment.csv" + suffix).content.decode("utf-8-sig")
     csv_row, = csv.DictReader(StringIO(data))
-    data = client.get("/api/exports/recruitment.xlsx").content
+    data = client.get("/api/exports/recruitment.xlsx" + suffix).content
     book = load_workbook(BytesIO(data), read_only=True)
     header, values = book.active.values
     xlsx_row = dict(zip(header, values, strict=True))
@@ -73,3 +75,34 @@ def test_unassessed_application_has_no_numeric_score(env):
     path, fields = _preview(client, headers)
     post(client, headers, path + "/confirm", version=fields["version"])
     assert _exported_scores(client) == ("", None, "未评估")
+
+
+def test_upgrade_marks_only_inconsistent_resume_scores_stale(env):
+    client, headers, factory = env
+    results, confirm, fields = import_two_resumes(client, headers)
+    with factory.begin() as db:
+        # 模拟旧库在乙岗用甲岗的技能评估。两份原件、任务和评分规则版本都有效。
+        a, b = [db.get(Evaluation, r["evaluation"]["evaluation_id"]) for r in results]
+        suffix = f"?job_id={b.application.job_id}"
+        b.application.extra_data = {}
+        wrong = {**b.input_snapshot, "candidate": a.input_snapshot["candidate"]}
+        wrong.pop("resume_source_id")
+        b.input_snapshot, b.total_score = wrong, a.total_score
+        assert b.total_score > 0
+        db.flush()
+        db.refresh(b)
+        updated_at = b.updated_at
+        db.connection().exec_driver_sql("DELETE FROM app_schema_versions WHERE version=14")
+        engine = db.get_bind()
+    init_db(engine)
+    init_db(engine)
+    rows = {r["evaluation_id"]: r for r in client.get("/api/candidates").json()}
+    assert rows[b.id]["evaluation_stale"] and not rows[a.id]["evaluation_stale"]
+    assert post(client, headers, confirm, **fields)["evaluation"]["is_stale"]
+    assert _exported_scores(client, suffix) == ("", None, "已过期，待重评")
+    post(client, headers, f"/api/applications/{b.application_id}/evaluate")
+    assert _exported_scores(client, suffix) == ("0.0", 0, "有效")
+    with factory() as db:
+        old = db.get(Evaluation, b.id)
+        assert old.input_snapshot == wrong and old.total_score == b.total_score and old.is_stale
+        assert old.updated_at == updated_at

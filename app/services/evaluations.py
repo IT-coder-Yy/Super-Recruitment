@@ -18,6 +18,11 @@ def _scoring_facts(snapshot: dict) -> dict:
     return {key: value for key, value in snapshot["candidate"].items() if key not in {"name", "phone", "email"}}
 
 
+def resume_input_changed(previous: dict, current: dict) -> bool:
+    return _scoring_facts(previous) != _scoring_facts(current) or any(
+        key in previous and previous[key] != current[key] for key in ("source_documents", "chat"))
+
+
 def _application_facts(application: Application):
     # 有独立简历时，不能用这份原文触发另一岗位的旧档案迁移。
     if resume := application_resume(application):
@@ -120,8 +125,7 @@ def evaluate_application_record(session: Session, application: Application, *, i
         session.refresh(application)
         latest_jd = session.scalar(select(JobVersion).where(JobVersion.job_id == application.job_id, JobVersion.is_current.is_(True)))
         latest = matching_input(application)
-        changed = _scoring_facts(latest) != _scoring_facts(snapshot) or any(
-            latest[key] != snapshot[key] for key in ("job", "chat", "source_documents"))
+        changed = resume_input_changed(snapshot, latest) or latest["job"] != snapshot["job"]
         evaluation.is_stale = changed or bool(latest_jd and latest_jd.id != snapshot["input_version"]["job_version_id"])
         attempt.status, attempt.evaluation_id = "succeeded", evaluation.id
         if import_task is not None:

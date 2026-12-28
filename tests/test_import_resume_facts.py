@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 
+from app.db import init_db
 from app.models import (Application, ApplicationSource, AuditLog, Candidate, CandidateSource, Evaluation,
                         EvaluationAttempt, ImportFile, ImportTask, ResumeParseRun)
 from app.services.evaluations import evaluate_application_record, matching_input
@@ -96,8 +97,7 @@ def test_confirmed_resume_is_used_in_detail_matching_and_evidence(env, mode, leg
             assert other["candidate"]["email"] == "new@example.test" and not other["chat"]["summary"]
 
 
-def test_edit_original_resume_share_contact_and_purge_application_snapshots(env):
-    client, headers, factory = env
+def import_two_resumes(client, headers):
     results = []
     for title in ("数据采集", "库存核对"):
         path = upload_resume(client, headers, recruitment_type="internship", job_title=title, jd_text="Python")
@@ -105,7 +105,14 @@ def test_edit_original_resume_share_contact_and_purge_application_snapshots(env)
         if results:
             preview = post(client, headers, path + "/supplement", version=preview["revision"],
                            skills="Spring Boot", experience=PROJECT)["task"]["preview"]
-        results.append(post(client, headers, path + "/confirm", version=preview["revision"], start_evaluation=True))
+        fields = dict(version=preview["revision"], start_evaluation=True)
+        results.append(post(client, headers, path + "/confirm", **fields))
+    return results, path + "/confirm", fields
+
+
+def test_edit_original_resume_share_contact_and_purge_application_snapshots(env):
+    client, headers, factory = env
+    results, _, _ = import_two_resumes(client, headers)
     with factory() as db:
         first, second = [db.get(Application, result["application_id"]) for result in results]
         assert first.candidate_id == second.candidate_id
@@ -267,3 +274,48 @@ def test_cleared_chat_is_absent_from_preview_and_scoring(env):
         assert not data["chat"]["messages"] and not data["chat"]["summary"]
         assert f"application:{app.id}:chat" not in data["evidence_catalog"]
         assert app.source.raw_chat[0]["content"] == "每周只能到岗2天"
+
+
+@pytest.mark.parametrize("edits,paired", [
+    (["SQL"], False), (["SQL"], True), (["SQL", "Rust"], True), (["SQL", ""], True),
+])
+def test_upgrade_recovers_only_edits_with_job_evidence(env, edits, paired):
+    client, headers, factory = env
+    results, _, _ = import_two_resumes(client, headers)
+    with factory.begin() as db:
+        first, second = [db.get(Application, r["application_id"]) for r in results]
+        second.extra_data = {}
+        # 旧版把技能存在共用主档。只有同次修改了沟通才另有投递级审计。
+        for revision, value in enumerate(edits, 2):
+            before = first.candidate.structured_data
+            after = {**before, "revision": revision, "manual_fields": ["skills"],
+                     "candidate": {**before["candidate"], "skills": [value] if value else []}}
+            first.candidate.structured_data = after
+            if paired:
+                second.extra_data = {"manual_chat": f"第{revision}轮面试"}
+                db.add(AuditLog(actor="HR", action="application.chat_revised", entity_type="application",
+                                entity_id=second.id, after_data={**second.extra_data, "revision": revision}))
+                db.add(AuditLog(actor="HR", action="application.parsed", entity_type="application", entity_id=first.id))
+            db.add(AuditLog(actor="HR", action="candidate.supplemented", entity_type="candidate",
+                            entity_id=first.candidate_id, before_data=before, after_data=after,
+                            details={"revision": revision}))
+        # 整秒旧库中，不能用微秒或相邻审计编号判断修改先后和归属。
+        db.flush()
+        for table in ("candidates", "applications", "candidate_sources", "audit_logs"):
+            db.connection().exec_driver_sql(f"UPDATE {table} SET created_at='2026-01-01 00:00:00'")
+        db.connection().exec_driver_sql("DELETE FROM app_schema_versions WHERE version=14")
+        engine = db.get_bind()
+    init_db(engine)
+    init_db(engine)
+    for record, expected in [(first, ["Python"]), (second, after["candidate"]["skills"] if paired else ["Spring Boot"])]:
+        page = client.get(f"/candidates/{record.candidate_id}?application_id={record.id}")
+        assert page.context["profile"]["skills"] == expected
+        with factory() as db:
+            data = matching_input(db.get(Application, record.id))
+            assert data["candidate"]["skills"] == expected
+            assert (PROJECT in str(data)) == (record is second)
+            assert ("SQL" in str(data)) == ("SQL" in expected)
+    save_form(env, second, skills="Java；SQL")
+    with factory() as db:
+        assert matching_input(db.get(Application, first.id))["candidate"]["skills"] == ["Python"]
+        assert matching_input(db.get(Application, second.id))["candidate"]["skills"] == ["Java", "SQL"]

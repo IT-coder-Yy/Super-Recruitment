@@ -233,7 +233,7 @@ def prepare_upgrade(engine: Engine) -> Path | None:
     backup = None
     with engine.connect() as connection:
         version_pending = ("app_schema_versions" not in tables or
-                           connection.scalar(text("SELECT COUNT(*) FROM app_schema_versions WHERE version BETWEEN 1 AND 13")) != 13)
+                           connection.scalar(text("SELECT COUNT(*) FROM app_schema_versions WHERE version BETWEEN 1 AND 14")) != 14)
     if (pending or version_pending or split_rounds) and engine.dialect.name == "sqlite" and engine.url.database not in (None, ":memory:"):
         backup = backup_database(engine)
     with engine.begin() as connection:
@@ -471,6 +471,31 @@ def _reopen_simulated_offers(connection) -> None:
                         "candidate_link_sha256": hashlib.sha256(token.encode()).hexdigest() if token else None}))
 
 
+def _repair_resume_scores(connection) -> None:
+    """只在升级时比对旧评估，避免列表和导出逐行读取大快照。"""
+    from sqlalchemy.orm import Session
+    from app.models import Application, AuditLog, Candidate, Evaluation
+    from app.ownership import account_scope
+    from app.services.candidates import recover_shared_resume_edits
+    from app.services.evaluations import matching_input, resume_input_changed
+
+    multiple = (select(Application.candidate_id).join(Application.source_links)
+                .group_by(Application.candidate_id).having(func.count() > 1))
+    edited = select(AuditLog.entity_id).filter_by(entity_type="candidate", action="candidate.supplemented")
+    with account_scope(None), Session(connection) as session:
+        for person in session.scalars(select(Candidate).where(Candidate.id.in_(multiple), Candidate.id.in_(edited))):
+            recover_shared_resume_edits(session, person)
+        scores = select(Evaluation).join(Evaluation.application).where(
+            Evaluation.is_stale.is_(False), Evaluation.owner_user_id.is_not_distinct_from(Application.owner_user_id),
+            or_(Application.candidate_id.in_(multiple), Application.extra_data["manual_chat"].as_string() == ""))
+        for score in session.scalars(scores.execution_options(yield_per=100)):
+            old = score.input_snapshot or {}
+            if old.get("candidate") and resume_input_changed(old, matching_input(score.application)):
+                score.is_stale = True
+                score.updated_at = Evaluation.updated_at
+        session.flush()
+
+
 def finish_upgrade(engine: Engine) -> list[dict]:
     from app.db import Base
     upgrade_account_constraints(engine)
@@ -568,6 +593,9 @@ def finish_upgrade(engine: Engine) -> list[dict]:
                     correction = correction.where(table.c.status == "open")
                 connection.execute(correction.values(owner=users.c.username, updated_at=table.c.updated_at))
             connection.execute(text("INSERT INTO app_schema_versions(version) VALUES (13)"))
+        if not connection.scalar(text("SELECT 1 FROM app_schema_versions WHERE version=14")):
+            _repair_resume_scores(connection)
+            connection.execute(text("INSERT INTO app_schema_versions(version) VALUES (14)"))
         if engine.dialect.name == "sqlite" and connection.exec_driver_sql("PRAGMA foreign_key_check").fetchone():
             raise ValueError("迁移后的外键检查未通过，请保留失败副本并从备份恢复")
     return duplicates

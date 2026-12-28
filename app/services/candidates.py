@@ -416,8 +416,10 @@ def application_sources(application: Application) -> list[CandidateSource]:
 
 
 def application_chat_input(application: Application) -> dict:
-    chat = {"summary": (application.extra_data or {}).get("manual_chat", ""),
-            "messages": [m for s in application_sources(application) for m in (s.raw_chat or [])]}
+    manual = (application.extra_data or {}).get("manual_chat")
+    # 未编辑时可读本岗原始消息，明确清空后不再将旧消息作为评估证据。
+    sources = [] if manual == "" else application_sources(application)
+    chat = {"summary": manual or "", "messages": [m for s in sources for m in (s.raw_chat or [])]}
     if chat["summary"]:
         chat["summary_source"] = "hr_manual"
     return chat

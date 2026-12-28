@@ -247,3 +247,23 @@ def test_preview_discloses_same_job_chat_used_for_attendance(env, manual):
     save_form(env, first, chat_summary="改为每周4天")
     response = client.post(f"/api/import/tasks/{task}/confirm", headers=headers, data={"version": version})
     assert response.status_code == 422 and "沟通" in response.text
+
+
+def test_cleared_chat_is_absent_from_preview_and_scoring(env):
+    client, headers, factory = env
+    with factory() as db:
+        record = application(db)
+        record.source.raw_chat = [{"role": "candidate", "content": "每周只能到岗2天"}]
+        raw = record.source.raw_resume
+        db.commit()
+    save_form(env, record, chat_summary="HR已核实：每周3天")
+    save_form(env, record, chat_summary="")
+    assert not client.get(f"/candidates/{record.candidate_id}").context["profile"]["chat_summary"]
+    task, _ = upload(client, headers, raw, record.job_id)
+    assert not client.get(f"/api/import/tasks/{task}").json().get("prior_chat")
+    with factory() as db:
+        app = db.get(Application, record.id)
+        data = matching_input(app)
+        assert not data["chat"]["messages"] and not data["chat"]["summary"]
+        assert f"application:{app.id}:chat" not in data["evidence_catalog"]
+        assert app.source.raw_chat[0]["content"] == "每周只能到岗2天"

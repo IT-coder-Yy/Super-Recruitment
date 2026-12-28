@@ -53,6 +53,21 @@ def test_stale_jd_and_rules_are_not_current_scores_in_list_or_exports(env):
     assert _exported_scores(client) == ("", None, "已过期，待重评")
 
 
+def test_repeated_confirmation_and_list_agree_on_old_scoring_rules(env):
+    client, headers, factory = env
+    path, fields = _preview(client, headers)
+    first = post(client, headers, path + "/confirm", **fields)
+    with factory.begin() as db:
+        evaluation = db.get(Evaluation, first["evaluation"]["evaluation_id"])
+        assert not evaluation.is_stale
+        evaluation.evaluation_version = "legacy"
+    replay = post(client, headers, path + "/confirm", **fields)["evaluation"]
+    row, = client.get("/api/candidates").json()
+    assert row["evaluation_id"] == replay["evaluation_id"] == first["evaluation"]["evaluation_id"]
+    assert row["evaluation_stale"] is replay["is_stale"] is True
+    assert f"规则 legacy · {replay['total_score']} 分 · 已过期" in client.get(first["candidate_url"]).text
+
+
 def test_unassessed_application_has_no_numeric_score(env):
     client, headers, _ = env
     path, fields = _preview(client, headers)

@@ -553,6 +553,11 @@ class Evaluation(AccountOwned, TimestampMixin, Base):
     application: Mapped[Application] = relationship(back_populates="evaluations")
     job_version: Mapped[JobVersion] = relationship(back_populates="evaluations")
 
+    @property
+    def needs_reevaluation(self) -> bool:
+        from app.ai.prompts import EVALUATION_VERSION
+        return self.is_stale or self.evaluation_version != EVALUATION_VERSION
+
 
 class EvaluationAttempt(AccountOwned, TimestampMixin, Base):
     __tablename__ = "evaluation_attempts"

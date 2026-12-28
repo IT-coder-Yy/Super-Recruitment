@@ -48,7 +48,7 @@ from app.services import meetings
 from app.services.privacy import (expire_purged_audits, finish_file_removals, purge_candidate, purge_orphan_import,
                                   queue_upload_removals, rejected_copies)
 from app.ai.service import AIService
-from app.ai.prompts import EVALUATION_VERSION, ScoringInputError
+from app.ai.prompts import ScoringInputError
 from app.db import SessionLocal, get_db, init_db, session_scope
 from app.migrations import expire_backups
 from app.models import (
@@ -472,7 +472,7 @@ def _summary_row(application, evaluation, attempt, interview, can_screen_manuall
         "score": evaluation.total_score if evaluation else None,
         "evaluation_id": evaluation.id if evaluation else None,
         "can_screen_manually": can_screen_manually and not running,
-        "evaluation_stale": (evaluation.is_stale or evaluation.evaluation_version != EVALUATION_VERSION) if evaluation else False,
+        "evaluation_stale": evaluation.needs_reevaluation if evaluation else False,
         "evaluation_version": evaluation.evaluation_version if evaluation else None,
         "evaluation_attempt": _attempt_summary(attempt),
         "evaluation_running": running,

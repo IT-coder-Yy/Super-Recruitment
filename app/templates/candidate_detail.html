@@ -151,7 +151,7 @@
 
         <section class="tab-panel" data-tab-panel="evaluation">
           {% for e in evaluation_history if current and e.application_id == current.id %}
-          <details class="technical-details"><summary>评估 #{{ e.id }} · {{ e.model }} · 规则 {{ e.evaluation_version }} · {{ e.total_score }} 分 · {{ '已过期' if e.is_stale else '已保存' }} · {{ e.created_at|beijing_label }}</summary><p>{{ e.reason }}</p><pre>{{ e.input_snapshot|default({'说明':'历史输入版本未记录'},true)|tojson(indent=2) }}</pre></details>
+          <details class="technical-details"><summary>评估 #{{ e.id }} · {{ e.model }} · 规则 {{ e.evaluation_version }} · {{ e.total_score }} 分 · {{ '已过期' if e.needs_reevaluation else '已保存' }} · {{ e.created_at|beijing_label }}</summary><p>{{ e.reason }}</p><pre>{{ e.input_snapshot|default({'说明':'历史输入版本未记录'},true)|tojson(indent=2) }}</pre></details>
           {% endfor %}
           {% if current and current.evaluation_running %}
           <p class="notice" role="status">已入库，正在进行 AI 评估。可稍后刷新查看结果。</p>

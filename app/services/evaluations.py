@@ -71,7 +71,7 @@ def import_evaluation_attempt(session: Session, task: ImportTask) -> EvaluationA
 
 def evaluation_summary(evaluation: Evaluation, attempt: EvaluationAttempt, provider: str) -> dict:
     return {"evaluation_id": evaluation.id, "attempt_id": attempt.id, "total_score": evaluation.total_score,
-            "reason": evaluation.reason, "provider": provider, "fallback": False, "is_stale": evaluation.is_stale}
+            "reason": evaluation.reason, "provider": provider, "fallback": False, "is_stale": evaluation.needs_reevaluation}
 
 
 def evaluate_application_record(session: Session, application: Application, *, import_task: ImportTask | None = None) -> dict:

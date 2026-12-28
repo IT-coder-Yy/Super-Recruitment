@@ -103,8 +103,14 @@ def test_replaying_an_import_skipped_during_another_evaluation_never_starts_it_l
 
 @pytest.mark.parametrize(("jd", "hint"), [
     ("", "补充 JD"),
+    ("岗位职责：\n任职要求：\n必备技能：", "补充 JD"),
+    ("岗位要求\n工作内容", "补充 JD"),
     ("每周实习 4 天", "补充 JD"),
     ("熟悉 Python，每周实习 4 天", "出勤与技术要求请用分号或换行分开"),
+    ("SQL；Python 每周实习 4 天", "出勤与技术要求请用分号或换行分开"),
+    ("SQL；Go 每周实习 4 天", "出勤与技术要求请用分号或换行分开"),
+    ("SQL；每周实习 4 天，使用 Rust", "出勤与技术要求请用分号或换行分开"),
+    ("SQL；每周出勤 4 天，Python", "出勤与技术要求请用分号或换行分开"),
     ("岗位：数据处理实习生，Python", "岗位标题与要求混写"),
 ])
 def test_invalid_jd_does_not_call_model_and_can_be_corrected(env, monkeypatch, jd, hint):
@@ -126,6 +132,17 @@ def test_invalid_jd_does_not_call_model_and_can_be_corrected(env, monkeypatch, j
     _set_jd(client, headers, job_id, "熟悉 Python；每周实习 4 天")
     monkeypatch.setattr(httpx, "post", send)
     assert post(client, headers, url)["is_stale"] is False
+
+
+def test_attendance_can_contain_commas_after_a_separate_skill(env):
+    client, headers, factory = env
+    path, fields = _preview(client, headers, "Python；每周实习 4 天，可连续实习 3 个月，与 HR 协调 ASAP 到岗")
+    result = post(client, headers, path + "/confirm", **fields)
+    assert not result["evaluation_error"]
+    with factory() as db:
+        scores = db.scalars(select(Evaluation)).one().scores
+        assert scores[0]["jd_requirement"] == "Python" and scores[0]["weight"] == 1
+        assert scores[-1]["weight"] == 0
 
 
 @pytest.mark.parametrize(("error", "hint"), [

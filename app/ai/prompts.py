@@ -44,7 +44,12 @@ def build_scoring_contract(structured_data: dict[str, Any]) -> list[dict[str, An
             raw = raw.strip(" \t-•")
             if not raw or raw == job.get("title") or re.fullmatch(r"[^，,：:；;]*(?:工程师|实习生)", raw):
                 continue
-            if re.match(r"^(?:岗位|职位|job title)[:：]", raw, re.I):
+            heading = raw.strip(" \t#*【】")
+            if heading.endswith(("：", ":")) or re.fullmatch(
+                r"(?:(?:任职|岗位|职位|工作|技能|技术)?(?:要求|职责|内容|描述|资格)|必备技能|加分项|岗位职责与要求)", heading
+            ):
+                continue
+            if re.match(r"^(?:(?:岗位|职位)(?:名称)?|job title)\s*[:：]", raw, re.I):
                 requirement = re.search(r"(?:任职要求|岗位要求|要求|职责|工作内容)\s*[:：]?", raw)
                 if not requirement:
                     if re.search(r"[，,]", raw):
@@ -56,8 +61,11 @@ def build_scoring_contract(structured_data: dict[str, Any]) -> list[dict[str, An
                 continue
             seen.add(text)
             if re.search(r"每周|出勤|到岗|入职时间|实习时间", text):
-                # shortcut: 混合条款先由HR拆分，避免技术要求被静默归为零权重。
-                if re.search(r"[，,]|开发|熟悉|掌握|编程|技术|接口|测试|项目|经验", text):
+                # 出勤和时长可以用逗号连接，技术要求不能随出勤一起变成零权重。
+                from app.services.imports import known_skills
+                if known_skills(text) or re.search(
+                    r"开发|熟悉|掌握|编程|技术|接口|测试|项目|经验|编写|算法|(?<![a-z])(?:Go|Rust|C\+\+|C#)(?![a-z])", text, re.I
+                ):
                     raise ScoringInputError("岗位要求混写，出勤与技术要求请用分号或换行分开")
                 name = "communication_intent"
             elif re.match(r"^(?:业务领域|行业|domain)[:：]", text, re.I):

@@ -848,6 +848,10 @@ def _guess_name(text: str) -> str | None:
 
 
 def _extract_known_skills(text: str) -> list[str]:
+    return known_skills("\n".join(_positive_fragments(text, for_skills=True)))
+
+
+def known_skills(text: str) -> list[str]:
     skills = [
         "Python",
         "Java",
@@ -892,8 +896,7 @@ def _extract_known_skills(text: str) -> list[str]:
         "Pandas",
         "Excel",
     ]
-    positive = "\n".join(_positive_fragments(text, for_skills=True))
-    return [skill for skill in skills if _contains_term(positive, skill)]
+    return [skill for skill in skills if _contains_term(text, skill)]
 
 
 def _contains_term(text: str, term: str) -> bool:

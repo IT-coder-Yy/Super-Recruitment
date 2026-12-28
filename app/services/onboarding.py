@@ -138,13 +138,12 @@ def _save_arrangement(session, application, registration, action, values, now):
         raise ValueError("请填写实际办理的报到地点")
     day = expected.isoformat()
     ensure_single_hire(session, application, day)
-    if day != registration.get("expected_date"):
+    registration.update(expected_date=day, location=location)
+    if day != previous:
         due = preparation_due(day, now)
         for task in session.scalars(select(OnboardingTask).where(
                 OnboardingTask.application_id == application.id, OnboardingTask.status == OnboardingStatus.OPEN)):
             task.due_at = due
-    registration.update(expected_date=day, location=location)
-    if day != previous:
         reschedule_arrival(session, application, registration, now)
 
     if action == "needs_supplement" or (missing and action != "confirm_supplement"):

@@ -4,7 +4,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import select
 
-from app.models import Application, AuditLog, Offer, utc_now
+from app.models import Application, AuditLog, Offer, OnboardingTask, utc_now
 from app.services import offers
 from app.services.periodic import recover_inflight, run_account_followups
 from tests.test_account_isolation import secure_env
@@ -139,6 +139,35 @@ def test_overdue_reminder_survives_switching_dates_but_respects_manual_completio
     post(client, headers, f"/api/follow-ups/{generic['id']}/resolve")
     assert len(change(3, 1)) == 1
     assert not change(4, 8)
+
+
+def test_upgrade_aligns_pending_deadlines_with_legacy_registration(env):
+    client, headers, factory = env
+    now = utc_now()
+    today = offers.beijing_time(now).date()
+    offer = accepted_tomorrow(env, today)
+    first = client.get("/api/onboarding").json()[0]
+    post(client, headers, f"/api/onboarding/{first['id']}/complete")
+    done = client.get("/api/onboarding?status=done").json()
+    assert run_account_followups(factory, now=now) == 1
+    reminder, = client.get("/api/follow-ups").json()
+    day = (today + timedelta(days=2)).isoformat()
+    with factory.begin() as db:
+        # 旧版延期只保存新登记，提醒仍指向原报到日，准备事项固定三天后截止。
+        db.get(Application, offer.application_id).extra_data = {
+            "onboarding": {"expected_date": day, "state": "deferred", "revision": 2}}
+        for task in db.scalars(select(OnboardingTask).where(OnboardingTask.status == "open")):
+            task.due_at = now + timedelta(days=3)
+    for _ in range(2):
+        with factory.begin() as db:
+            recover_inflight(db)
+            assert offers.offer_snapshot(db.get(Offer, offer.id)) == offers.offer_snapshot(offer)
+        assert ("预计报到", day) in card(client, "autumn")["facts"]
+        assert [t["due_at"][:10] for t in client.get("/api/onboarding?status=open").json()] == [day] * 3
+        assert client.get("/api/onboarding?status=done").json() == done
+        current, = client.get("/api/follow-ups").json()
+        assert current["id"] == reminder["id"] and current["due_at"][:10] == day
+        assert run_account_followups(factory, now=now) == 0
 
 
 @pytest.mark.parametrize("kind", ["autumn", "internship"])

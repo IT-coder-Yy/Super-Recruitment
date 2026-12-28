@@ -7,7 +7,7 @@ from sqlalchemy.orm import aliased, load_only
 from app.models import Application, ApplicationStatus, AuditLog, Candidate, EvaluationAttempt, FollowUpStatus, FollowUpTask, Notification, NotificationStatus, Offer, OfferStatus, OnboardingTask, OnboardingStatus, Interview, sqlite_timestamp, utc_now
 from app.services.followups import DEFAULT_FOLLOWUP_RULES, FollowUpRule, scan_followups
 from app.services.meetings import renew_invitations
-from app.services.onboarding import recover_supplement_tasks, reporting_day
+from app.services.onboarding import preparation_due, recover_supplement_tasks, reporting_day
 from app.services.offers import notify_internal, offer_expired, record_offer_delivery
 from app.services.workflow import get_or_create_follow_up, write_audit_log
 from app.workbench import appointment_time, latest_application_record_id, pending_feedback
@@ -156,6 +156,34 @@ def recover_inflight(session):
         record_offer_delivery(session, mail.target_id, mail, actor="系统恢复")
     session.execute(update(EvaluationAttempt).where(EvaluationAttempt.status == "running").values(status="failed", error="上次评估中断，可重新评估"))
     recover_supplement_tasks(session)
+    _recover_onboarding_deadlines(session)
+
+
+def _recover_onboarding_deadlines(session):
+    """旧版延期只改登记。校准未结事项，重启不能顺延原有的三天期限。"""
+    now = utc_now()
+    active = (select(Application, Offer).join(Application.offers)
+              .where(Application.status == ApplicationStatus.ONBOARDING, Offer.status == OfferStatus.ACCEPTED)
+              .options(load_only(Application.status, Application.extra_data), load_only(Offer.status, Offer.report_time)))
+    tasks = active.add_columns(OnboardingTask).join(Offer.onboarding_tasks).where(
+        OnboardingTask.status == OnboardingStatus.OPEN)
+    for app, offer, task in session.execute(tasks):
+        day = reporting_day((app.extra_data or {}).get("onboarding", {}), offer)
+        if day:
+            due = preparation_due(day, now)
+            if not task.due_at or _utc(task.due_at) > due:
+                task.due_at = due
+
+    reminders = active.add_columns(FollowUpTask).join(FollowUpTask, _followup_target(Application)).where(
+        FollowUpTask.target_type == "application", FollowUpTask.rule_code == "onboarding_approaching",
+        FollowUpTask.status == FollowUpStatus.OPEN)
+    for app, offer, task in session.execute(reminders):
+        day = reporting_day((app.extra_data or {}).get("onboarding", {}), offer)
+        due = _arrival_due(app, day, now)
+        if due is None:
+            task.status, task.resolved_at = FollowUpStatus.RESOLVED, now
+        elif _utc(task.due_at) != due:
+            task.due_at = due
 
 
 def run_followups(session_factory, *, now=None):

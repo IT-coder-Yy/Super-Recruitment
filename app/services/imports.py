@@ -25,8 +25,9 @@ from app.models import (
     utc_now,
 )
 from app.schemas import ApplicationCreate, CandidateCreate, CandidateSourceCreate, JobCreate
-from app.services.candidates import (ingest_candidate, matching_candidates, normalize_name, normalize_phone,
-                                     other_owner_notices, set_candidate_archived, validate_identity)
+from app.services.candidates import (application_chat_input, build_resume_snapshot, ingest_candidate, matching_candidates,
+                                     normalize_name, normalize_phone, other_owner_notices, resume_snapshot,
+                                     set_candidate_archived, validate_identity)
 from app.services.redaction import iter_contacts
 from copy import deepcopy
 from app.services.workflow import create_application, get_or_create_job_version, hash_jd_content, lock_record, write_audit_log
@@ -374,18 +375,9 @@ def confirm_import_task(
 
     if not candidate_created:
         # 身份沿用主档。本岗取本次确认的简历，旧原件和预览仍可通过来源记录追溯。
-        resume = {
-            "resume_source_id": source.id,
-            "preview_revision": version,
-            "schema_version": structured.get("schema_version", "1.0"),
-            "candidate": {k: v for k, v in candidate_data.items() if k not in {"name", "phone", "email"}},
-            "job": job_data,
-            "quality": structured.get("quality", {}),
-            "manual_fields": structured.get("manual_fields", []),
-            "confirmed": True,
-        }
+        resume = build_resume_snapshot(structured, source.id)
         profile = candidate.structured_data or {}
-        previous_resume = (application.extra_data or {}).get("confirmed_resume") or profile
+        previous_resume = resume_snapshot(application, exclude_source_id=source.id) or profile
         previous_facts = previous_resume.get("candidate") or {}
         if not application_created and any(previous_facts.get(key) != candidate_data.get(key)
                                            for key in ("skills", "project_experience")):

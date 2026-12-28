@@ -415,6 +415,14 @@ def application_sources(application: Application) -> list[CandidateSource]:
     return sources or ([application.source] if application.source else [])
 
 
+def application_chat_input(application: Application) -> dict:
+    chat = {"summary": (application.extra_data or {}).get("manual_chat", ""),
+            "messages": [m for s in application_sources(application) for m in (s.raw_chat or [])]}
+    if chat["summary"]:
+        chat["summary_source"] = "hr_manual"
+    return chat
+
+
 def candidate_for_edit(candidate: Candidate, *, sources: list[CandidateSource] | None = None) -> tuple[dict, set[str]]:
     """编辑和保存共用回填值，旧摘要只补缺失字段，不能覆盖主动清空的列表。"""
     stored = candidate.structured_data or {}
@@ -496,6 +504,13 @@ def _edit_resume_fields(facts: dict, changes: dict) -> set[str]:
     return changed
 
 
+def invalidate_evaluations(candidate: Candidate, changed: set[str], edited: Application | None = None) -> None:
+    for record in candidate.applications:
+        if record is edited or (changed & {"skills", "experience"} and not resume_snapshot(record)):
+            for evaluation in record.evaluations:
+                evaluation.is_stale = True
+
+
 def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, Any], *, version: int, application_id: int | None = None) -> set[str]:
     from app.services.workflow import write_audit_log
     from app.services.imports import build_human_summary
@@ -517,11 +532,14 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
     application = applications[0] if len(applications) == 1 else None
     if application_id is not None and application is None:
         raise ValueError("投递与候选人不匹配，请刷新后核对")
-    if application is None and {"skills", "experience", "experience_items"} & changes.keys() and any(
-        (a.extra_data or {}).get("confirmed_resume") for a in applications
-    ):
+    if len(applications) > 1 and {"skills", "experience", "experience_items"} & changes.keys():
         raise ValueError("请指定本次投递，避免修改其他岗位的简历")
-    resume = (application.extra_data or {}).get("confirmed_resume") if application else None
+    resume = resume_snapshot(application)
+    if not resume and application and any(a != application and a.source_id and not (a.extra_data or {}).get("confirmed_resume")
+                                          for a in candidate.applications):
+        # 缺少可恢复的独立快照时，也只把编辑结果保存到本次投递。
+        editable, _ = candidate_for_edit(candidate, sources=application_sources(application))
+        resume = build_resume_snapshot(editable, application.source_id)
     if resume:
         # 修改独立简历时只同步主档的身份和备注，勿用本次投递原文补写旧档案。
         structured, migrated = deepcopy(before), set()
@@ -532,15 +550,16 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
     facts = structured["candidate"]
     changed = migrated | {key for key, value in identity.items() if value != getattr(candidate, key)}
     facts.update(identity)
-    affected = set()
+    edited = None
     updated = deepcopy(resume) if resume else structured
     edits = _edit_resume_fields(updated["candidate"], changes)
     if resume and edits:
+        updated["confirmed"] = True
         updated["manual_fields"] = sorted(set(updated.get("manual_fields", [])) | edits)
-        application.extra_data = {**application.extra_data, "confirmed_resume": updated}
+        application.extra_data = {**(application.extra_data or {}), "confirmed_resume": updated}
         write_audit_log(session, actor="HR", action="application.resume_revised", entity_type="application",
                         entity_id=application.id, before_data=resume, after_data=updated, details={"revision": revision + 1})
-        affected.add(application)
+        edited = application
     else:
         changed |= edits
     if "chat_summary" in changes:
@@ -551,7 +570,7 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
             write_audit_log(session, actor="HR", action="application.chat_revised", entity_type="application", entity_id=application.id,
                             after_data={"manual_chat": changes["chat_summary"], "revision": revision + 1})
             changed.add("chat_summary")
-            affected.add(application)
+            edited = application
     if "note" in changes and changes["note"] != facts.get("note", ""):
         facts["note"] = changes["note"]
         changed.add("note")
@@ -574,11 +593,7 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
     candidate.normalized_name = normalize_name(candidate.name)
     candidate.normalized_phone = normalize_phone(candidate.phone)
     candidate.structured_data = structured
-    if changed & {"skills", "experience"}:
-        affected.update(a for a in candidate.applications if not (a.extra_data or {}).get("confirmed_resume"))
-    for application in affected:
-        for evaluation in application.evaluations:
-            evaluation.is_stale = True
+    invalidate_evaluations(candidate, changed, edited)
     write_audit_log(session, actor="HR", action="candidate.supplemented", entity_type="candidate", entity_id=candidate.id,
                     before_data=before, after_data=structured, details={"revision": revision + 1})
     session.flush()

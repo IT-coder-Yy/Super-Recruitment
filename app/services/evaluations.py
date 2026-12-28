@@ -8,7 +8,8 @@ from app.ai.client import LLMConfigurationError, LLMRequestError
 from app.ai.prompts import ScoringInputError
 from app.ai.service import AIService
 from app.models import Application, ApplicationStatus, Candidate, Evaluation, EvaluationAttempt, ImportTask, JobVersion
-from app.services.candidates import application_resume, application_sources, candidate_facts
+from app.services.candidates import (application_chat_input, application_resume, application_sources, candidate_facts,
+                                     invalidate_evaluations)
 from app.services.imports import build_rule_parse
 from app.services.workflow import create_evaluation, lock_record, transition_application, write_audit_log
 
@@ -31,10 +32,7 @@ def matching_input(application: Application) -> dict:
     structured["job"] = build_rule_parse("", job_title=application.job.title, jd_text=application.job_version.jd_raw)["job"]
     structured["job"]["raw_jd"] = application.job_version.jd_raw
     # 沟通属于投递，不能沿用候选人全局的其他岗位聊天。
-    structured["chat"] = {"summary": (application.extra_data or {}).get("manual_chat", ""),
-                          "messages": [m for s in sources for m in (s.raw_chat or [])]}
-    if structured["chat"]["summary"]:
-        structured["chat"]["summary_source"] = "hr_manual"
+    structured["chat"] = application_chat_input(application)
     # 同一岗位的历史沟通仍有效，旧版简历原文不再混入本次引用证据。
     if source_id := structured.get("resume_source_id"):
         sources = [source for source in sources if source.id == source_id]
@@ -91,12 +89,7 @@ def evaluate_application_record(session: Session, application: Application, *, i
         structured["revision"] = int(structured.get("revision", 0)) + 1
         before = application.candidate.structured_data
         application.candidate.structured_data = structured
-        if migrated & {"skills", "experience"}:
-            for record in application.candidate.applications:
-                if (record.extra_data or {}).get("confirmed_resume"):
-                    continue
-                for evaluation in record.evaluations:
-                    evaluation.is_stale = True
+        invalidate_evaluations(application.candidate, migrated)
         write_audit_log(session, actor="system", action="candidate.legacy_supplement_migrated", entity_type="candidate",
                         entity_id=application.candidate_id, before_data=before, after_data=structured,
                         details={"fields": sorted(migrated)})

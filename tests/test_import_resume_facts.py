@@ -19,8 +19,9 @@ from tests.test_legacy_candidate_regressions import legacy_record
 PROJECT = "本人用 Spring Boot 独立实现库存对账模块，每日核对商品差异。"
 
 
-@pytest.mark.parametrize("mode", ["first", "another_job", "same_job"])
-def test_confirmed_resume_is_used_in_detail_matching_and_evidence(env, mode):
+@pytest.mark.parametrize("mode,legacy", [("first", False), ("another_job", False), ("same_job", False),
+                                         ("another_job", True), ("same_job", True)])
+def test_confirmed_resume_is_used_in_detail_matching_and_evidence(env, mode, legacy):
     client, headers, factory = env
     identity = "姓名：程果\n手机号：13900009991\n邮箱：fruit@example.test"
     with factory.begin() as db:
@@ -41,6 +42,11 @@ def test_confirmed_resume_is_used_in_detail_matching_and_evidence(env, mode):
                    experience=f"维护仓储表单\n{PROJECT}")["task"]["preview"]
     result = post(client, headers, path + "/confirm", version=preview["revision"], start_evaluation=True)
     aid, cid = result["application_id"], result["candidate_id"]
+    if legacy:
+        # 旧库仍有已确认任务和来源关联，投递上还没有单独的简历快照。
+        with factory.begin() as db:
+            record = db.get(Application, aid)
+            record.extra_data = {k: v for k, v in record.extra_data.items() if k != "confirmed_resume"}
     page = client.get(result["candidate_url"])
     assert PROJECT in page.text and page.context["profile"]["skills"] == ["Java", "Spring Boot"]
     assert PROJECT in [item["description"] for item in page.context["profile"]["projects"]]
@@ -161,6 +167,35 @@ def test_new_resume_cannot_migrate_legacy_facts_from_another_job(env):
     with factory() as db:
         profile = matching_input(db.get(Application, old.id))
         assert "仅用于库存岗" not in str(profile) and profile["candidate"]["skills"] == ["Rust"]
+
+
+@pytest.mark.parametrize("edit_first", [True, False])
+def test_edit_legacy_application_without_preview_keeps_other_job(env, edit_first):
+    client, headers, factory = env
+    # 两份原件的前 500 字完全相同，摘要不能代替来源关联。
+    shared = "姓名：程果\n手机号：13900009991\n邮箱：fruit@example.test\n" + "相同的教育背景。" * 70
+    with factory.begin() as db:
+        job, _, _ = get_or_create_job_version(db, {
+            "platform": "test", "source_job_id": "first", "title": "数据处理", "jd_raw": "Python",
+        })
+    task, version = upload(client, headers, shared + "\n技能：Python", job.id)
+    original = post(client, headers, f"/api/import/tasks/{task}/confirm", version=version, start_evaluation=True)
+    with factory() as db:
+        first = db.get(Application, original["application_id"])
+    task, version = upload(client, headers, shared + "\n技能：Java")
+    result = post(client, headers, f"/api/import/tasks/{task}/confirm", version=version)
+    with factory.begin() as db:
+        other = db.get(Application, result["application_id"])
+        other.extra_data = None
+        db.get(ImportTask, task).preview_json = None
+    save_form(env, first if edit_first else other, skills="SQL", experience=PROJECT)
+    with factory() as db:
+        previous = db.get(Evaluation, original["evaluation"]["evaluation_id"])
+        assert previous.is_stale == edit_first
+        a, b = [matching_input(db.get(Application, record.id))["candidate"] for record in (first, other)]
+        assert a["skills"] == (["SQL"] if edit_first else ["Python"])
+        assert b["skills"] == (["Java"] if edit_first else ["SQL"])
+        assert PROJECT not in str(b if edit_first else a)
 
 
 def test_legacy_same_job_keeps_manual_clear_after_last_import(env):

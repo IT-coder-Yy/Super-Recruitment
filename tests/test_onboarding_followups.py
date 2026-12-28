@@ -244,3 +244,26 @@ def test_restart_restores_a_single_legacy_supplement_task(env):
             recover_inflight(db)
     supplement, = client.get("/api/onboarding?q=补充入职材料").json()
     assert supplement["status"] == "open"
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_first_supplement_may_keep_but_not_backdate_reporting_day(env, monkeypatch, registered):
+    client, headers, factory = env
+    now = utc_now()
+    today = offers.beijing_time(now).date()
+    offer = accepted_tomorrow(env, today)
+    path = f"/api/applications/{offer.application_id}/onboarding"
+    day = (today + timedelta(days=2)).isoformat() if registered else offer.report_time
+    if registered:
+        post(client, headers, path, action="update", version=0, expected_date=day, location="一楼")
+    monkeypatch.setattr("app.services.onboarding.utc_now", lambda: now + timedelta(days=3))
+    data = dict(action="needs_supplement", version=int(registered), location="三楼", note="补证明")
+    for invalid in (dict(data, expected_date=today.isoformat()), dict(data, action="defer", expected_date=day)):
+        assert client.post(path, headers=headers, data=invalid).status_code == 409
+    post(client, headers, path, **data, expected_date=day)
+    extra, = client.get("/api/onboarding?q=补充入职材料").json()
+    assert extra["status"] == "open" and extra["due_at"][:10] == day
+    with factory() as db:
+        info = db.get(Application, offer.application_id).extra_data["onboarding"]
+        assert info["expected_date"] == day and info["location"] == "三楼"
+        assert offers.offer_snapshot(db.get(Offer, offer.id)) == offers.offer_snapshot(offer)

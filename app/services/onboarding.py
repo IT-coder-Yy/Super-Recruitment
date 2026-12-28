@@ -128,15 +128,16 @@ def _save_arrangement(session, application, registration, action, values, now):
     previous = reporting_day(registration, offer)
     expected = values.get("expected_date", previous)
     expected = date.fromisoformat(expected) if expected else None
+    day = expected.isoformat() if expected else None
     # 补件跨天时仍可核实原安排；改期不能填过去的日期。
-    keep_day = missing and action != "defer" and expected and expected.isoformat() == previous
+    supplement = missing or action == "needs_supplement"
+    keep_day = supplement and action != "defer" and day == previous
     if not expected or (expected < now.astimezone(ZoneInfo(DEFAULT_TIMEZONE)).date() and not keep_day):
         raise ValueError("请填写今天或未来的预计到岗日期")
     default_location = registration.get("location") or (offer.report_location if offer else "")
     location = (values.get("location", default_location) or "").strip()
     if not location:
         raise ValueError("请填写实际办理的报到地点")
-    day = expected.isoformat()
     ensure_single_hire(session, application, day)
     registration.update(expected_date=day, location=location)
     if day != previous:
@@ -146,7 +147,7 @@ def _save_arrangement(session, application, registration, action, values, now):
             task.due_at = due
         reschedule_arrival(session, application, registration, now)
 
-    if action == "needs_supplement" or (missing and action != "confirm_supplement"):
+    if supplement and action != "confirm_supplement":
         registration["state"] = "needs_supplement"
         if not registration.get("supplement_task_id"):
             if not offer:

@@ -115,6 +115,32 @@ def test_daily_scans_replace_previous_reminder_instead_of_stacking_generic_follo
         assert reminder["due_at"][:10] == day
 
 
+def test_overdue_reminder_survives_switching_dates_but_respects_manual_completion(env):
+    client, headers, factory = env
+    now = utc_now()
+    today = offers.beijing_time(now).date()
+    offer = accepted_tomorrow(env, today)
+    with factory.begin() as db:
+        db.get(Application, offer.application_id).status_changed_at = now - timedelta(days=2, hours=1)
+    path = f"/api/applications/{offer.application_id}/onboarding"
+
+    def change(version, days):
+        post(client, headers, path, version=version, action="update", note="本人确认",
+             expected_date=(today + timedelta(days=days)).isoformat(), location="前台")
+        run_account_followups(factory, now=now)
+        assert run_account_followups(factory, now=now) == 0
+        return [r for r in client.get("/api/follow-ups").json() if r["status"] == "open"]
+
+    generic, = change(0, 8)
+    assert generic["reason"] == "入职办理待跟进"
+    arrival, = change(1, 1)
+    assert arrival["due_at"][:10] == offer.report_time
+    assert change(2, 8) == [generic]
+    post(client, headers, f"/api/follow-ups/{generic['id']}/resolve")
+    assert len(change(3, 1)) == 1
+    assert not change(4, 8)
+
+
 @pytest.mark.parametrize("kind", ["autumn", "internship"])
 def test_current_candidate_name_finds_all_tasks_without_rewriting_offer(secure_env, kind):
     client, other, headers, _, factory, _ = secure_env

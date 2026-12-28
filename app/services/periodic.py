@@ -217,7 +217,8 @@ def _scan_applications(session, now, started_at):
             if entry["rule_code"] == "onboarding_approaching" and entry["target_id"] in date_revisions:
                 entry["window_key"] += f"@{date_revisions[entry['target_id']]}"
             entry["window_key"] += "/" + sources[entry["target_id"]][0].isoformat()
-        existing = _reconcile_followups(session, desired, after_id, last_id, now=now, started_at=started_at)
+        existing = _reconcile_followups(session, desired, after_id, last_id, now=now, started_at=started_at,
+                                        approaching=approaching)
         session.commit()
         for entry in desired:
             if (entry["target_id"], entry["rule_code"]) in existing:
@@ -246,7 +247,7 @@ def _scan_applications(session, now, started_at):
         after_id = last_id
 
 
-def _reconcile_followups(session, desired, after_id, last_id, *, now, started_at):
+def _reconcile_followups(session, desired, after_id, last_id, *, now, started_at, approaching):
     """关闭失效提醒，返回本期已经提醒过的投递和规则，手工完成的也不重发。"""
     active = {(d["target_id"], d["rule_code"]): d["window_key"] for d in desired}
     codes = {r.code for r in RULES}
@@ -258,27 +259,37 @@ def _reconcile_followups(session, desired, after_id, last_id, *, now, started_at
         relevant |= FollowUpTask.window_key.between(min(active.values()).partition("/")[0], max(active.values()))
     # 外连接保留失效提醒。若编号已被另一份投递复用，旧提醒匹配不到当前投递。
     tasks = (select(FollowUpTask.id, Application.id.label("application_id"), FollowUpTask.rule_code,
-                    FollowUpTask.window_key, FollowUpTask.status)
+                    FollowUpTask.window_key, FollowUpTask.status, FollowUpTask.resolved_at)
              .outerjoin(Application, _followup_target(Application, keep_unknown=True))
              .where(FollowUpTask.target_type == "application", FollowUpTask.target_id > after_id, relevant))
     if last_id is not None:
         tasks = tasks.where(FollowUpTask.target_id <= last_id)
     for group in session.execute(tasks.execution_options(yield_per=BATCH_SIZE)).partitions():
-        closing = []
+        closing, resuming = [], []
         for task in group:
             key = (task.application_id, task.rule_code)
             window = active.get(key)
             if window and task.window_key in (window, window.partition("/")[0]):
                 existing.add(key)
+                if (task.rule_code == "onboarding_pending" and task.status == FollowUpStatus.RESOLVED
+                        and task.resolved_at is None):
+                    resuming.append(task.id)
             elif (task.status == FollowUpStatus.OPEN and task.rule_code in codes
                   and (window is None or task.rule_code in REVIEW_RULES
                        or task.rule_code in {"onboarding_approaching", "onboarding_pending"})):
                 closing.append(task.id)
+        if resuming:
+            session.execute(update(FollowUpTask).where(
+                FollowUpTask.id.in_(resuming), FollowUpTask.status == FollowUpStatus.RESOLVED,
+                FollowUpTask.resolved_at.is_(None), FollowUpTask.updated_at <= started_at
+            ).values(status=FollowUpStatus.OPEN))
         if closing:
             # 旧库归档后仍有未办提醒。与直接归档一样只暂停，不写完成时间。
             archived = select(Application.id).join(Application.candidate).where(
                 Candidate.archived, Application.status.in_(REVIEW_STATUSES))
             paused = FollowUpTask.rule_code.in_(REVIEW_RULES) & FollowUpTask.target_id.in_(archived)
+            # 临近提醒仅暂停通用催办，同一窗口内恢复原待办，不重复通知。
+            paused |= (FollowUpTask.rule_code == "onboarding_pending") & FollowUpTask.target_id.in_(approaching)
             # 只关闭扫描开始后未变动的任务，避免覆盖刚恢复的提醒或人工处理结果。
             close = update(FollowUpTask).where(FollowUpTask.id.in_(closing),
                 FollowUpTask.status == FollowUpStatus.OPEN, FollowUpTask.updated_at <= started_at

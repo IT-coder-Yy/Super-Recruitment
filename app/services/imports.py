@@ -34,7 +34,7 @@ from app.services.workflow import create_application, get_or_create_job_version,
 
 
 SUPPORTED_EXTENSIONS = {"txt", "md", "pdf", "docx"}
-PARSER_VERSION = "local-rule-2.3"
+PARSER_VERSION = "local-rule-2.4"
 
 
 @dataclass(frozen=True)
@@ -901,10 +901,24 @@ def _contains_term(text: str, term: str) -> bool:
 
 
 _NON_PERSONAL_OR_NEGATIVE = re.compile(
-    r"未|没有|不(?:会|熟|了解|掌握|具备|使用|懂|涉及)|无(?!障碍)|队友|他人|同事|非本人|计划|希望|打算"
+    r"未|没(?:有|学|用|接触)|不(?:会|熟|了解|掌握|具备|使用|懂|涉及)|无(?!障碍)|队友|他人|同事|非本人|计划|希望|打算"
     r"|\b(?:not|no|never|without|teammate)\b", re.IGNORECASE,
 )
-_POSITIVE_SKILL = re.compile(r"(?:本人|我|只会|会|熟悉|熟练|已?掌握|精通|擅长|使用|用|负责|独立|了解|具备|可以|能|常用)")
+_POSITIVE_SKILL = re.compile(
+    r"(?:^|[:：])\s*(?:本人|我)?(?:只会|会|熟悉|熟练|已?掌握|精通|擅长|使用|用|负责|独立|了解|具备|可以|能|常用)"
+    r"|(?:已(?:经)?掌握|已学会|熟练(?:使用)?|熟悉|精通|擅长)了?$"
+)
+
+
+def _skill_fragments(clause: str):
+    for group in re.split(r"[，,]", clause):
+        # “Java、Redis 都已掌握”共用谓语，“不会 Python、Java 已掌握”要分开。
+        parts = [part.strip() for part in group.split("、")]
+        if (any(_NON_PERSONAL_OR_NEGATIVE.match(p) or _POSITIVE_SKILL.match(p) for p in parts[1:])
+                or (_NON_PERSONAL_OR_NEGATIVE.search(group) and _POSITIVE_SKILL.search(group))):
+            yield from parts
+        else:
+            yield group
 
 
 def _positive_fragments(text: str, *, for_skills: bool = False) -> list[str]:
@@ -930,17 +944,24 @@ def _positive_fragments(text: str, *, for_skills: bool = False) -> list[str]:
         # 逗号、顿号可连接同一个否定列表。转折、新句或明确的肯定陈述才结束否定。
         for index, clause in enumerate(re.split(r"[；;。!?！？]|但是?|然而|\bbut\b", line, flags=re.IGNORECASE)):
             denied = negative_list and index == 0
-            for fragment in re.split(r"[，,、]" if for_skills else r"[，,]", clause):
+            list_start = len(result)
+            for fragment in _skill_fragments(clause) if for_skills else re.split(r"[，,]", clause):
                 fragment = fragment.strip()
                 if not fragment:
                     continue
                 if _NON_PERSONAL_OR_NEGATIVE.search(fragment):
+                    # “Python、Java 都不会”否定整个枚举，保留前面独立的肯定陈述。
+                    if for_skills and re.search(r"[都均皆全]\s*(?:不|未|没|无)", fragment):
+                        del result[list_start:]
                     denied = for_skills
                     continue
-                if denied and not _POSITIVE_SKILL.match(fragment):
+                affirmed = for_skills and _POSITIVE_SKILL.search(fragment)
+                if denied and not affirmed:
                     continue
                 denied = False
                 result.append(fragment)
+                if affirmed:
+                    list_start = len(result)
         # 只有明确引出的清单或尚未列完的枚举才跨行延续。
         negative_list = denied and (negative_list or bool(re.search(r"以下|下列|[，,、:：]\s*$", line)))
     return result

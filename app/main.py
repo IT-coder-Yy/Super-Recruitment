@@ -1069,6 +1069,12 @@ def candidate_detail(
     profile = _candidate_profile(candidate, selected)
     if selected:
         profile["chat_summary"] = application_chat(selected)
+        pending = ((selected.extra_data or {}).get("confirmed_resume") or {}).get("unassigned_edits")
+        if pending:
+            edits = session.scalars(select(AuditLog).filter_by(entity_type="candidate", entity_id=candidate.id,
+                action="candidate.supplemented").where(AuditLog.id.in_(pending.values()), AuditLog.purged_at.is_(None)))
+            profile["unassigned"] = {k: v for e in edits for k, v in (e.after_data or {}).get("candidate", {}).items()
+                                     if pending.get(k) == e.id}
     audits = session.scalars(
         select(AuditLog)
         .where(

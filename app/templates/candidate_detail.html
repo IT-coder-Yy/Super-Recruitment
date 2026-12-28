@@ -28,6 +28,13 @@
       {% if rows %}<nav class="application-switcher" aria-label="选择投递岗位">{% for row in rows %}<a class="{% if current and current.id == row.id %}is-active{% endif %}" href="/candidates/{{ candidate.id }}?application_id={{ row.id }}" {% if current and current.id == row.id %}aria-current="true"{% endif %}><strong>{{ row.job_title }}</strong><span>{{ row.recruitment_type_label }} · {{ row.status_label }}</span></a>{% endfor %}</nav>{% endif %}
     </section>
 
+    {% if profile.unassigned %}
+    <div class="notice notice-warning"><span>
+      旧版人工修改未记录所属岗位，不会自动用于本岗新评估。请核对后，在“补充资料”中填写本岗适用的内容。
+      {% if 'skills' in profile.unassigned %}<br>旧档技能　{{ profile.unassigned.skills|join('、') or '已清空' }}{% endif %}
+      {% if 'project_experience' in profile.unassigned %}<br>旧档经历　{{ profile.unassigned.project_experience|map(attribute='description')|join('；') or '已清空' }}{% endif %}
+    </span></div>
+    {% endif %}
     <details class="work-surface workflow-disclosure">
       <summary><span><strong>补充资料</strong><small>{% if profile.missing_fields %}{{ profile.missing_fields|length }} 项信息待补充{% else %}修正联系方式、技能与沟通记录{% endif %}</small></span><span class="muted">编辑</span></summary>
       <div class="surface-body">

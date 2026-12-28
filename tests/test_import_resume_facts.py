@@ -310,12 +310,16 @@ def test_upgrade_recovers_only_edits_with_job_evidence(env, edits, paired):
     for record, expected in [(first, ["Python"]), (second, after["candidate"]["skills"] if paired else ["Spring Boot"])]:
         page = client.get(f"/candidates/{record.candidate_id}?application_id={record.id}")
         assert page.context["profile"]["skills"] == expected
+        assert ("未记录所属岗位" in page.text) == (not paired)
+        if not paired:
+            assert page.context["profile"]["unassigned"] == {"skills": ["SQL"]}
         with factory() as db:
             data = matching_input(db.get(Application, record.id))
             assert data["candidate"]["skills"] == expected
             assert (PROJECT in str(data)) == (record is second)
             assert ("SQL" in str(data)) == ("SQL" in expected)
     save_form(env, second, skills="Java；SQL")
+    assert "未记录所属岗位" not in client.get(results[1]["candidate_url"]).text
     with factory() as db:
         assert matching_input(db.get(Application, first.id))["candidate"]["skills"] == ["Python"]
         assert matching_input(db.get(Application, second.id))["candidate"]["skills"] == ["Java", "SQL"]

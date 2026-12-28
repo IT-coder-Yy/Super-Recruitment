@@ -292,12 +292,16 @@ def _weekly_days(text: str) -> tuple[int | None, str]:
     return next(iter(found.items())) if len(found) == 1 else (None, "")
 
 
-def _eligibility_checks(structured_data: dict[str, Any]) -> dict[str, Any]:
-    candidate, chat, job = (structured_data.get(key) or {} for key in ("candidate", "chat", "job"))
-    chat_text = _text(chat.get("summary")) or "\n".join(
+def eligibility_chat_text(chat: dict) -> str:
+    return _text(chat.get("summary")) or "\n".join(
         _text(message.get("content")) for message in chat.get("messages") or []
         if isinstance(message, Mapping) and message.get("role") == "candidate"
     ) or "\n".join(_flatten_strings({key: chat.get(key) for key in ("intent", "availability")}))
+
+
+def _eligibility_checks(structured_data: dict[str, Any]) -> dict[str, Any]:
+    candidate, chat, job = (structured_data.get(key) or {} for key in ("candidate", "chat", "job"))
+    chat_text = eligibility_chat_text(chat)
     source = "本投递沟通" if chat_text.strip() else "简历自述"
     hr_verified = chat.get("summary_source") == "hr_manual" and bool(re.match(r"\s*HR已(?:确认|核实)[:：]", _text(chat.get("summary"))))
     available_text = chat_text if chat_text.strip() else "\n".join(

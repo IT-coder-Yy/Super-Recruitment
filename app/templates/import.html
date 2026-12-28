@@ -278,6 +278,7 @@ document.addEventListener("DOMContentLoaded", () => {
         </div>
         ${duplicate.email_conflict ? `<a href="/candidates/${encodeURIComponent(duplicate.candidate_id)}" target="_blank" rel="noopener">核对原档案邮箱</a>` : ""}
         ${task.status === "needs_review" && duplicate.candidate_id ? '<p class="notice">姓名和联系方式沿用原档案。此次评估使用本次简历原文与上方核对的资料。同岗再次导入将更新当前简历，旧简历和历史评估仍可查阅。</p>' : ""}
+        ${task.prior_chat ? `<div class="notice notice-warning"><div class="stack-sm"><strong>核对出勤和到岗时间时，优先采用以下同岗沟通记录</strong><pre>${escapeHtml(task.prior_chat)}</pre></div></div>` : ""}
         ${task.status === "needs_review" && duplicate.archived ? '<p class="notice notice-warning">该档案已归档，新投递也会被隐藏。确认恢复后，新旧投递都将回到默认列表和工作台，历史记录保留。取消则保留归档和本次预览。</p>' : ""}
         ${missing.length ? `<div class="notice notice-warning"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#alert"/></svg>缺失字段：${missing.map(escapeHtml).join("；")}</div>` : ""}
         ${warnings.length ? `<div class="notice"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#info"/></svg>${warnings.map(escapeHtml).join("；")}</div>` : ""}
@@ -401,6 +402,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const changes = edits();
         if (changes.length) {
           const previousMatch = activeTask.duplicate;
+          const previousChat = activeTask.prior_chat;
           const fields = new FormData();
           for (const field of changes) fields.set(field.name, field.value);
           fields.set("version", activeTask.preview.revision);
@@ -411,8 +413,9 @@ document.addEventListener("DOMContentLoaded", () => {
           if (!saved.ok) throw new Error(result.detail || "补充失败");
           renderPreview(result.task);
           const match = result.task.duplicate;
-          if (previousMatch?.candidate_id !== match?.candidate_id || previousMatch?.archived !== match?.archived || (!previousMatch?.email_conflict && match?.email_conflict)) {
-            window.AdminUI.showToast("查重结果已变化", "请核对候选人、归档状态和邮箱后再次确认入库。", "info");
+          if (previousMatch?.candidate_id !== match?.candidate_id || previousMatch?.archived !== match?.archived ||
+              (!previousMatch?.email_conflict && match?.email_conflict) || previousChat !== result.task.prior_chat) {
+            window.AdminUI.showToast("查重结果已变化", "请核对候选人、归档状态、邮箱和同岗沟通后再次确认入库。", "info");
             return;
           }
         }

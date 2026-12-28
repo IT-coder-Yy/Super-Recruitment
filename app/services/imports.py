@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session, defer, selectinload
+from sqlalchemy.orm import Session, defer, object_session, selectinload
 
 from app.backup_paths import usable_path
 from app.config import ROOT_DIR, UPLOAD_DIR, get_setting
@@ -246,7 +246,7 @@ def parse_import_task(session: Session, task_id: int) -> ImportTask:
     structured["human_summary"] = build_human_summary(structured, raw_text=raw_text)
 
     task.preview_json = structured
-    task.duplicate_json = _duplicate_preview(session, structured["candidate"])
+    task.duplicate_json = _duplicate_preview(session, task, structured["candidate"])
     task.summary_json = {
         **metadata,
         "human_summary": structured.get("human_summary", {}),
@@ -283,11 +283,13 @@ def confirm_import_task(
     candidate_data = structured.get("candidate") or {}
     validate_identity(candidate_data)
     previous = task.duplicate_json or {}
-    current = _duplicate_preview(session, candidate_data)
+    current = _duplicate_preview(session, task, candidate_data)
     if current["status"] == "ambiguous":
         raise ValueError(current["label"])
     if _match_changed(previous, current):
         raise ValueError("查重结果已变化，请重新解析并核对候选人、归档状态和邮箱。已保存的人工补充会保留")
+    if previous.get("chat_hash") != current.get("chat_hash"):
+        raise ValueError("同岗沟通记录已变化，请重新解析并核对后确认")
     if current.get("archived") and not restore_archived:
         raise ValueError("候选人已归档，请确认恢复档案后再入库，或取消本次导入")
     task.duplicate_json = current
@@ -428,7 +430,7 @@ def supplement_import_task(session: Session, task_id: int, changes: dict[str, An
     updated.setdefault("quality", {})["missing_fields"] = missing
     updated["human_summary"] = build_human_summary(updated)
     task.preview_json = updated
-    task.duplicate_json = _duplicate_preview(session, updated["candidate"])
+    task.duplicate_json = _duplicate_preview(session, task, updated["candidate"])
     task.summary_json = {**(task.summary_json or {}), "missing_fields": missing, "human_summary": updated["human_summary"]}
     write_audit_log(session, actor="HR", action="import_task.supplemented", entity_type="import_task", entity_id=task.id,
                     before_data=before, after_data=updated)
@@ -520,6 +522,9 @@ def serialize_import_task(
         "confirmed_application_id": task.confirmed_application_id,
     }
     if include_detail:
+        if task.status == ImportTaskStatus.NEEDS_REVIEW and not row["duplicate_changed"]:
+            row["prior_chat"] = _prior_chat(object_session(task), task, duplicate)
+            row["duplicate_changed"] = (task.duplicate_json or {}).get("chat_hash") != _chat_hash(row["prior_chat"])
         row.update(
             {
                 "preview": task.preview_json,
@@ -714,8 +719,27 @@ def _record_parse_run(
     session.flush()
 
 
-def _duplicate_preview(session: Session, fields: dict) -> dict[str, Any]:
-    return _duplicate_previews(session, [fields])[0]
+def _prior_chat(session: Session, task: ImportTask, duplicate: dict) -> str:
+    from app.ai.service import eligibility_chat_text
+
+    if duplicate.get("candidate_id") and (job_id := _import_job_id(session, task.summary_json or {})):
+        application = session.scalar(select(Application).filter_by(
+            candidate_id=duplicate["candidate_id"], job_id=job_id).order_by(Application.id))
+        if application:
+            return eligibility_chat_text(application_chat_input(application))
+    return ""
+
+
+def _chat_hash(text: str) -> str | None:
+    return hashlib.sha256(text.encode()).hexdigest() if text else None
+
+
+def _duplicate_preview(session: Session, task: ImportTask, fields: dict) -> dict[str, Any]:
+    duplicate = _duplicate_previews(session, [fields])[0]
+    # 查重快照只保存核对凭据，不把已有沟通原文复制到另一份导入任务。
+    if chat := _prior_chat(session, task, duplicate):
+        duplicate["chat_hash"] = _chat_hash(chat)
+    return duplicate
 
 
 def _duplicate_previews(session, fields):

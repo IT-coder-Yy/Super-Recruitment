@@ -4,7 +4,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import select
 
-from app.models import Application, AuditLog, Offer, OnboardingTask, utc_now
+from app.models import Application, AuditLog, FollowUpStatus, FollowUpTask, Offer, OnboardingTask, utc_now
 from app.services import offers
 from app.services.periodic import recover_inflight, run_account_followups
 from tests.test_account_isolation import secure_env
@@ -135,10 +135,53 @@ def test_overdue_reminder_survives_switching_dates_but_respects_manual_completio
     assert generic["reason"] == "入职办理待跟进"
     arrival, = change(1, 1)
     assert arrival["due_at"][:10] == offer.report_time
+    with factory.begin() as db:
+        db.get(Application, offer.application_id).owner = "接手人"
     assert change(2, 8) == [generic]
+    with factory() as db:
+        assert db.get(FollowUpTask, generic["id"]).owner == "接手人"
     post(client, headers, f"/api/follow-ups/{generic['id']}/resolve")
     assert len(change(3, 1)) == 1
     assert not change(4, 8)
+
+
+@pytest.mark.parametrize("overdue,short_key", [(False, False), (False, True), (True, False)])
+@pytest.mark.parametrize("manual", [False, True])
+def test_upgrade_restores_only_automatically_closed_onboarding_reminders(env, overdue, short_key, manual):
+    client, headers, factory = env
+    now = utc_now()
+    today = offers.beijing_time(now).date()
+    offer = accepted_tomorrow(env, today)
+    day = (today + timedelta(days=8 if overdue else 2)).isoformat()
+    if overdue:
+        with factory.begin() as db:
+            app = db.get(Application, offer.application_id)
+            app.status_changed_at = now - timedelta(days=2, hours=1)
+            app.extra_data = {"onboarding": {"expected_date": day}}
+    assert run_account_followups(factory, now=now) == 1
+    first, = client.get("/api/follow-ups").json()
+    if manual:
+        post(client, headers, f"/api/follow-ups/{first['id']}/resolve")
+    with factory.begin() as db:
+        # 旧版移出提醒范围和人工办结均写完成时间。当天改回时，原记录挡住了新提醒。
+        app = db.get(Application, offer.application_id)
+        app.extra_data = {"onboarding": {"expected_date": day, "revision": 3}}
+        app.owner = "接手人"
+        task = db.get(FollowUpTask, first["id"])
+        if short_key:
+            task.window_key = task.window_key.partition("/")[0]
+        if not manual:
+            task.status, task.resolved_at = FollowUpStatus.RESOLVED, now
+    for _ in range(2):
+        with factory.begin() as db:
+            recover_inflight(db)
+        current, = client.get("/api/follow-ups").json()
+        assert current["id"] == first["id"] and current["status"] == ("resolved" if manual else "open")
+        assert current["due_at"][:10] == (first["due_at"][:10] if manual or overdue else day)
+        if not manual:
+            with factory() as db:
+                assert db.get(FollowUpTask, first["id"]).owner == "接手人"
+        assert run_account_followups(factory, now=now) == 0
 
 
 def test_upgrade_aligns_pending_deadlines_with_legacy_registration(env):
@@ -154,8 +197,11 @@ def test_upgrade_aligns_pending_deadlines_with_legacy_registration(env):
     day = (today + timedelta(days=2)).isoformat()
     with factory.begin() as db:
         # 旧版延期只保存新登记，提醒仍指向原报到日，准备事项固定三天后截止。
-        db.get(Application, offer.application_id).extra_data = {
-            "onboarding": {"expected_date": day, "state": "deferred", "revision": 2}}
+        app = db.get(Application, offer.application_id)
+        app.extra_data = {"onboarding": {"expected_date": day, "state": "deferred", "revision": 2}}
+        app.status_changed_at = now - timedelta(days=2, hours=1)
+        db.add(FollowUpTask(target_type="application", target_id=app.id, rule_code="onboarding_pending",
+                            window_key="legacy", due_at=now - timedelta(hours=1)))
         for task in db.scalars(select(OnboardingTask).where(OnboardingTask.status == "open")):
             task.due_at = now + timedelta(days=3)
     for _ in range(2):
@@ -165,7 +211,7 @@ def test_upgrade_aligns_pending_deadlines_with_legacy_registration(env):
         assert ("预计报到", day) in card(client, "autumn")["facts"]
         assert [t["due_at"][:10] for t in client.get("/api/onboarding?status=open").json()] == [day] * 3
         assert client.get("/api/onboarding?status=done").json() == done
-        current, = client.get("/api/follow-ups").json()
+        current, = [r for r in client.get("/api/follow-ups").json() if r["status"] == "open"]
         assert current["id"] == reminder["id"] and current["due_at"][:10] == day
         assert run_account_followups(factory, now=now) == 0
 

@@ -164,7 +164,9 @@ def _recover_onboarding_deadlines(session):
     now = utc_now()
     active = (select(Application, Offer).join(Application.offers)
               .where(Application.status == ApplicationStatus.ONBOARDING, Offer.status == OfferStatus.ACCEPTED)
-              .options(load_only(Application.status, Application.extra_data), load_only(Offer.status, Offer.report_time)))
+              .options(load_only(Application.status, Application.owner, Application.extra_data,
+                                 Application.created_at, Application.status_changed_at),
+                       load_only(Offer.status, Offer.report_time)))
     tasks = active.add_columns(OnboardingTask).join(Offer.onboarding_tasks).where(
         OnboardingTask.status == OnboardingStatus.OPEN)
     for app, offer, task in session.execute(tasks):
@@ -174,16 +176,47 @@ def _recover_onboarding_deadlines(session):
             if not task.due_at or _utc(task.due_at) > due:
                 task.due_at = due
 
+    # 旧版自动关闭和人工办结都有完成时间，只有后者记办结审计。两种提醒均按天去重。
+    events = select(AuditLog.id).where(
+        AuditLog.owner_user_id == FollowUpTask.owner_user_id, AuditLog.entity_type == "follow_up_task",
+        AuditLog.entity_id == FollowUpTask.id,
+        sqlite_timestamp(AuditLog.created_at) >= sqlite_timestamp(FollowUpTask.created_at))
+    auto_closed = ((FollowUpTask.status == FollowUpStatus.RESOLVED)
+                   & (FollowUpTask.window_key >= (now - timedelta(days=1)).isoformat())
+                   & events.where(AuditLog.action == "follow_up.created").exists()
+                   & ~events.where(AuditLog.action == "follow_up.resolved").exists())
     reminders = active.add_columns(FollowUpTask).join(FollowUpTask, _followup_target(Application)).where(
-        FollowUpTask.target_type == "application", FollowUpTask.rule_code == "onboarding_approaching",
-        FollowUpTask.status == FollowUpStatus.OPEN)
+        FollowUpTask.target_type == "application",
+        FollowUpTask.rule_code.in_(("onboarding_approaching", "onboarding_pending")),
+        (FollowUpTask.status == FollowUpStatus.OPEN) | auto_closed)
     for app, offer, task in session.execute(reminders):
-        day = reporting_day((app.extra_data or {}).get("onboarding", {}), offer)
-        due = _arrival_due(app, day, now)
-        if due is None:
-            task.status, task.resolved_at = FollowUpStatus.RESOLVED, now
-        elif _utc(task.due_at) != due:
+        info = (app.extra_data or {}).get("onboarding", {})
+        row = {"id": app.id, "status": app.status.value, "onboarding_date": reporting_day(info, offer),
+               "status_changed_at": _utc(app.status_changed_at)}
+        desired = {d["rule_code"]: d for d in scan_followups([row], rules=RULES, now=now)}
+        current = desired.get("onboarding_approaching") or desired.get("onboarding_pending")
+        if not current or current["rule_code"] != task.rule_code:
+            if task.status == FollowUpStatus.OPEN:
+                task.status = FollowUpStatus.RESOLVED
+                task.resolved_at = None if current and task.rule_code == "onboarding_pending" else now
+            continue
+        if task.status == FollowUpStatus.RESOLVED:
+            if not _same_window(task, _window_key(current, app.created_at, info.get("date_revision"))):
+                continue
+            task.status, task.resolved_at, task.owner = FollowUpStatus.OPEN, None, app.owner
+        due = current["due_at"].astimezone(timezone.utc)
+        if _utc(task.due_at) != due:
             task.due_at = due
+
+
+def _window_key(entry, created_at, date_revision):
+    # 旧库可能复用投递编号。加上投递创建时间，交接经办人时仍是同一份投递。
+    revision = f"@{date_revision}" if entry["rule_code"] == "onboarding_approaching" and date_revision else ""
+    return f"{entry['window_key']}{revision}/{created_at.isoformat()}"
+
+
+def _same_window(task, window):
+    return task.window_key in (window, window.partition("/")[0])
 
 
 def run_followups(session_factory, *, now=None):
@@ -240,11 +273,9 @@ def _scan_applications(session, now, started_at):
         # 临近入职时优先显示有具体报到日的提醒，不再叠加通用催办。
         approaching = {d["target_id"] for d in desired if d["rule_code"] == "onboarding_approaching"}
         desired = [d for d in desired if d["rule_code"] != "onboarding_pending" or d["target_id"] not in approaching]
-        # 旧库可能复用投递编号。新窗口加上投递创建时间，交接经办人时仍是同一份投递。
         for entry in desired:
-            if entry["rule_code"] == "onboarding_approaching" and entry["target_id"] in date_revisions:
-                entry["window_key"] += f"@{date_revisions[entry['target_id']]}"
-            entry["window_key"] += "/" + sources[entry["target_id"]][0].isoformat()
+            key = entry["target_id"]
+            entry["window_key"] = _window_key(entry, sources[key][0], date_revisions.get(key))
         existing = _reconcile_followups(session, desired, after_id, last_id, now=now, started_at=started_at,
                                         approaching=approaching)
         session.commit()
@@ -297,7 +328,7 @@ def _reconcile_followups(session, desired, after_id, last_id, *, now, started_at
         for task in group:
             key = (task.application_id, task.rule_code)
             window = active.get(key)
-            if window and task.window_key in (window, window.partition("/")[0]):
+            if window and _same_window(task, window):
                 existing.add(key)
                 if (task.rule_code == "onboarding_pending" and task.status == FollowUpStatus.RESOLVED
                         and task.resolved_at is None):
@@ -307,10 +338,11 @@ def _reconcile_followups(session, desired, after_id, last_id, *, now, started_at
                        or task.rule_code in {"onboarding_approaching", "onboarding_pending"})):
                 closing.append(task.id)
         if resuming:
+            owner = select(Application.owner).where(_followup_target(Application)).scalar_subquery()
             session.execute(update(FollowUpTask).where(
                 FollowUpTask.id.in_(resuming), FollowUpTask.status == FollowUpStatus.RESOLVED,
                 FollowUpTask.resolved_at.is_(None), FollowUpTask.updated_at <= started_at
-            ).values(status=FollowUpStatus.OPEN))
+            ).values(status=FollowUpStatus.OPEN, owner=owner))
         if closing:
             # 旧库归档后仍有未办提醒。与直接归档一样只暂停，不写完成时间。
             archived = select(Application.id).join(Application.candidate).where(

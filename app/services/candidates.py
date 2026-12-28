@@ -8,9 +8,9 @@ from typing import Any
 
 from sqlalchemy import func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
-from app.models import Application, AuditLog, Candidate, CandidateSource, DedupStatus
+from app.models import Application, AuditLog, Candidate, CandidateSource, DedupStatus, ImportTask, ImportTaskStatus
 from app.ownership import session_account
 from app.services.auth import current_actor
 from copy import deepcopy
@@ -335,11 +335,70 @@ def candidate_facts(candidate: Candidate, *, sources: list[CandidateSource] | No
     return structured, migrated
 
 
+def build_resume_snapshot(preview: dict, source_id: int | None) -> dict:
+    return {
+        "resume_source_id": source_id,
+        "preview_revision": preview.get("revision"),
+        "schema_version": preview.get("schema_version", "1.0"),
+        "candidate": {k: v for k, v in preview["candidate"].items() if k not in {"name", "phone", "email", "note"}},
+        "job": preview.get("job", {}),
+        "quality": preview.get("quality", {}),
+        "manual_fields": preview.get("manual_fields", []),
+        "confirmed": True,
+    }
+
+
+def resume_snapshot(application: Application | None, *, exclude_source_id: int | None = None) -> dict | None:
+    """按投递读取独立简历，旧库只读恢复。返回 None 表示仍取候选人主档。"""
+    from app.services.imports import build_rule_parse
+
+    if application is None:
+        return None
+    if stored := (application.extra_data or {}).get("confirmed_resume"):
+        return stored
+
+    # 旧库只在首次建档时写入主档。来源在确认时创建，上传任务编号不代表确认顺序。
+    sources = (s for s in application_sources(application) if s.id != exclude_source_id)
+    source = max(sources, key=lambda s: s.id, default=None)
+    if not source:
+        return None
+    session = object_session(application)
+    task_id = (source.raw_payload or {}).get("import_task_id")
+    task = session.get(ImportTask, task_id) if source.platform == "file" and task_id else None
+    profile = application.candidate.structured_data or {}
+    facts = profile.get("candidate") or {}
+    if not (task and task.status == ImportTaskStatus.CONFIRMED and task.confirmed_application_id == application.id
+            and (task.preview_json or {}).get("candidate")):
+        # 首次来源建主档。后续投递缺预览时，按本岗原件恢复，不能用截断的摘要辨认原件。
+        if not source.raw_resume or not session.scalar(select(CandidateSource.id).where(
+            CandidateSource.candidate_id == application.candidate_id, CandidateSource.id < source.id,
+        )):
+            return None
+        parsed = build_rule_parse(source.raw_resume, job_title=application.job.title, jd_text=application.job_version.jd_raw)
+        return {**build_resume_snapshot(parsed, source.id), "confirmed": False}
+    if source.id == application.source_id and not (task.duplicate_json or {}).get("candidate_id"):
+        return None
+    resume = build_resume_snapshot(task.preview_json, source.id)
+    if source.id != application.source_id and set(profile.get("manual_fields", [])) & {"skills", "experience"}:
+        # 旧版人工修改只记主档。仅保留补投之后、当时只有这一份投递的明确修改（含清空）。
+        other = select(Application.id).where(Application.candidate_id == application.candidate_id,
+            Application.id != application.id, Application.created_at <= AuditLog.created_at)
+        edits = select(AuditLog).filter_by(entity_type="candidate", entity_id=application.candidate_id,
+            action="candidate.supplemented").where(AuditLog.created_at >= source.created_at, ~other.exists())
+        for edit in session.scalars(edits):
+            before = (edit.before_data or {}).get("candidate") or {}
+            after = (edit.after_data or {}).get("candidate") or {}
+            for key in ("skills", "project_experience"):
+                if key in facts and before.get(key) != facts[key] and after.get(key) == facts[key]:
+                    resume["candidate"][key] = facts[key]
+    return resume
+
+
 def application_resume(application: Application | None) -> dict | None:
     """投递快照只保存本次确认的简历内容，联系方式、备注和编辑版本始终取主档。"""
     from app.services.imports import build_human_summary
 
-    if application is None or not (stored := (application.extra_data or {}).get("confirmed_resume")):
+    if not (stored := resume_snapshot(application)):
         return None
     resume = deepcopy(stored)
     candidate = application.candidate

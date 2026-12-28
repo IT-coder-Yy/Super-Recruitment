@@ -161,3 +161,24 @@ def test_new_resume_cannot_migrate_legacy_facts_from_another_job(env):
     with factory() as db:
         profile = matching_input(db.get(Application, old.id))
         assert "仅用于库存岗" not in str(profile) and profile["candidate"]["skills"] == ["Rust"]
+
+
+def test_legacy_same_job_keeps_manual_clear_after_last_import(env):
+    client, headers, factory = env
+    with factory() as db:
+        first = application(db)
+        identity = "\n".join(first.source.raw_resume.splitlines()[:3])
+    task, version = upload(client, headers, identity + "\n技能：Java\n项目：最新项目", first.job_id)
+    post(client, headers, f"/api/import/tasks/{task}/confirm", version=version)
+    with factory.begin() as db:
+        # 还原旧版仅写主档和审计的人工清空操作。
+        record = db.get(Application, first.id)
+        record.extra_data = None
+        before = record.candidate.structured_data
+        after = {**before, "candidate": {**before["candidate"], "skills": []}, "manual_fields": ["skills"]}
+        record.candidate.structured_data = after
+        db.add(AuditLog(entity_type="candidate", entity_id=first.candidate_id, actor="HR",
+                        action="candidate.supplemented", before_data=before, after_data=after))
+    with factory() as db:
+        facts = matching_input(db.get(Application, first.id))["candidate"]
+        assert facts["skills"] == [] and "最新项目" in str(facts["project_experience"])

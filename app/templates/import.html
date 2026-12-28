@@ -197,6 +197,8 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   let activeTask;
   let operation = 0;
+  let hasUploadDraft = false;
+  uploadForm.addEventListener("input", () => { hasUploadDraft = true; });
   const escapeHtml = (value) => String(value ?? "")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
@@ -459,7 +461,10 @@ document.addEventListener("DOMContentLoaded", () => {
         const data = await response.json();
         if (!response.ok) throw new Error(data.detail || "入库失败");
         window.AdminUI?.showToast("已入库", data.message, "success");
-        if (operation === currentOperation) window.location.href = data.candidate_url;
+        if (operation !== currentOperation) return;
+        if (!hasUploadDraft) window.location.href = data.candidate_url;
+        else if (activeTask.status === "confirmed") renderPreview({ ...activeTask, evaluation_attempt: data.evaluation_attempt });
+        else await fetchTask(taskId);
       } else if (action === "reject") {
         if (!confirm("废弃后不会入库，原件和预览将保留至手动清除。确认废弃？")) return;
         const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || "";

@@ -15,7 +15,7 @@
         <div class="profile-main">
           <div class="profile-title">
             <h2>{{ candidate.name or '待补充姓名' }}</h2>
-            {% set needs_review = candidate.dedup_status.value == 'needs_review' or other_owner_notice %}
+            {% set needs_review = profile.dedup_status.value == 'needs_review' or other_owner_notice %}
             <span class="status {{ 'status-warning' if needs_review else 'status-success' }}">{{ '待确认重复信息' if needs_review else '查重已确认' }}</span>
           </div>
           <div class="profile-meta">
@@ -43,7 +43,7 @@
           <div class="form-grid">
             <div class="field"><label for="supplement-name">姓名</label><input class="input" id="supplement-name" name="name" value="{{ candidate.name or '' }}" placeholder="待补充姓名"></div>
             <div class="field"><label for="supplement-phone">手机号</label><input class="input" type="tel" id="supplement-phone" name="phone" value="{{ candidate.phone or '' }}" placeholder="待补充手机号"></div>
-            <div class="field"><label for="supplement-email">邮箱</label><input class="input" type="email" id="supplement-email" name="email" value="{{ candidate.email or '' }}" placeholder="待补充邮箱"></div>
+            <div class="field"><label for="supplement-email">邮箱</label><input class="input" type="email" id="supplement-email" name="email" value="{{ candidate.email or '' }}" required pattern="{{ candidate_email_pattern }}" placeholder="待补充邮箱"></div>
             <div class="field"><label for="supplement-skills">技能</label><input class="input" id="supplement-skills" name="skills" value="{{ profile.skills|join('；') if profile.skills else '' }}" placeholder="Python；FastAPI；SQL"></div>
           </div>
           {% if profile.separate_projects %}

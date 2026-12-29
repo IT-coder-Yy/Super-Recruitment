@@ -89,9 +89,10 @@ from app.workbench import (STAGES, appointment_time, build_workbench_context, la
 from app.interview_calendar import build_interview_calendar
 from app.services.auth import current_actor, current_user_id, normalize_username, verify_password
 from app.ownership import AccountAccessDenied, account_scope
-from app.services.candidates import (application_chat, application_resume, application_sources, candidate_for_edit,
-                                     experience_text, normalize_name, normalize_phone, other_owner_notice,
-                                     revise_candidate, separate_experiences, set_candidate_archived)
+from app.services.candidates import (CANDIDATE_EMAIL_PATTERN, application_chat, application_resume, application_sources,
+                                     candidate_for_edit, current_candidate_profile, experience_text, normalize_name,
+                                     normalize_phone, other_owner_notice, revise_candidate, separate_experiences,
+                                     set_candidate_archived)
 from app.services.exporter import export_recruitment_csv, export_recruitment_xlsx
 from app.services.evaluations import (EvaluationInProgress, evaluate_application_record, evaluation_summary,
                                       import_evaluation_attempt)
@@ -186,6 +187,7 @@ app = FastAPI(
 mimetypes.add_type("font/woff2", ".woff2")
 app.mount("/static", StaticFiles(directory=ROOT_DIR / "app" / "static"), name="static")
 templates = Jinja2Templates(directory=ROOT_DIR / "app" / "templates")
+templates.env.globals["candidate_email_pattern"] = CANDIDATE_EMAIL_PATTERN
 templates.env.filters["appointment_time"] = appointment_time
 templates.env.filters["beijing_time"] = beijing_time
 templates.env.filters["beijing_label"] = lambda value: f"{beijing_time(value):%Y-%m-%d %H:%M:%S}（北京时间）"
@@ -546,7 +548,8 @@ def _candidate_page(session: Session, kind: str, params: CandidateListParams, *,
 def _candidate_profile(candidate: Candidate, application: Application | None = None) -> dict[str, Any]:
     sources = application_sources(application) if application else candidate.sources
     resume = application_resume(application)
-    structured = resume or candidate.structured_data or {}
+    structured, dedup_status = current_candidate_profile(candidate, resume)
+    structured = structured or {}
     human_summary = structured.get("human_summary") if isinstance(structured, dict) else None
     editable = (resume or candidate_for_edit(candidate, sources=sources)[0])["candidate"] if isinstance(structured, dict) else {}
     skills = editable.get("skills") or []
@@ -594,6 +597,7 @@ def _candidate_profile(candidate: Candidate, application: Application | None = N
     return {
         "sources": sources,
         "structured": structured,
+        "dedup_status": dedup_status,
         "headline": headline,
         "skills": skills,
         "education": education,
@@ -1885,13 +1889,14 @@ def candidate_api(candidate_id: int, application_id: int | None = None, session:
     selected = next((a for a in candidate.applications if application_id is None or a.id == application_id), None)
     if application_id is not None and selected is None:
         raise HTTPException(404, "投递记录不存在")
+    structured, dedup_status = current_candidate_profile(candidate, application_resume(selected))
     return {
         "id": candidate.id,
         "name": candidate.name,
         "phone": candidate.phone,
         "email": candidate.email,
-        "dedup_status": candidate.dedup_status.value,
-        "structured_data": application_resume(selected) or candidate.structured_data,
+        "dedup_status": dedup_status.value,
+        "structured_data": structured,
         "applications": _candidate_rows(session, candidate),
     }
 
@@ -1908,7 +1913,7 @@ def parse_application(
         str(item.get("content", "")) for item in (source.raw_chat or [])
     ) if source else ""
     # 已确认资料仅重新展示；解析不能覆盖人工事实或倒退招聘阶段。
-    structured = application_resume(application) or application.candidate.structured_data
+    structured, _ = current_candidate_profile(application.candidate, application_resume(application))
     if not structured:
         structured = build_rule_parse(source.raw_resume if source else "", job_title=application.job.title, jd_text=application.job_version.jd_raw)
         application.candidate.structured_data = structured

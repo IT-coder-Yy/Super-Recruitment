@@ -19,7 +19,7 @@ from app.services.scheduling import DEFAULT_TIMEZONE
 
 
 STAGES = (
-    ("review", "待复核", "初筛、资料确认与评估审核", {
+    ("review", "初筛与复核", "资料确认、评估审核与暂缓", {
         "captured", "parsing", "needs_review", "parsed", "deduplicated",
         "evaluating", "evaluation_review", "on_hold",
     }),
@@ -305,7 +305,7 @@ def build_workbench_context(
         "interview_count": interview_count,
         "overdue_count": overdue_count,
         "reminders": [
-            {"label": "待复核", "description": "查看资料与评估证据", "count": summary.get("pending_review", 0), "href": "/candidates", "icon": "file"},
+            {"label": "待复核", "description": "查看资料与评估证据", "count": summary.get("pending_review", 0), "href": f"/evaluations?recruitment_type={recruitment_type}", "icon": "file"},
             {"label": "待反馈", "description": "补充面试结论", "count": summary.get("pending_feedback", 0), "href": f"/interviews?pending_feedback=true&recruitment_type={recruitment_type}", "icon": "calendar"},
             {"label": "待审批", "description": "查看 Offer 方案", "count": pending_offers + summary.get("team_pending", 0), "href": "/offers", "icon": "audit"},
         ],

@@ -678,6 +678,15 @@ def _profile_experiences(value: Any) -> list[dict[str, str]]:
     return result
 
 
+def _review_ids(recruitment_type: str, *, history: bool = False):
+    ids, _ = _candidate_query(recruitment_type, CandidateListParams())
+    if history:
+        return ids.where(Application.status.not_in(REVIEW_STATUSES),
+                         Application.evaluations.any() | Application.status.in_(
+                             (ApplicationStatus.ON_HOLD, ApplicationStatus.PARSED, ApplicationStatus.DEDUPLICATED)))
+    return ids.where(Application.status.in_(REVIEW_STATUSES))
+
+
 def _notification_needs_retry():
     # 邮件按发放对象和版本取最后一次真实尝试，旧邮件也适用。
     mail = aliased(Notification)
@@ -700,8 +709,7 @@ def _notification_needs_retry():
 
 def _navigation_counts(session: Session, recruitment_type: str) -> dict[str, int]:
     ids = _application_ids(recruitment_type)
-    pending = select(func.count(Application.id)).join(Application.candidate).where(
-        Candidate.archived.is_(False), Application.id.in_(ids), Application.status.in_(REVIEW_STATUSES))
+    pending = _review_ids(recruitment_type).with_only_columns(func.count(Application.id))
     overdue = select(func.count(FollowUpTask.id)).where(FollowUpTask.status == FollowUpStatus.OPEN,
         FollowUpTask.due_at <= datetime.now(timezone.utc))
     if recruitment_type != "all":
@@ -1276,14 +1284,19 @@ def import_page(request: Request, job_id: int | None = None, page: int = Query(1
 
 
 @app.get("/evaluations")
-def evaluations_page(request: Request, session: Session = Depends(get_db)):
-    ids, _ = _candidate_query(_recruitment_type(request), CandidateListParams())
-    rows = [
-        row
-        for row in _application_rows(session, ids=ids)
-        if row["evaluation_id"] or row["status"] in {"captured", "parsed", "deduplicated", "evaluation_review", "on_hold"}
-    ]
-    return _render(request, session, "evaluations.html", "evaluations", rows=rows)
+def evaluations_page(request: Request, application_id: int | None = None, history: bool = False,
+                     session: Session = Depends(get_db)):
+    application = _linked_application(request, session, application_id)
+    if application:
+        history = application.status not in REVIEW_STATUSES
+    rows = _application_rows(session, ids=_review_ids(_recruitment_type(request), history=history))
+    selected = next((row for row in rows if row["id"] == application_id), None)
+    if application_id is None and rows:
+        selected = rows[0]
+        if not history:
+            selected = next((row for row in rows if not row["evaluation_running"] and (
+                row["can_screen_manually"] or row["status"] == "evaluation_review")), selected)
+    return _render(request, session, "evaluations.html", "evaluations", rows=rows, selected=selected, history=history)
 
 
 def _valid_booking_link(interview: Interview, now: datetime) -> bool:

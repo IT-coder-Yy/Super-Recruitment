@@ -50,6 +50,7 @@
 .workflow-danger > summary { color: var(--ink-muted); cursor: pointer; font-size: 12px; }
 .workflow-danger .danger-zone { padding: 0; border: 0; background: transparent; }
 .workflow-page .is-current-application { scroll-margin-top: 90px; }
+#supplement-name { scroll-margin-top: 110px; }
 .workflow-page.review-layout { grid-template-columns: 270px minmax(0, 1fr); }
 .workflow-queue .review-item { padding: 16px 18px; }
 .workflow-queue .review-item strong { font-size: 14px; }

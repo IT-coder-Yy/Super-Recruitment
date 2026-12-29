@@ -3,11 +3,22 @@
 {% block page_title %}评估复核{% endblock %}
 {% block page_subtitle %}核对简历和岗位要求，填写初筛结论或复核 AI 评估{% endblock %}
 {% block content %}
-{% set selected_id = request.query_params.get('application_id', '')|int %}
-{% set selected = (rows|selectattr('id', 'equalto', selected_id)|first) or (rows[0] if rows else none) %}
+{% set queue_url = '/evaluations?recruitment_type=' ~ recruitment_type %}
+<nav class="button-row" aria-label="评估范围" style="margin-bottom:12px">
+  <a class="button button-sm{% if not history %} button-primary{% endif %}" href="{{ queue_url }}" {% if not history %}aria-current="page"{% endif %}>待复核 {{ pending_evaluations }}</a>
+  <a class="button button-sm{% if history %} button-primary{% endif %}" href="{{ queue_url }}&amp;history=true" {% if history %}aria-current="page"{% endif %}>历史评估与暂缓</a>
+</nav>
 <div class="workflow-page review-layout">
-  <aside class="work-surface review-queue"><header class="surface-header"><div><h2 class="surface-title">审核队列</h2><p class="card-subtitle">{{ rows|length }} 条记录</p></div></header>
-    <nav class="workflow-queue" aria-label="选择评估记录">{% for row in rows %}<a class="review-item {% if selected and row.id == selected.id %}is-active{% endif %}" href="/evaluations?application_id={{ row.id }}" {% if selected and row.id == selected.id %}aria-current="true"{% endif %}><div class="review-item-head"><strong>{{ row.candidate_name }}</strong><span class="review-score">{{ '%.0f'|format(row.score) if row.score is not none else '—' }}</span></div><p>{{ row.job_title }} · {{ row.recruitment_type_label }}</p><span class="status {% if row.status == 'evaluation_review' %}status-warning{% else %}status-primary{% endif %}">{{ row.status_label }}</span></a>{% else %}<div class="empty-state"><h3>审核队列为空</h3><p>简历确认入库后，可在这里初筛。</p></div>{% endfor %}</nav>
+  <aside class="work-surface review-queue"><header class="surface-header"><div><h2 class="surface-title">{{ '历史评估与暂缓' if history else '审核队列' }}</h2><p class="card-subtitle">{{ rows|length }} 条记录</p></div></header>
+    <nav class="workflow-queue" aria-label="选择评估记录">
+      {% for row in rows %}
+      <a class="review-item {% if selected and row.id == selected.id %}is-active{% endif %}" href="{{ queue_url }}&amp;application_id={{ row.id }}" {% if selected and row.id == selected.id %}aria-current="true"{% endif %}>
+        <div class="review-item-head"><strong>{{ row.candidate_name }}</strong><span class="review-score">{{ '%.0f'|format(row.score) if row.score is not none else '—' }}</span></div>
+        <p>{{ row.job_title }} · {{ row.recruitment_type_label }}</p>
+        <span class="status {% if row.status == 'evaluation_review' %}status-warning{% else %}status-primary{% endif %}">{{ row.status_label }}</span>
+      </a>
+      {% else %}<div class="empty-state"><h3>{{ '暂无历史评估或暂缓记录' if history else '审核队列为空' }}</h3></div>{% endfor %}
+    </nav>
   </aside>
   <section class="work-surface">
     {% if selected %}
@@ -17,7 +28,13 @@
       {% if selected.evaluation_attempt and selected.evaluation_attempt.status == 'failed' %}<p class="notice notice-warning">最近尝试失败：{{ selected.evaluation_attempt.error }}。{% if selected.evaluation_id %}旧结果保留，可重试。{% endif %}</p>{% endif %}
       <div class="workflow-review-summary"><div><span class="muted">AI 辅助评分 · {{ selected.evaluation_version or '待评估' }}</span><strong>{{ '%.1f'|format(selected.score) if selected.score is not none else '待评估' }}{% if selected.score is not none %}<small> / 100</small>{% endif %}</strong></div><span class="status {% if selected.status == 'evaluation_review' %}status-warning{% else %}status-primary{% endif %}">{{ selected.status_label }}</span></div>
       {% if selected.evaluation_running %}<p class="notice" role="status">已入库，正在进行 AI 评估。可稍后刷新查看结果。</p>
-      {% else %}<div class="notice"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#info"/></svg>{{ selected.evaluation_reason or '暂无 AI 评分。可查看完整资料，核对简历后直接人工初筛。' }}</div>{% endif %}
+      {% elif not history and not selected.can_screen_manually and selected.status != 'evaluation_review' %}
+      <div class="notice notice-warning">
+        <span>{{ '请先核对原始简历并补充资料。' if selected.status == 'needs_review' else '这份投递缺少确认入库记录，暂不能直接人工初筛。' }}
+          <a href="/candidates/{{ selected.candidate_id }}?application_id={{ selected.id }}#supplement-name">核对并补充资料</a>
+        </span>
+      </div>
+      {% else %}<div class="notice"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#info"/></svg>{{ selected.evaluation_reason or ('暂无 AI 评分。可查看完整资料，核对简历后直接人工初筛。' if selected.can_screen_manually else '暂无 AI 评分。') }}</div>{% endif %}
       {% if selected.dimensions %}<div class="table-wrap"><table class="data-table evidence-table"><thead><tr><th>评分维度</th><th>分数</th><th>JD 要求</th><th>简历证据</th><th>置信度</th></tr></thead><tbody>{% for item in selected.dimensions %}<tr><td>{{ item.label or item.name }}</td><td><strong>{{ item.score|round(0)|int if item.weight else '不计分' }}</strong>{% if item.weight %}<small>有效权重 {{ '%.2f'|format(item.weight * 100) }}%</small>{% endif %}</td><td>{{ item.jd_requirement or '未提供' }}</td><td>{{ item.resume_evidence or '证据缺失' }}{% if item.criteria %}<details><summary>逐项得分与待核实内容</summary>{% for criterion in item.criteria %}<p>{{ criterion.requirement }}：{{ criterion.score }}分；{{ criterion.missing_or_conflicting|join('；') }}</p>{% endfor %}</details>{% endif %}</td><td><span class="confidence">{{ ((item.confidence or 0) * 100)|round(0)|int }}%</span></td></tr>{% endfor %}</tbody></table></div>{% endif %}
       {% if selected.missing_information %}<div class="notice notice-warning"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#alert"/></svg>需要面试确认：{{ selected.missing_information|join('；') }}</div>{% endif %}
       {% if selected.can_screen_manually %}{% with row=selected %}{% include '_manual_screening.html' %}{% endwith %}{% endif %}
@@ -27,6 +44,8 @@
         {% if selected.status in ['evaluation_review','on_hold'] %}<form method="post" action="/api/applications/{{ selected.id }}/decision"><input type="hidden" name="status" value="on_hold"><input type="hidden" name="reason" value="HR 暂缓"><button class="button" type="submit">暂缓</button></form><form method="post" action="/api/applications/{{ selected.id }}/decision"><input type="hidden" name="status" value="rejected"><input type="hidden" name="reason" value="HR 人工淘汰"><button class="button button-danger" type="submit" data-confirm="确认淘汰该候选人？">淘汰</button></form><form method="post" action="/api/applications/{{ selected.id }}/decision"><input type="hidden" name="status" value="{{ 'interview_pending' if selected.recruitment_type == 'internship' else 'assessment_pending' }}"><input type="hidden" name="reason" value="HR 审核通过"><button class="button button-primary" type="submit">{{ '进入面试' if selected.recruitment_type == 'internship' else '进入测评' }}</button></form>{% endif %}
       </div></div>
     </div>
+    {% elif rows %}<div class="empty-state"><h3>当前范围内未找到指定投递</h3><p>请切换招聘类型或另选一条记录。</p></div>
+    {% elif history %}<div class="empty-state"><a class="button" href="{{ queue_url }}">返回待复核</a></div>
     {% else %}<div class="empty-state"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#spark"/></svg><h3>暂无可审核记录</h3><p>确认简历入库后，投递会进入审核队列。</p><a class="button button-primary" href="/import">导入简历</a></div>{% endif %}
   </section>
 </div>

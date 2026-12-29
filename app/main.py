@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import delete, desc, func, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, contains_eager, defer, joinedload, load_only, selectinload
+from sqlalchemy.orm import Session, aliased, contains_eager, defer, joinedload, load_only, selectinload
 from starlette.middleware.sessions import SessionMiddleware
 
 from app.config import (
@@ -229,6 +229,9 @@ STATUS_LABELS = {
 }
 
 RECRUITMENT_TYPES = {"all": "全部", "autumn": "秋招", "internship": "实习"}
+NOTIFICATION_LABELS = {
+    "unknown": "送达待核实", "failed": "发送失败", "sent": "已发送", "sending": "发送中", "mocked": "历史模拟发送",
+}
 
 
 def _recruitment_type(request: Request) -> str:
@@ -675,6 +678,26 @@ def _profile_experiences(value: Any) -> list[dict[str, str]]:
     return result
 
 
+def _notification_needs_retry():
+    # 邮件按发放对象和版本取最后一次真实尝试，旧邮件也适用。
+    mail = aliased(Notification)
+    latest_mail_ids = select(func.max(mail.id)).where(
+        mail.channel == "email", mail.status != NotificationStatus.MOCKED, mail.target_id.is_not(None)
+    ).group_by(mail.owner_user_id, mail.target_type, mail.target_id, mail.template)
+    old_mail = ((Notification.channel == "email") & Notification.target_id.is_not(None)
+                & Notification.id.not_in(latest_mail_ids))
+    # 同一对象可有多条独立的群提醒，只有相互关联的重试能替代原记录。
+    retry = aliased(Notification)
+    group_retry = select(retry.id).where(
+        retry.id == Notification.provider_response["retry_id"].as_integer(), retry.id > Notification.id,
+        retry.provider_response["retry_of"].as_integer() == Notification.id, retry.status != NotificationStatus.MOCKED,
+        retry.owner_user_id == Notification.owner_user_id, retry.channel == "wecom",
+        retry.target_type.is_not_distinct_from(Notification.target_type),
+        retry.target_id.is_not_distinct_from(Notification.target_id),
+    ).exists()
+    return (Notification.status == NotificationStatus.FAILED) & ~old_mail & ~((Notification.channel == "wecom") & group_retry)
+
+
 def _navigation_counts(session: Session, recruitment_type: str) -> dict[str, int]:
     ids = _application_ids(recruitment_type)
     pending = select(func.count(Application.id)).join(Application.candidate).where(
@@ -683,9 +706,11 @@ def _navigation_counts(session: Session, recruitment_type: str) -> dict[str, int
         FollowUpTask.due_at <= datetime.now(timezone.utc))
     if recruitment_type != "all":
         overdue = overdue.where(followup_application_id().in_(ids))
-    failed = select(func.count(Notification.id)).where(Notification.status == NotificationStatus.FAILED)
+    failed = select(func.count(Notification.id)).where(_notification_needs_retry())
+    unknown = select(func.count(Notification.id)).where(Notification.status == NotificationStatus.UNKNOWN)
     return dict(session.execute(select(pending.scalar_subquery().label("pending_review"),
-        overdue.scalar_subquery().label("overdue"), failed.scalar_subquery().label("notification_failed"))).mappings().one())
+        overdue.scalar_subquery().label("overdue"), failed.scalar_subquery().label("notification_failed"),
+        unknown.scalar_subquery().label("notification_unknown"))).mappings().one())
 
 
 def _dashboard_data(session: Session, recruitment_type: str = "all", *, breakdown: bool = True) -> dict[str, Any]:
@@ -855,7 +880,8 @@ def _base_context(
         "meeting_configured": get_setting("MEETING_PROVIDER") == "tencent_mcp" and bool(get_setting("TENCENT_MEETING_TOKEN")),
         "pending_evaluations": summary["pending_review"],
         "overdue_count": summary["overdue"],
-        "notification_count": summary["overdue"] + summary["notification_failed"],
+        "notification_count": summary["overdue"] + summary["notification_failed"] + summary["notification_unknown"],
+        "notification_labels": NOTIFICATION_LABELS,
         "current_user": getattr(
             request.state,
             "current_user",
@@ -1448,9 +1474,12 @@ def onboarding_page(request: Request, filters: Annotated[OnboardingListParams, Q
 
 
 @app.get("/notifications")
-def notifications_page(request: Request, before_id: int | None = None, session: Session = Depends(get_db)):
-    query = select(Notification, ExamDispatch).outerjoin(ExamDispatch,
+def notifications_page(request: Request, before_id: int | None = None, status: NotificationStatus | Literal[""] = "",
+                       session: Session = Depends(get_db)):
+    query = select(Notification, ExamDispatch, _notification_needs_retry()).outerjoin(ExamDispatch,
         (Notification.target_type == "exam_dispatch") & (Notification.target_id == ExamDispatch.id))
+    if status:
+        query = query.where(Notification.status == status)
     if before_id is not None:
         anchor = session.get(Notification, before_id)
         if anchor is None:
@@ -1465,13 +1494,10 @@ def notifications_page(request: Request, before_id: int | None = None, session: 
         session,
         "notifications.html",
         "notifications",
-        notifications=notifications[:200], before_id=before_id,
+        notifications=notifications[:200], before_id=before_id, selected_status=status,
         older_id=notifications[200][0].id if len(notifications) > 200 else None,
         exports=exports,
         smtp_sender=smtp_settings(request.state.current_user["id"])["SMTP_FROM"],
-        latest_mail_ids=set(session.scalars(select(func.max(Notification.id)).where(
-            Notification.channel == "email", Notification.status != NotificationStatus.MOCKED)
-            .group_by(Notification.target_type, Notification.target_id, Notification.template))),
     )
 
 
@@ -2318,7 +2344,7 @@ def send_interview_invite_api(
         )
     session.commit()
     return {
-        **notification_result(result),
+        **notification_result(result, reused=result is previous),
         "booking_url": booking_url,
     }
 
@@ -2909,11 +2935,17 @@ def decide_exam_api(application_id: int, kind: str = Form(...), result: str = Fo
         raise HTTPException(409, str(exc)) from exc
 
 
-def notification_result(notification: Notification) -> dict:
+def notification_result(notification: Notification, *, reused: bool = False) -> dict:
     channel = "内部通知" if notification.channel == "wecom" else "邮件"
-    return {"ok": notification.status == NotificationStatus.SENT, "notification_id": notification.id, "status": notification.status.value,
-            "message": {"mocked": f"历史模拟{channel}记录，未实际发送", "sent": f"{channel}已发送", "failed": f"{channel}发送失败，可检查配置后重试",
-                        "sending": "发送处理中，请勿重复提交", "unknown": "送达结果未知，请先在通知中心核实"}.get(notification.status.value, notification.status.value)}
+    sent = notification.status == NotificationStatus.SENT
+    message = {"mocked": f"历史模拟{channel}记录，未实际发送", "sent": f"{channel}已发送",
+               "failed": f"{channel}发送失败，可检查配置后重试", "sending": "发送处理中，请勿重复提交",
+               "unknown": "送达结果未知，请先在通知中心核实"}[notification.status.value]
+    if sent and reused:
+        message = f"{channel}此前已发，本次没有重复发送"
+    if sent and notification.channel == "email":
+        message += f"。上次发送时间 {beijing_time(notification.created_at):%Y-%m-%d %H:%M:%S}（北京时间）"
+    return {"ok": sent, "notification_id": notification.id, "status": notification.status.value, "message": message}
 
 
 async def _offer_terms_form(request: Request):
@@ -2984,7 +3016,7 @@ def retry_internal_notification(notification_id: int, session: Session = Depends
             raise ValueError("仅可重试失败的内部通知；邮件请从原业务入口处理")
         retry_id = (previous.provider_response or {}).get("retry_id")
         if retry_id:
-            return notification_result(session.get(Notification, retry_id))
+            return notification_result(session.get(Notification, retry_id), reused=True)
         template, content = previous.template, previous.content
         if previous.target_type == "offer":
             template, content = retry_offer_message(session, previous)

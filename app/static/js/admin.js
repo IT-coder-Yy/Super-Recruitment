@@ -27,6 +27,12 @@
   });
   if (recruitmentType) recruitmentType.disabled = false;
 
+  document.getElementById("notification-status")?.addEventListener("change", (event) => {
+    const form = event.target.form;
+    form.requestSubmit();
+    form.reset();
+  });
+
   const mobileNavigation = window.matchMedia("(max-width: 979px)");
   function setSidebar(opening) {
     body.classList.toggle("sidebar-open", opening);

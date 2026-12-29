@@ -54,7 +54,7 @@
         {% if task.status.value != 'open' %}<span class="muted">无需处理</span>
         {% elif (application.extra_data or {}).get('onboarding', {}).get('supplement_task_id') == task.id %}
           <a class="button button-primary button-sm" href="{{ link }}#onboarding-{{ task.application_id }}">核实补件</a>
-        {% else %}<form method="post" action="/api/onboarding/{{ task.id }}/complete"><button class="button button-primary button-sm" type="submit">确认完成</button></form>{% endif %}
+        {% else %}<form method="post" action="/api/onboarding/{{ task.id }}/complete" data-onboarding-task="{{ task.id }}"><button class="button button-primary button-sm" type="submit">确认完成</button></form>{% endif %}
       </td>
     </tr>
     {% else %}<tr><td colspan="5"><div class="empty-state"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#checklist"/></svg><h3>暂无入职事项</h3><p>候选人接受 Offer 后，资料准备与到岗确认事项会出现在这里。</p><a class="button" href="/offers?recruitment_type={{ recruitment_type }}">查看 Offer 进度</a></div></td></tr>{% endfor %}

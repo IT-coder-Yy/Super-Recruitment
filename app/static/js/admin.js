@@ -247,6 +247,8 @@
       if (form.dataset.submitting === "true") return;
       const values = new FormData(form);
       if (form === registration && !confirmRegistration(values)) return;
+      const draftRevision = form.dataset.onboardingTask && pendingEdits.get(registration);
+      if (draftRevision && !window.confirm("上方入职办理记录尚未保存。确认完成事项并丢弃未保存的修改？取消可保留输入和事项状态。")) return;
       const submittedRevision = pendingEdits.get(form);
       form.dataset.submitting = "true";
       form.setAttribute("aria-busy", "true");
@@ -290,6 +292,7 @@
         }
 
         if (data.ok && pendingEdits.get(form) === submittedRevision) pendingEdits.delete(form);
+        if (data.ok && draftRevision && pendingEdits.get(registration) === draftRevision) pendingEdits.delete(registration);
         if (data.warning) {
           window.alert(data.message);
         } else {

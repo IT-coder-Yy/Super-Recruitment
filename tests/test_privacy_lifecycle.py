@@ -37,18 +37,25 @@ def test_old_copy_and_cross_account_hint_only_use_name_and_phone(secure_env):
     assert a.post(f"/api/import/tasks/{old['id']}/reject", headers=ha).status_code == 200
     current = preview(a, ha)
     parallel = preview(b, hb)
+    edited = f"/api/import/tasks/{preview(b, hb)['id']}/supplement"
     assert parallel["duplicate"]["status"] == "none"
     record = a.post(f"/api/import/tasks/{current['id']}/confirm", headers=ha, data={"version": 1}).json()
     assert a.get(record["candidate_url"]).context["rejected_tasks"] == [old["id"]]
     assert preview(b, hb, phone="13900009992")["duplicate"]["status"] == "none"
     other = preview(b, hb)
     assert set(other["duplicate"]) == {"status", "label"} and "已有其他经办人" in other["duplicate"]["label"]
+    # 只出现其他经办人时可以继续。同账号新建了匹配档案则必须停下来核对。
+    assert not post(b, hb, edited, version=1, skills="Excel")["review_required"]
     path = f"/api/import/tasks/{parallel['id']}"
     separate = b.post(path + "/confirm", headers=hb, data={"version": 1}).json()
     assert "已有其他经办人" in separate["message"] and b.get(path).json()["duplicate"] == other["duplicate"]
     assert separate["candidate_id"] != record["candidate_id"]
+    assert post(b, hb, edited, version=2, skills="Word")["review_required"]
     assert b.get(separate["candidate_url"]).context["rejected_tasks"] == []
+    pending = f"/api/import/tasks/{preview(a, ha)['id']}"
     assert remove(a, ha, f"candidates/{record['candidate_id']}/delete").status_code == 200
+    assert a.post(pending + "/confirm", headers=ha, data={"version": 1}).status_code == 422
+    assert post(a, ha, pending + "/supplement", version=1, skills="Excel")["review_required"]
     assert a.get(f"/api/import/tasks/{old['id']}").status_code == 200
 
 

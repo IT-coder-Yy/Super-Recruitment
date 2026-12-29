@@ -446,7 +446,7 @@ def confirm_import_task(
     return application
 
 
-def supplement_import_task(session: Session, task_id: int, changes: dict[str, Any], *, version: int) -> ImportTask:
+def supplement_import_task(session: Session, task_id: int, changes: dict[str, Any], *, version: int) -> tuple[ImportTask, bool]:
     task = lock_record(session, ImportTask, task_id)
     if task.status != ImportTaskStatus.NEEDS_REVIEW or not task.preview_json:
         raise ValueError("请先解析并打开待核对的预览")
@@ -473,12 +473,15 @@ def supplement_import_task(session: Session, task_id: int, changes: dict[str, An
     missing = updated["quality"]["missing_fields"]
     updated["human_summary"] = build_human_summary(updated)
     task.preview_json = updated
+    previous = task.duplicate_json or {}
     task.duplicate_json = _duplicate_preview(session, task)
+    review_required = (_match_changed(previous, task.duplicate_json)
+                       or previous.get("chat_hash") != task.duplicate_json.get("chat_hash"))
     task.summary_json = {**(task.summary_json or {}), "missing_fields": missing, "human_summary": updated["human_summary"]}
     write_audit_log(session, actor="HR", action="import_task.supplemented", entity_type="import_task", entity_id=task.id,
                     before_data=before, after_data=updated)
     session.flush()
-    return task
+    return task, review_required
 
 
 def reject_import_task(session: Session, task_id: int) -> ImportTask:
@@ -517,7 +520,8 @@ def current_import_previews(session, tasks, *, include_detail=True):
 
 
 def _match_changed(previous, current):
-    return (current.get("candidate_id") != previous.get("candidate_id")
+    # 原档案被清除时，其查重快照也会清除。旧页面不能静默重建档案。
+    return (not previous or current.get("candidate_id") != previous.get("candidate_id")
             or current.get("application_id") != previous.get("application_id")
             or current.get("application_status") != previous.get("application_status")
             or (previous.get("status") == "weak") != (current.get("status") == "weak")
@@ -554,7 +558,7 @@ def serialize_import_task(
         "missing_fields": quality.get("missing_fields") or [],
         "warnings": quality.get("warnings") or [],
         "duplicate": duplicate,
-        "duplicate_changed": _match_changed(task.duplicate_json or {}, duplicate),
+        "duplicate_changed": task.status == ImportTaskStatus.NEEDS_REVIEW and _match_changed(task.duplicate_json, duplicate),
         "files": [
             {
                 "id": item.id,

@@ -1875,9 +1875,10 @@ async def supplement_import_api(task_id: int, request: Request, session: Session
     form = dict(await request.form())
     try:
         version = int(form.pop("version"))
-        task = supplement_import_task(session, task_id, form, version=version)
+        task, review_required = supplement_import_task(session, task_id, form, version=version)
         session.commit()
-        return {"ok": True, "task": serialize_import_task(task), "message": "预览已保存，请核对并确认入库"}
+        return {"ok": True, "task": serialize_import_task(task), "review_required": review_required,
+                "message": "预览已保存，请核对并确认入库"}
     except (KeyError, ValueError) as exc:
         session.rollback()
         raise HTTPException(409, str(exc)) from exc

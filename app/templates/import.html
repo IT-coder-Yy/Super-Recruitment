@@ -430,8 +430,6 @@ document.addEventListener("DOMContentLoaded", () => {
       } else if (["supplement", "confirm", "confirm-evaluate"].includes(action)) {
         const changes = edits();
         if (changes.length) {
-          const previousMatch = activeTask.duplicate;
-          const previousChat = activeTask.prior_chat;
           const fields = new FormData();
           for (const field of changes) fields.set(field.name, field.value);
           fields.set("version", activeTask.preview.revision);
@@ -441,10 +439,7 @@ document.addEventListener("DOMContentLoaded", () => {
           const result = await saved.json();
           if (!saved.ok) throw new Error(result.detail || "补充失败");
           renderPreview(result.task);
-          const match = result.task.duplicate;
-          if (previousMatch?.status !== match?.status || previousMatch?.candidate_id !== match?.candidate_id || previousMatch?.archived !== match?.archived ||
-              previousMatch?.application_id !== match?.application_id || previousMatch?.application_status !== match?.application_status ||
-              (!previousMatch?.email_conflict && match?.email_conflict) || previousChat !== result.task.prior_chat) {
+          if (result.review_required) {
             window.AdminUI.showToast("查重结果已变化", "请核对候选人、同岗投递、归档状态、邮箱和沟通记录后再次确认入库。", "info");
             return;
           }

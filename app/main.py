@@ -789,8 +789,14 @@ def _dashboard_data(session: Session, recruitment_type: str = "all", *, breakdow
         "funnel": funnel, "status_counts": statuses, "channels": distribution(func.coalesce(func.nullif(Application.channel, ""), "未知")),
         "jobs": distribution(Job.title), **funnel, **_navigation_counts(session, recruitment_type),
     }
-    if breakdown and recruitment_type == "all":
-        result["by_recruitment_type"] = {kind: _dashboard_data(session, kind) for kind in ("autumn", "internship")}
+    if breakdown:
+        actual = Application.extra_data["onboarding"]["actual_date"].as_string()
+        arrivals = select(actual, func.count()).where(scope, Application.status == ApplicationStatus.JOINED)
+        result["arrivals"] = [{"date": day, "count": count} for day, count in
+                              session.execute(arrivals.group_by(actual).order_by(actual.desc()))] if funnel["onboarded"] else []
+        if recruitment_type == "all":
+            result["by_recruitment_type"] = {kind: _dashboard_data(session, kind, breakdown=False)
+                                             for kind in ("autumn", "internship")}
     return result
 
 

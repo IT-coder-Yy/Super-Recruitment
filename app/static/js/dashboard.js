@@ -41,6 +41,13 @@
       bar.querySelector("[data-funnel-value]").textContent = funnel[key];
     });
     root.querySelector(".funnel").setAttribute("aria-label", "招聘漏斗：" + stages.map(([key, label]) => label + " " + funnel[key]).join("，"));
+    const arrivals = root.querySelector("[data-arrivals]");
+    arrivals.hidden = !data.arrivals.length;
+    arrivals.querySelector("tbody").replaceChildren(...data.arrivals.map(item => {
+      const row = document.createElement("tr");
+      row.append(textElement("td", item.date || "历史记录未登记日期"), textElement("td", item.count));
+      return row;
+    }));
     const jobs = root.querySelector("[data-dashboard-jobs]");
     jobs.replaceChildren();
     data.jobs.forEach(job => {

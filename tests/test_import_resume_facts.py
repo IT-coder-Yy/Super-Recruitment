@@ -323,3 +323,52 @@ def test_upgrade_recovers_only_edits_with_job_evidence(env, edits, paired):
     with factory() as db:
         assert matching_input(db.get(Application, first.id))["candidate"]["skills"] == ["Python"]
         assert matching_input(db.get(Application, second.id))["candidate"]["skills"] == ["Java", "SQL"]
+
+
+@pytest.mark.parametrize("version", [13, 14])
+def test_upgrade_applies_only_additions_to_the_selected_resume(env, version):
+    client, headers, factory = env
+    results, _, _ = import_two_resumes(client, headers)
+    with factory.begin() as db:
+        a, b = [db.get(Application, r["application_id"]) for r in results]
+        for app in (a, b):
+            db.get(ImportTask, app.source.raw_payload["import_task_id"]).summary_json = {}
+        # 旧版乙岗表单预填的是甲岗。HR 只追加 SQL 和对账经历，同时修改乙岗沟通。
+        before = deepcopy(a.candidate.structured_data)
+        before["candidate"]["project_experience"] = [{"description": "甲岗采集", "evidence": "甲岗采集"}] * 2
+        after = deepcopy(before)
+        after["revision"] += 1
+        facts = after["candidate"]
+        facts["skills"].append("SQL")
+        # 旧分项编辑把甲岗证据留在了改写后的描述旁边。
+        facts["project_experience"][0] = {"description": "乙岗核对", "evidence": "甲岗采集"}
+        facts["project_experience"].append({"description": "乙岗追加对账"})
+        a.candidate.structured_data = after
+        db.add(AuditLog(actor="HR", action="candidate.supplemented", entity_type="candidate",
+                        entity_id=a.candidate_id, before_data=before, after_data=after))
+        db.add(AuditLog(actor="HR", action="application.chat_revised", entity_type="application",
+                        entity_id=b.id, after_data={"revision": after["revision"]}))
+        if version == 13:
+            b.extra_data = {}
+        else:
+            # 已运行过 v14 的库保留错误快照，后来又在乙岗人工追加了一项。
+            a.extra_data = {"confirmed_resume": before}
+            stored = deepcopy(b.extra_data)
+            for key in ("skills", "project_experience"):
+                stored["confirmed_resume"]["candidate"][key] = facts[key]
+            b.extra_data = stored
+        db.connection().exec_driver_sql("DELETE FROM app_schema_versions WHERE version > ?", (version,))
+        engine = db.get_bind()
+    if version == 14:
+        save_form(env, b, skills="Python；SQL；Git")
+    init_db(engine)
+    init_db(engine)
+    result = post(client, headers, f"/api/applications/{b.id}/evaluate")
+    with factory() as db:
+        snapshot = db.get(Evaluation, result["evaluation_id"]).input_snapshot
+        assert snapshot["candidate"]["skills"] == ["Spring Boot", "SQL"] + (["Git"] if version == 14 else [])
+        projects = snapshot["candidate"]["project_experience"]
+        assert [p["description"] for p in projects] == [PROJECT, "乙岗核对", "乙岗追加对账"]
+        assert projects[1]["evidence"] == "乙岗核对"
+        assert "甲岗采集" not in str(snapshot["evidence_catalog"])
+        assert matching_input(db.get(Application, a.id))["candidate"]["skills"] == ["Python"]

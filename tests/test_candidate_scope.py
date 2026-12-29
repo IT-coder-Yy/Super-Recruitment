@@ -292,7 +292,7 @@ def test_upgrade_repairs_only_current_handlers_once(secure_env, tmp_path):
     init_db(engine)
     init_db(engine)
     with factory() as db:
-        assert db.connection().exec_driver_sql("SELECT max(version) FROM app_schema_versions").scalar() == 14
+        assert db.connection().exec_driver_sql("SELECT max(version) FROM app_schema_versions").scalar() == 15
         assert db.get(Application, record.id).updated_at == updated.replace(tzinfo=None)
         assert db.get(Job, record.job_id).owner == "岗位联系人"
         assert db.scalars(select(FollowUpTask.owner).order_by(FollowUpTask.id)).all() == ["owner-a", "旧经办", "未认领"]

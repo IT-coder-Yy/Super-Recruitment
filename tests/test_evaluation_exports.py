@@ -2,6 +2,7 @@
 import csv
 from io import BytesIO, StringIO
 
+import pytest
 from openpyxl import load_workbook
 from sqlalchemy import select
 
@@ -75,6 +76,34 @@ def test_unassessed_application_has_no_numeric_score(env):
     path, fields = _preview(client, headers)
     post(client, headers, path + "/confirm", version=fields["version"])
     assert _exported_scores(client) == ("", None, "未评估")
+
+
+@pytest.mark.parametrize("jd,stale", [
+    ("任职条件", True), ("会 Python 且每周实习 4 天；SQL", True),
+    ("Go；需实习3个月", True), ("Go；每周4天，上午或下午均可", False),
+])
+def test_upgrade_reviews_only_changed_scoring_requirements(env, jd, stale):
+    client, headers, factory = env
+    path, fields = _preview(client, headers, "Go")
+    imported = post(client, headers, path + "/confirm", **fields)
+    with factory.begin() as db:
+        score = db.get(Evaluation, imported["evaluation"]["evaluation_id"])
+        assert score.total_score == 0
+        old = {**score.input_snapshot, "job": {"raw_jd": jd}}
+        score.input_snapshot = old
+        if jd == "Go；需实习3个月":
+            # 旧规则还把时长作为第二项技术要求计分。
+            first, *rest = score.scores
+            duration = {**first["criteria"][0], "id": "required_skills:2", "requirement": "需实习3个月"}
+            score.scores = [{**first, "jd_requirement": jd, "criteria": [*first["criteria"], duration]}, *rest]
+        db.connection().exec_driver_sql("DELETE FROM app_schema_versions WHERE version=15")
+        engine = db.get_bind()
+    init_db(engine)
+    row, = client.get("/api/candidates").json()
+    assert row["evaluation_stale"] == post(client, headers, path + "/confirm", **fields)["evaluation"]["is_stale"] == stale
+    assert _exported_scores(client) == (("", None, "已过期，待重评") if stale else ("0.0", 0, "有效"))
+    with factory() as db:
+        assert db.get(Evaluation, score.id).input_snapshot == old
 
 
 def test_upgrade_marks_only_inconsistent_resume_scores_stale(env):

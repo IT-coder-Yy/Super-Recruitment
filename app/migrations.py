@@ -233,7 +233,7 @@ def prepare_upgrade(engine: Engine) -> Path | None:
     backup = None
     with engine.connect() as connection:
         version_pending = ("app_schema_versions" not in tables or
-                           connection.scalar(text("SELECT COUNT(*) FROM app_schema_versions WHERE version BETWEEN 1 AND 14")) != 14)
+                           connection.scalar(text("SELECT COUNT(*) FROM app_schema_versions WHERE version BETWEEN 1 AND 15")) != 15)
     if (pending or version_pending or split_rounds) and engine.dialect.name == "sqlite" and engine.url.database not in (None, ":memory:"):
         backup = backup_database(engine)
     with engine.begin() as connection:
@@ -471,7 +471,23 @@ def _reopen_simulated_offers(connection) -> None:
                         "candidate_link_sha256": hashlib.sha256(token.encode()).hexdigest() if token else None}))
 
 
-def _repair_resume_scores(connection) -> None:
+def _scoring_requirements_changed(snapshot, scores) -> bool:
+    """同一版 JD 的计分项也可能随解析规则变化。只比较条款，不按分数判断。"""
+    from app.ai.prompts import ScoringInputError, build_scoring_contract
+
+    if not snapshot.get("job"):
+        return False
+    try:
+        contract = build_scoring_contract(snapshot)
+    except ScoringInputError:
+        return True
+    current = {r["id"]: r["text"] for d in contract if d["weight"] for r in d["requirements"]}
+    former = {r["id"]: r["requirement"] for d in scores for r in d.get("criteria") or []
+              if "id" in r and "requirement" in r}
+    return not current or bool(former and former != current)
+
+
+def _repair_resume_scores(connection, *, upgraded_v14: bool) -> None:
     """只在升级时比对旧评估，避免列表和导出逐行读取大快照。"""
     from sqlalchemy.orm import Session
     from app.models import Application, AuditLog, Candidate, Evaluation
@@ -484,13 +500,14 @@ def _repair_resume_scores(connection) -> None:
     edited = select(AuditLog.entity_id).filter_by(entity_type="candidate", action="candidate.supplemented")
     with account_scope(None), Session(connection) as session:
         for person in session.scalars(select(Candidate).where(Candidate.id.in_(multiple), Candidate.id.in_(edited))):
-            recover_shared_resume_edits(session, person)
-        scores = select(Evaluation).join(Evaluation.application).where(
-            Evaluation.is_stale.is_(False), Evaluation.owner_user_id.is_not_distinct_from(Application.owner_user_id),
-            or_(Application.candidate_id.in_(multiple), Application.extra_data["manual_chat"].as_string() == ""))
-        for score in session.scalars(scores.execution_options(yield_per=100)):
+            recover_shared_resume_edits(session, person, upgraded_v14=upgraded_v14)
+        check_resume = or_(Application.candidate_id.in_(multiple), Application.extra_data["manual_chat"].as_string() == "")
+        scores = select(Evaluation, check_resume).join(Evaluation.application).where(
+            Evaluation.is_stale.is_(False), Evaluation.owner_user_id.is_not_distinct_from(Application.owner_user_id))
+        for score, check_facts in session.execute(scores.execution_options(yield_per=100)):
             old = score.input_snapshot or {}
-            if old.get("candidate") and resume_input_changed(old, matching_input(score.application)):
+            if (_scoring_requirements_changed(old, score.scores) or
+                    (check_facts and old.get("candidate") and resume_input_changed(old, matching_input(score.application)))):
                 score.is_stale = True
                 score.updated_at = Evaluation.updated_at
         session.flush()
@@ -593,9 +610,14 @@ def finish_upgrade(engine: Engine) -> list[dict]:
                     correction = correction.where(table.c.status == "open")
                 connection.execute(correction.values(owner=users.c.username, updated_at=table.c.updated_at))
             connection.execute(text("INSERT INTO app_schema_versions(version) VALUES (13)"))
-        if not connection.scalar(text("SELECT 1 FROM app_schema_versions WHERE version=14")):
-            _repair_resume_scores(connection)
+        # v15 修正 v14 的跨岗追加和旧计分项。从更早版本升级只扫描一次。
+        versions = set(connection.scalars(text("SELECT version FROM app_schema_versions")))
+        if not {14, 15} <= versions:
+            _repair_resume_scores(connection, upgraded_v14=14 in versions)
+        if 14 not in versions:
             connection.execute(text("INSERT INTO app_schema_versions(version) VALUES (14)"))
+        if 15 not in versions:
+            connection.execute(text("INSERT INTO app_schema_versions(version) VALUES (15)"))
         if engine.dialect.name == "sqlite" and connection.exec_driver_sql("PRAGMA foreign_key_check").fetchone():
             raise ValueError("迁移后的外键检查未通过，请保留失败副本并从备份恢复")
     return duplicates

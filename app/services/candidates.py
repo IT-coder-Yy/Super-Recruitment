@@ -370,15 +370,31 @@ def _resume_edits(edit: AuditLog) -> dict:
             if k in after and before.get(k) != after[k] and (before or name in manual)}
 
 
-def resume_snapshot(application: Application | None, *, exclude_source_id: int | None = None,
-                    include_first: bool = False) -> dict | None:
-    """按投递读取独立简历，旧库只读恢复。返回 None 表示仍取候选人主档。"""
-    from app.services.imports import build_rule_parse
+def _apply_resume_edits(facts: dict, edit: AuditLog, fields: dict) -> None:
+    # 旧表单预填共用主档。保留了预填项时只应用增删，整栏替换和清空仍以人工修改为准。
+    before = (edit.before_data or {}).get("candidate") or {}
+    for key, values in fields.items():
+        previous, current = before.get(key) or [], facts.get(key) or []
+        if key == "project_experience" and current != previous:
+            # 分项编辑只改描述，旧名称和证据可能来自另一岗。只带入 HR 实际填写的内容。
+            values = [v if v in previous or v in current else _manual_project(experience_text(v)) for v in values]
+        if current != previous and any(v in values for v in previous):
+            kept = [v for v in current if v not in previous or v in values]
+            values = kept + [v for v in values if v not in previous and v not in kept]
+        facts[key] = values
 
+
+def resume_snapshot(application: Application | None, *, exclude_source_id: int | None = None) -> dict | None:
+    """按投递读取独立简历，旧库只读恢复。返回 None 表示仍取候选人主档。"""
     if application is None:
         return None
-    if stored := (application.extra_data or {}).get("confirmed_resume"):
-        return stored
+    return ((application.extra_data or {}).get("confirmed_resume")
+            or _source_resume(application, exclude_source_id=exclude_source_id))
+
+
+def _source_resume(application: Application, *, exclude_source_id: int | None = None,
+                   include_first: bool = False) -> dict | None:
+    from app.services.imports import build_rule_parse
 
     # 旧库只在首次建档时写入主档。来源在确认时创建，上传任务编号不代表确认顺序。
     sources = (s for s in application_sources(application) if s.id != exclude_source_id)
@@ -409,7 +425,7 @@ def resume_snapshot(application: Application | None, *, exclude_source_id: int |
             entity_id=application.candidate_id, action="candidate.supplemented", purged_at=None).where(
             sqlite_timestamp(AuditLog.created_at) >= sqlite_timestamp(source.created_at), ~other.exists())
         for edit in session.scalars(edits.order_by(AuditLog.id)):
-            resume["candidate"].update(_resume_edits(edit))
+            _apply_resume_edits(resume["candidate"], edit, _resume_edits(edit))
     return resume
 
 
@@ -436,23 +452,24 @@ def application_sources(application: Application) -> list[CandidateSource]:
             and s.candidate_id == application.candidate_id]
 
 
-def recover_shared_resume_edits(session: Session, candidate: Candidate) -> None:
+def recover_shared_resume_edits(session: Session, candidate: Candidate, *, upgraded_v14: bool) -> None:
     """升级旧主档。只有同次修改留下的投递证据才能决定多岗修改的归属。"""
     apps = {a.id: a for a in candidate.applications if a.owner_user_id == candidate.owner_user_id and a.source_id}
     if len(apps) < 2:
         return
     first_source = min(a.source_id for a in apps.values())
-    # 新版复投在确认时已独立。旧投递可能后来才经编辑保存快照，只参与判定，不覆盖。
+    # 新版复投在确认时已独立。旧库也可能已经运行过 v14，需保留之后的逐岗编辑。
     audit = select(AuditLog).where(AuditLog.owner_user_id == candidate.owner_user_id,
         sqlite_timestamp(AuditLog.created_at) >= sqlite_timestamp(candidate.created_at), AuditLog.purged_at.is_(None))
     events = audit.filter_by(entity_type="application").where(AuditLog.entity_id.in_(apps),
         AuditLog.action.in_(("application.chat_revised", "application.resume_revised")))
-    by_revision, independent = defaultdict(set), {}
+    by_revision, independent, revisions = defaultdict(set), {}, defaultdict(list)
     for event in session.scalars(events.order_by(AuditLog.id)):
         if event.action == "application.chat_revised":
             by_revision[event.actor, (event.after_data or {}).get("revision")].add(event.entity_id)
         else:
             independent.setdefault(event.entity_id, event.created_at)
+            revisions[event.entity_id].append(event)
     for app in apps.values():
         if not (app.extra_data or {}).get("confirmed_resume"):
             continue
@@ -460,13 +477,13 @@ def recover_shared_resume_edits(session: Session, candidate: Candidate) -> None:
         task = _confirmed_import(app, app.source) if app.source in sources else None
         if task and "evaluation_requested" in (task.summary_json or {}):
             independent[app.id] = app.created_at
-        else:
+        elif not upgraded_v14:
             if len(sources) > 1:
                 latest = max(s.created_at for s in sources)
                 independent[app.id] = min(latest, independent.get(app.id, latest))
             independent.setdefault(app.id, app.created_at)
     changes = audit.filter_by(entity_type="candidate", entity_id=candidate.id, action="candidate.supplemented")
-    recovered = {}
+    recovered, old_fields = {}, defaultdict(dict)
     for edit in session.scalars(changes.order_by(AuditLog.id)):
         fields = _resume_edits(edit)
         active = {aid: a for aid, a in apps.items() if a.created_at <= edit.created_at
@@ -478,25 +495,41 @@ def recover_shared_resume_edits(session: Session, candidate: Candidate) -> None:
         targets = (by_revision.get((edit.actor, revision)) if revision else None) or active
         target = (edit.details or {}).get("application_id") or (next(iter(targets)) if len(targets) == 1 else None)
         for app in active.values():
-            if app.id in independent or any(s.created_at > edit.created_at for s in application_sources(app)):
+            # 首次升级只回填缺失的快照，已升过 v14 时只复核已有快照。
+            if bool((app.extra_data or {}).get("confirmed_resume")) != upgraded_v14:
+                continue
+            if any(s.created_at > edit.created_at for s in application_sources(app)):
                 continue
             if app.id not in recovered:
                 # 主档只来自首次投递，其他岗缺失预览和原件时不能照搬。
                 prior = app.source_id == first_source and (edit.before_data or {}).get("candidate")
-                original = resume_snapshot(app, include_first=not prior)
+                original = _source_resume(app, include_first=not prior)
                 if not original and prior:
                     original = build_resume_snapshot(edit.before_data, app.source_id)
                 recovered[app.id] = original or {"resume_source_id": app.source_id, "confirmed": False,
                                                  "candidate": {"skills": [], "project_experience": []}}
             resume = recovered[app.id]
             if app.id == target:
-                resume["candidate"].update(fields)
+                old_fields[app.id].update(fields)
+                _apply_resume_edits(resume["candidate"], edit, fields)
                 for key in fields:
                     resume.get("unassigned_edits", {}).pop(key, None)
             elif not target:
                 resume.setdefault("unassigned_edits", {}).update(dict.fromkeys(fields, edit.id))
     for aid, resume in recovered.items():
         app = apps[aid]
+        if stored := (app.extra_data or {}).get("confirmed_resume"):
+            # 只修复能逐项匹配 v14 错误快照的字段，再按顺序重放该岗后续的人工修改。
+            edits = revisions[aid]
+            initial = (edits[0].before_data if edits else stored) or {}
+            fixes = {k: resume["candidate"][k] for k, v in old_fields[aid].items()
+                     if (initial.get("candidate") or {}).get(k) == v and resume["candidate"][k] != v}
+            if not fixes:
+                continue
+            for edit in edits:
+                _apply_resume_edits(fixes, edit, {k: v for k, v in _resume_edits(edit).items() if k in fixes})
+            resume = deepcopy(stored)
+            resume["candidate"].update(fixes)
         app.extra_data = {**(app.extra_data or {}), "confirmed_resume": resume}
         app.updated_at = Application.updated_at
 
@@ -547,6 +580,10 @@ def separate_experiences(descriptions: list[str]) -> bool:
             or len({text.strip() for text in descriptions}) != len(descriptions))
 
 
+def _manual_project(text: str) -> dict:
+    return {"name": "人工确认经历", "description": text, "evidence": text}
+
+
 def _edited_projects(projects: list[dict], text: str, items: list[str] | None) -> list[dict]:
     descriptions = [experience_text(project) for project in projects]
     result = []
@@ -569,7 +606,7 @@ def _edited_projects(projects: list[dict], text: str, items: list[str] | None) -
     for line in text.splitlines():
         line = line.strip()
         if line:
-            result.append(saved.pop(line, None) or {"name": "人工确认经历", "description": line, "evidence": line})
+            result.append(saved.pop(line, None) or _manual_project(line))
     return result
 
 

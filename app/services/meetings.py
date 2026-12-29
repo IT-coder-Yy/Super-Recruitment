@@ -4,17 +4,18 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select, update
 from sqlalchemy.orm import Session
 
 from app.adapters.tencent_meeting import CLOSED_STATES, MeetingError, MeetingQuotaError, TencentMeetingAdapter, verified_meeting
 from app.config import session_secret
-from app.models import (Application, ApplicationStatus, Candidate, Interview, InterviewSlot, InterviewSlotStatus,
-                        InterviewStatus, Notification, NotificationStatus)
+from app.models import (Application, ApplicationStatus, Candidate, FollowUpStatus, FollowUpTask, Interview,
+                        InterviewSlot, InterviewSlotStatus, InterviewStatus, Notification, NotificationStatus)
+from app.services.auth import current_actor
 from app.services.scheduling import (DEFAULT_BUFFER_MINUTES, BookingTokenError, create_booking_token, is_slot_available,
                                      verify_booking_token)
 from app.services.workflow import add_interview_slot, lock_record, transition_application, write_audit_log
-from app.workbench import appointment_time
+from app.workbench import appointment_time, calendar_end
 
 
 CREATION_PENDING = {"real_creating", "real_unknown"}
@@ -26,6 +27,8 @@ def meeting_entry(interview: Interview | None) -> tuple[str | None, str | None]:
     """历史链接只作记录。超过预定时间不代表已核实外部会议结束。"""
     if not interview or interview.meeting_status != "real_created":
         return None, None
+    if interview.status == InterviewStatus.NO_SHOW:
+        return None, "候选人未到场，请核实腾讯会议是否已结束"
     if not interview.meeting_url or (interview.meeting_request or {}).get("ended"):
         return None, "腾讯会议已结束"
     if interview.confirmed_end_at and appointment_time(interview.confirmed_end_at) <= datetime.now(timezone.utc):
@@ -103,17 +106,25 @@ def _same_resource(interview: Interview):
     room = (interview.meeting_request or {}).get("location")
     if room:
         match |= func.trim(Interview.meeting_request["location"].as_string()).collate("NOCASE") == room.strip()
+    # 一人可投递多个岗位。只按本账号的档案编号判断，不在账号间匹配姓名或联系方式。
+    match |= Interview.application_id.in_(select(Application.id).where(
+        Application.owner_user_id == interview.owner_user_id,
+        Application.candidate_id == interview.application.candidate_id,
+    ))
     return match
 
 
 def occupied_intervals(session: Session, interview: Interview | None = None) -> list[dict]:
     request = Interview.meeting_request
+    # 线上会议在平台核实结束之前仍保留原占用，即便已提交提前反馈。
+    end_at = case((Interview.meeting_status == "real_created", Interview.confirmed_end_at), else_=calendar_end())
     query = select(
-        Interview.confirmed_start_at, Interview.confirmed_end_at, Interview.meeting_status,
+        Interview.confirmed_start_at, end_at, Interview.meeting_status,
         request["start_time"].as_string(), request["end_time"].as_string(),
         request["change", "start_time"].as_string(), request["change", "end_time"].as_string(),
     ).where(
         Interview.status != InterviewStatus.CANCELLED,
+        (Interview.status != InterviewStatus.NO_SHOW) | (Interview.meeting_status == "real_created"),
         (Interview.confirmed_start_at.is_not(None)) | Interview.meeting_status.in_(PENDING),
     )
     if interview is not None:
@@ -123,6 +134,8 @@ def occupied_intervals(session: Session, interview: Interview | None = None) -> 
         rows = session.execute(query)
     intervals = []
     for start, end, status, held_start, held_end, new_start, new_end in rows:
+        if start and end and end <= start:
+            continue
         if start:
             intervals.append({"start_at": start, "end_at": end})
         elif held_start:
@@ -141,6 +154,18 @@ def available_slots(session: Session, interview: Interview) -> list[InterviewSlo
         if slot.status == InterviewSlotStatus.AVAILABLE and appointment_time(slot.start_at) > now
         and is_slot_available(slot.start_at, slot.end_at, busy, buffer_minutes=DEFAULT_BUFFER_MINUTES)
     ), key=lambda slot: slot.start_at)
+
+
+def release_slots(interview: Interview) -> None:
+    for slot in interview.slots:
+        slot.status = InterviewSlotStatus.RELEASED
+
+
+def resolve_feedback_reminders(session: Session, interview: Interview, now: datetime) -> None:
+    session.execute(update(FollowUpTask).where(
+        FollowUpTask.target_type == "application", FollowUpTask.target_id == interview.application_id,
+        FollowUpTask.rule_code == "interview_feedback_pending", FollowUpTask.status == FollowUpStatus.OPEN,
+    ).values(status=FollowUpStatus.RESOLVED, resolved_at=now))
 
 
 def complete_booking(session: Session, interview: Interview, slot: InterviewSlot, url: str | None):
@@ -259,7 +284,8 @@ def reconcile_booking(session: Session, interview_id: int, *, meeting_code: str 
     interview = lock_record(session, Interview, interview_id)
     if interview.meeting_status in CHANGE_PENDING:
         return reconcile_change(session, interview)
-    closing = interview.status == InterviewStatus.COMPLETED and interview.meeting_status == "real_created"
+    prior_status = interview.status
+    closing = prior_status in {InterviewStatus.COMPLETED, InterviewStatus.NO_SHOW} and interview.meeting_status == "real_created"
     if interview.meeting_status in {"real_created", "real_closed"} and not closing:
         return interview
     if closing and not interview.meeting_id:
@@ -288,31 +314,60 @@ def reconcile_booking(session: Session, interview_id: int, *, meeting_code: str 
         raise MeetingError("查询未确认已有会议，保留占用；请核实，不会自动重建") from None
     if closing:
         interview = lock_record(session, Interview, interview_id)
-        if (interview.meeting_status != "real_created" or interview.status != InterviewStatus.COMPLETED
+        if (interview.meeting_status != "real_created" or interview.status != prior_status
                 or interview.meeting_id != meeting_id or interview.meeting_request != snapshot):
             raise ValueError("会议记录已变化，请刷新后重新核实")
         interview.meeting_status = "real_closed"
+        release_slots(interview)
         _audit(session, interview, "closed", meeting_id=meeting_id, status=result["status"])
         session.commit()
         return interview
     return _accept_result(session, interview_id, snapshot, result)
 
 
-def change_booking(session: Session, interview_id: int, *, action: str, revision: str,
-                   reason: str, start_at: datetime | None = None, end_at: datetime | None = None):
-    """HR显式改期/取消；持久化操作版本，重复表单不能再次发出写请求。"""
+def _record_no_show(session: Session, interview: Interview, reason: str, now: datetime):
+    """只登记缺席，已开始的线上会议仍需单独核实结束。"""
+    actor = current_actor.get() or "HR"
+    record = {"reason": reason, "actor": actor, "recorded_at": appointment_time(now).isoformat()}
+    interview.status = InterviewStatus.NO_SHOW
+    interview.calendar_status = "local_no_show"
+    interview.meeting_request = {**interview.meeting_request, "no_show": record, "revision": uuid4().hex}
+    if interview.meeting_status == "onsite_confirmed":
+        interview.meeting_status = "onsite_no_show"
+        release_slots(interview)
+    transition_application(session, interview.application_id, ApplicationStatus.INTERVIEW_PENDING,
+                           actor=actor, is_human_action=True, reason=reason)
+    resolve_feedback_reminders(session, interview, now)
+    write_audit_log(session, actor=actor, action="interview.no_show", entity_type="interview",
+                    entity_id=interview.id, after_data=record)
+    session.commit()
+    return interview
+
+
+def change_booking(session: Session, interview_id: int, *, action: str, revision: str, reason: str,
+                   start_at: datetime | None = None, end_at: datetime | None = None,
+                   no_show_confirmed: bool = False):
+    """HR 改期、取消或登记未到场，重复表单不能再次发出写请求。"""
     interview = lock_record(session, Interview, interview_id)
     snapshot = dict(interview.meeting_request or {})
     onsite = interview.meeting_status == "onsite_confirmed"
-    if (interview.status != InterviewStatus.CONFIRMED or interview.feedback
+    if (interview.status != InterviewStatus.CONFIRMED or interview.feedback or not interview.confirmed_start_at
             or interview.application.status != ApplicationStatus.INTERVIEW_CONFIRMED
             or not (onsite or (interview.meeting_status == "real_created" and interview.meeting_id))
             or not revision or revision != snapshot.get("revision", snapshot.get("attempt_id"))):
         raise ValueError("会议状态或操作版本已变化，请刷新；结果未知时只能查询核实")
+    now = datetime.now(timezone.utc)
+    started = appointment_time(interview.confirmed_start_at) <= now
+    if action == "no_show":
+        if not started:
+            raise ValueError("面试尚未开始，请协商改期或取消")
+        if not no_show_confirmed or not reason.strip():
+            raise ValueError("请先核实本轮未面试并填写未到场原因")
+        return _record_no_show(session, interview, reason.strip(), now)
     if action not in {"update", "cancel"} or not reason.strip():
         raise ValueError("请选择改期或取消，并填写原因")
-    if appointment_time(interview.confirmed_start_at) <= datetime.now(timezone.utc):
-        raise ValueError("已到开始时间的面试不能在此改期或取消，请与候选人核实")
+    if started:
+        raise ValueError("已到开始时间的面试不能在此改期或取消。若已核实未面试，请刷新后登记未到场")
     change = {"id": uuid4().hex, "action": action, "reason": reason.strip()[:300]}
     if action == "update":
         if start_at is None or end_at is None:
@@ -399,8 +454,7 @@ def _apply_change(session, interview, snapshot, change):
         interview.status = InterviewStatus.CANCELLED
         interview.meeting_status = "onsite_cancelled" if snapshot.get("mode") == "onsite" else "real_cancelled"
         interview.calendar_status, interview.booking_token = "local_cancelled", None
-        for slot in interview.slots:
-            slot.status = InterviewSlotStatus.RELEASED
+        release_slots(interview)
         transition_application(session, interview.application_id, ApplicationStatus.INTERVIEW_PENDING,
                                actor="HR", is_human_action=True, reason=change["reason"])
     else:

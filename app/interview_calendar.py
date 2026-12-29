@@ -9,7 +9,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.models import Application, Interview, InterviewStatus, Job
-from app.workbench import appointment_time, month_day_label
+from app.workbench import appointment_time, calendar_end, month_day_label, on_calendar
 
 
 def build_interview_calendar(
@@ -29,20 +29,21 @@ def build_interview_calendar(
         raise ValueError("所选日期不属于当前月份")
 
     # 排期在SQLite中保存北京时间钟面值，与首页今日面试保持相同口径。
-    interviews = session.scalars(select(Interview).join(Interview.application).join(Application.job).options(
+    scheduled_end = calendar_end()
+    interviews = session.execute(select(Interview, scheduled_end).join(Interview.application).join(Application.job).options(
         joinedload(Interview.application).joinedload(Application.candidate),
         joinedload(Interview.application).joinedload(Application.job),
     ).where(
-        Interview.status.in_([InterviewStatus.CONFIRMED, InterviewStatus.COMPLETED]),
+        on_calendar(),
         Interview.confirmed_start_at < datetime.combine(next_month, time.min),
-        or_(Interview.confirmed_end_at > datetime.combine(first, time.min),
+        or_(scheduled_end > datetime.combine(first, time.min),
             Interview.confirmed_start_at >= datetime.combine(first, time.min)),
         True if recruitment_type == "all" else Job.recruitment_type == recruitment_type,
     ).order_by(Interview.confirmed_start_at, Interview.id)).all()
     events = defaultdict(list)
-    for interview in interviews:
+    for interview, end_at in interviews:
         start = appointment_time(interview.confirmed_start_at)
-        end = appointment_time(interview.confirmed_end_at) if interview.confirmed_end_at else start
+        end = appointment_time(end_at) if end_at else start
         event = {
             "id": interview.id,
             "name": interview.application.candidate.name or "待补充姓名",

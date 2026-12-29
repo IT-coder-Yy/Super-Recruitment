@@ -77,7 +77,8 @@ def test_beijing_times_cross_midnight_in_audit_and_exports(env):
         row = make_application(db, ApplicationStatus.CAPTURED)
         row.applied_at, row.updated_at = applied, applied.replace(hour=16)
         db.add(AuditLog(actor="经办人", action="保存", entity_type="application", entity_id=row.id, created_at=row.updated_at))
-        db.add(Interview(application_id=row.id, confirmed_start_at=datetime(2026, 12, 2, 9, 5)))
+        db.add(Interview(application_id=row.id, status=InterviewStatus.CONFIRMED,
+                         confirmed_start_at=datetime(2026, 12, 2, 9, 5)))
     assert run_followups(factory, now=applied + timedelta(hours=5)) == 1
     follow = client.get("/follow-ups").text
     assert "2026-12-01 13:05" in follow and "北京时间" in follow

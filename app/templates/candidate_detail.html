@@ -4,12 +4,11 @@
 {% block page_subtitle %}在同一处查看资料、核对评估证据并推进招聘流程{% endblock %}
 {% block topbar_actions %}<a class="button" href="/candidates">返回候选人</a>{% endblock %}
 {% block content %}
-{% set selected_id = request.query_params.get('application_id', '')|int %}
-{% set current = (rows|selectattr('id', 'equalto', selected_id)|first) or (rows[0] if rows else none) %}
 <div class="workflow-page detail-layout">
   <div class="stack">
     {% if exam_receipt %}<p class="notice" role="status">{{ exam_receipt }}</p>{% endif %}
     {% if other_owner_notice %}<p class="notice notice-warning" role="status">{{ other_owner_notice }}可以继续投递。</p>{% endif %}
+    {% if candidate.archived %}<p class="notice notice-warning" role="status">档案已归档，所有投递均已从工作台和默认列表隐藏。请在「数据管理」中取消归档后继续。</p>{% endif %}
     <section class="work-surface">
       <div class="surface-body profile-hero">
         <span class="profile-avatar">{{ (candidate.name or '待')[:1] }}</span>
@@ -29,10 +28,18 @@
       {% if rows %}<nav class="application-switcher" aria-label="选择投递岗位">{% for row in rows %}<a class="{% if current and current.id == row.id %}is-active{% endif %}" href="/candidates/{{ candidate.id }}?application_id={{ row.id }}" {% if current and current.id == row.id %}aria-current="true"{% endif %}><strong>{{ row.job_title }}</strong><span>{{ row.recruitment_type_label }} · {{ row.status_label }}</span></a>{% endfor %}</nav>{% endif %}
     </section>
 
+    {% if profile.unassigned %}
+    <div class="notice notice-warning"><span>
+      旧版人工修改未记录所属岗位，不会自动用于本岗新评估。请在“补充资料”中填写适用内容，或勾选保留本岗资料后保存。
+      {% if 'skills' in profile.unassigned %}<br>旧档技能　{{ profile.unassigned.skills|join('、') or '已清空' }}{% endif %}
+      {% if 'project_experience' in profile.unassigned %}<br>旧档经历　{{ profile.unassigned.project_experience|map(attribute='description')|join('；') or '已清空' }}{% endif %}
+    </span></div>
+    {% endif %}
     <details class="work-surface workflow-disclosure">
       <summary><span><strong>补充资料</strong><small>{% if profile.missing_fields %}{{ profile.missing_fields|length }} 项信息待补充{% else %}修正联系方式、技能与沟通记录{% endif %}</small></span><span class="muted">编辑</span></summary>
       <div class="surface-body">
         <form method="post" action="/api/candidates/{{ candidate.id }}/supplement"><input type="hidden" name="version" value="{{ (candidate.structured_data or {}).get('revision',0) }}">{% if current %}<input type="hidden" name="application_id" value="{{ current.id }}">{% endif %}
+          {% if profile.structured.resume_source_id %}<p class="muted">技能和经历只修改本次投递的简历。姓名、联系方式和备注由所有投递共用。</p>{% endif %}
           <div class="form-grid">
             <div class="field"><label for="supplement-name">姓名</label><input class="input" id="supplement-name" name="name" value="{{ candidate.name or '' }}" placeholder="待补充姓名"></div>
             <div class="field"><label for="supplement-phone">手机号</label><input class="input" type="tel" id="supplement-phone" name="phone" value="{{ candidate.phone or '' }}" placeholder="待补充手机号"></div>
@@ -53,6 +60,9 @@
           <div class="field"><label for="supplement-chat">聊天摘要</label><textarea class="textarea" id="supplement-chat" name="chat_summary" placeholder="补充初步沟通、到岗时间、意向城市等">{{ profile.chat_summary if profile.chat_summary != '暂无聊天记录，本地上传任务可后续补充。' else '' }}</textarea></div>
           <div class="field"><label for="supplement-note">备注</label><textarea class="textarea" id="supplement-note" name="note" placeholder="仅内部可见的补充备注">{{ profile.note if profile.note is defined else '' }}</textarea></div>
           <small class="muted">更正姓名或邮箱会撤销原待预约链接和 Offer 链接。请重新核对收件人，未答复的 Offer 需重新审批。</small>
+          {% if profile.unassigned %}
+          <label><input type="checkbox" name="keep_current_resume"> 已核对旧档，保留本岗技能和经历</label>
+          {% endif %}
           <div class="form-actions"><button class="button button-primary" type="submit">保存补充资料</button></div>
         </form>
       </div>
@@ -82,10 +92,10 @@
             <div class="info-grid">
               <div class="info-item"><span>可到岗/可面试</span><strong>{{ profile.availability }}</strong></div>
               <div class="info-item"><span>缺失字段</span><strong>{{ profile.missing_fields|join('；') if profile.missing_fields else '无明显缺失' }}</strong></div>
-              <div class="info-item"><span>数据来源</span><strong>{{ candidate.sources|length }} 条来源记录</strong></div>
+              <div class="info-item"><span>本次投递来源</span><strong>{{ profile.sources|length }} 条来源记录</strong></div>
             </div>
-            {% for source in candidate.sources if source.raw_resume %}
-            <details class="technical-details"><summary>简历原文 · 来源 #{{ source.id }} · {{ source.channel or source.platform }}</summary><pre>{{ source.raw_resume }}</pre></details>
+            {% for source in profile.sources if source.raw_resume %}
+            <details class="technical-details"><summary>{% if profile.structured.resume_source_id %}{{ "当前" if profile.structured.resume_source_id == source.id else "历史" }}{% endif %}简历原文 · 来源 #{{ source.id }} · {{ source.channel or source.platform }}</summary><pre>{{ source.raw_resume }}</pre></details>
             {% endfor %}
             {% if profile.warnings %}
             <div class="notice notice-warning">
@@ -151,9 +161,11 @@
 
         <section class="tab-panel" data-tab-panel="evaluation">
           {% for e in evaluation_history if current and e.application_id == current.id %}
-          <details class="technical-details"><summary>评估 #{{ e.id }} · {{ e.model }} · 规则 {{ e.evaluation_version }} · {{ e.total_score }} 分 · {{ '已过期' if e.is_stale else '已保存' }} · {{ e.created_at|beijing_label }}</summary><p>{{ e.reason }}</p><pre>{{ e.input_snapshot|default({'说明':'历史输入版本未记录'},true)|tojson(indent=2) }}</pre></details>
+          <details class="technical-details"><summary>评估 #{{ e.id }} · {{ e.model }} · 规则 {{ e.evaluation_version }} · {{ e.total_score }} 分 · {{ '已过期' if e.needs_reevaluation else '已保存' }} · {{ e.created_at|beijing_label }}</summary><p>{{ e.reason }}</p><pre>{{ e.input_snapshot|default({'说明':'历史输入版本未记录'},true)|tojson(indent=2) }}</pre></details>
           {% endfor %}
-          {% if current and current.dimensions %}
+          {% if current and current.evaluation_running %}
+          <p class="notice" role="status">已入库，正在进行 AI 评估。可稍后刷新查看结果。</p>
+          {% elif current and current.dimensions %}
           <div class="stack">
             <div class="notice">
               <svg class="icon" aria-hidden="true"><use href="/static/icons.svg#spark"/></svg>
@@ -201,9 +213,18 @@
 
         <section class="tab-panel" data-tab-panel="interview">
           <div class="info-grid">
-            <div class="info-item"><span>面试时间（北京）</span><strong>{{ (current.interview_time|appointment_time).strftime('%Y-%m-%d %H:%M') if current and current.interview_time else '未确认' }}</strong></div>
-            <div class="info-item"><span>面试方式</span><strong>{% if current and current.meeting_status == "mock_created" %}历史模拟会议{% elif current and current.meeting_status == 'real_closed' %}腾讯会议已结案{% elif current and current.meeting_url %}<a href="{{ current.meeting_url }}">打开腾讯会议</a>{% elif current and current.meeting_notice %}{{ current.meeting_notice }}{% elif current and current.meeting_status == 'onsite_confirmed' %}线下面试已确认{% elif current and current.meeting_status == 'onsite_cancelled' %}线下面试已取消{% else %}待确认{% endif %}</strong></div>
-            <div class="info-item"><span>面试安排</span><strong><a href="/interviews?recruitment_type={{ current.recruitment_type if current else recruitment_type }}">查看排期与反馈</a></strong></div>
+            {% set previous = {'completed': '已完成', 'cancelled': '已取消', 'no_show': '未到场'} %}
+            <div class="info-item"><span>面试时间（北京）</span><strong>{{ (current.interview_time|appointment_time).strftime('%Y-%m-%d %H:%M') if current and current.interview_time else previous.get(current.interview_status if current else '', '未确认') }}</strong></div>
+            <div class="info-item"><span>面试方式</span><strong>
+              {% if current and current.meeting_status == 'mock_created' %}历史模拟会议
+              {% elif current and current.meeting_status == 'real_closed' %}腾讯会议已结案
+              {% elif current and current.meeting_url %}<a href="{{ current.meeting_url }}">打开腾讯会议</a>
+              {% elif current and current.meeting_notice %}{{ current.meeting_notice }}
+              {% elif current and current.meeting_status in ['onsite_confirmed', 'onsite_cancelled', 'onsite_no_show'] %}线下面试{{ previous.get(current.interview_status, '已确认') }}
+              {% elif current and current.meeting_status == 'real_cancelled' %}腾讯会议已取消
+              {% else %}待确认{% endif %}
+            </strong></div>
+            <div class="info-item"><span>面试安排</span><strong><a href="/interviews?recruitment_type={{ current.recruitment_type if current else recruitment_type }}{% if current and current.interview_id %}&amp;interview_id={{ current.interview_id }}#interview-{{ current.interview_id }}{% endif %}">查看排期与反馈</a></strong></div>
           </div>
         </section>
 
@@ -224,7 +245,7 @@
         <section class="tab-panel" data-tab-panel="technical">
           <details class="technical-details">
             <summary>结构化 JSON、解析器输出和调试数据</summary>
-            <pre>{{ candidate.structured_data|default({}, true)|tojson(indent=2) }}</pre>
+            <pre>{{ profile.structured|tojson(indent=2) }}</pre>
           </details>
         </section>
       </div>
@@ -242,11 +263,12 @@
       <div class="surface-body">
         <div class="decision-bar">
           <p>AI 只提供辅助意见，最终决定由 HR 或面试官作出。</p>
-          {% if row.evaluation_stale %}<p class="notice notice-warning">资料或 JD 已更新，旧评估已过期，请重评后再复核。</p>{% endif %}
-          {% if row.evaluation_attempt and row.evaluation_attempt.status == 'failed' %}<p class="notice notice-warning">评估尝试 #{{ row.evaluation_attempt.id }} 失败：{{ row.evaluation_attempt.error }}。下方保留原评估，可重新评估。</p>{% endif %}
+          {% if row.evaluation_running %}<p class="notice" role="status">已入库，正在进行 AI 评估。可稍后刷新查看结果。</p>{% endif %}
+          {% if row.evaluation_stale %}<p class="notice notice-warning">资料、JD 或评分规则已更新，旧评估已过期，请重评后再复核。</p>{% endif %}
+          {% if row.evaluation_attempt and row.evaluation_attempt.status == 'failed' %}<p class="notice notice-warning">评估尝试 #{{ row.evaluation_attempt.id }} 失败：{{ row.evaluation_attempt.error }}。{% if row.evaluation_id %}原评估已保留，可重新评估。{% endif %}</p>{% endif %}
           <p class="muted">测评：{{ {'passed':'通过','failed':'不通过','skipped':'跳过'}.get(row.exam_decisions.get('assessment',{}).get('result'), '历史未记录 / 未办理') }}；笔试：{{ {'passed':'通过','failed':'不通过','skipped':'跳过'}.get(row.exam_decisions.get('written',{}).get('result'), '历史未记录 / 未办理') }}</p>
           <div class="button-row">
-            {% if ai_enabled %}<form method="post" action="/api/applications/{{ row.id }}/evaluate"><button class="button" type="submit">运行 AI 评估</button></form>
+            {% if ai_enabled and not row.evaluation_running %}<form method="post" action="/api/applications/{{ row.id }}/evaluate"><button class="button" type="submit">运行 AI 评估</button></form>
             {% elif row.can_screen_manually %}<p class="muted">AI 未启用，可直接人工初筛。{% if current_user.is_admin %}<a href="/settings">设置模型</a>{% endif %}</p>{% endif %}
             {% if row.can_screen_manually %}
             {% include '_manual_screening.html' %}
@@ -278,8 +300,8 @@
       <div class="context-item"><span>应聘岗位</span><strong>{{ current.job_title if current else '暂无投递' }}</strong></div>
       <div class="context-item"><span>当前阶段</span><strong>{{ current.status_label if current else '暂无投递' }}</strong></div>
       <div class="context-item"><span>负责人</span><strong>{{ current.owner if current else '未分配' }}</strong></div>
-      <div class="context-item"><span>AI 总分</span><strong>{{ current.score if current and current.score is not none else ('待评估' if ai_enabled else '未启用') }}</strong></div>
-      <div class="context-item"><span>下一步动作</span><strong>{% if current and current.can_screen_manually %}核对简历，提交初筛结论{% elif current and current.status == 'evaluation_review' %}人工审核评估结果{% elif current and current.status == 'interview_pending' %}生成候选时段{% else %}按当前状态继续处理{% endif %}</strong></div>
+      <div class="context-item"><span>AI 总分</span><strong>{% if current and current.evaluation_running %}评估中{% elif current and current.evaluation_stale %}已过期，待重评{% else %}{{ current.score if current and current.score is not none else ('待评估' if ai_enabled else '未启用') }}{% endif %}</strong></div>
+      <div class="context-item"><span>下一步动作</span><strong>{% if current and current.evaluation_running %}稍后刷新查看评估{% elif current and current.can_screen_manually %}核对简历，提交初筛结论{% elif current and current.status == 'evaluation_review' %}人工审核评估结果{% elif current and current.status == 'interview_pending' %}生成候选时段{% else %}按当前状态继续处理{% endif %}</strong></div>
       <div class="context-item"><span>最近更新（北京）</span><strong>{{ (current.updated_at|beijing_time).strftime('%Y-%m-%d %H:%M') if current else '—' }}</strong></div>
       {% if current %}<a class="button button-primary" href="#application-{{ current.id }}">{{ '前往人工初筛' if current.can_screen_manually else '处理当前投递' }}</a>{% endif %}
       <details class="workflow-danger"><summary>数据管理</summary>

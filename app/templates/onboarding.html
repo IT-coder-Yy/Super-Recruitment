@@ -19,7 +19,14 @@
 {% if accepted %}<p>录用通知线下签署 · {{ '已签署' if registration.get('signed_offer_id') == accepted.id else '未登记' }} · <a href="/offers?offer_id={{ accepted.id }}&amp;recruitment_type={{ a.job.recruitment_type }}">查看 Offer</a></p>{% endif %}
 {% if a.status.value == 'onboarding' %}<form method="post" action="/api/applications/{{ a.id }}/onboarding" class="form-grid">
 <input type="hidden" name="version" value="{{ registration.get('revision',0) }}">
-<label class="field">办理操作<select class="select" name="action"><option value="update">登记 / 补充完成</option><option value="needs_supplement">需补充材料</option><option value="defer">延期入职</option><option value="withdraw">放弃入职</option><option value="join">独立确认实际到岗</option></select></label>
+{% set missing = registration.get('state') == 'needs_supplement' %}
+<label class="field">办理操作<select class="select" name="action">
+  <option value="update">{{ '保存登记，仍待补件' if missing else '登记 / 更新资料' }}</option>
+  {% if missing %}<option value="confirm_supplement">确认材料已补齐</option>
+  {% else %}<option value="needs_supplement">需补充材料</option>{% endif %}
+  <option value="defer">延期入职</option><option value="withdraw">放弃入职</option>
+  <option value="join" {% if missing %}disabled{% endif %}>独立确认实际到岗</option>
+</select>{% if missing %}<small>请先核实材料并选择「确认材料已补齐」，保存后再单独确认到岗。</small>{% endif %}</label>
 <label class="field">预计到岗日期<input class="input" type="date" name="expected_date" value="{{ registration.get('expected_date', accepted.report_time if accepted else '') }}"></label>
 <label class="field">报到地点<input class="input" name="location" value="{{ registration.get('location', accepted.report_location if accepted else '') }}"></label>
 <label class="field">实际到岗日期（到岗确认时填写）<input class="input" type="date" name="actual_date"></label>
@@ -30,7 +37,20 @@
 <section class="workflow-page work-surface workflow-table">
   <header class="surface-header"><div><h2 class="surface-title">入职事项 <span class="count-badge">{{ pager.total }}</span></h2><p class="card-subtitle">点击候选人姓名，查看这次投递的全部事项并办理入职。</p></div><a class="button button-sm" href="/offers?recruitment_type={{ recruitment_type }}">查看 Offer</a></header>
   <div class="table-wrap"><table class="data-table" id="onboardingTable"><thead><tr><th>入职事项</th><th>候选人 / 岗位</th><th>截止时间（北京时间）</th><th>状态</th><th class="action-cell">操作</th></tr></thead><tbody>
-    {% for task in tasks %}<tr><td><strong>{{ task.title }}</strong></td><td class="workflow-description"><a href="/onboarding?recruitment_type={{ task.offer.application.job.recruitment_type }}&amp;application_id={{ task.application_id }}">{{ task.offer.candidate_name }}</a><small>{{ task.offer.job_title }} · {{ recruitment_types[task.offer.application.job.recruitment_type] }}</small></td><td class="nowrap">{{ (task.due_at|beijing_time).strftime('%Y-%m-%d %H:%M') if task.due_at else '待确认' }}</td><td><span class="status {% if task.status.value == 'done' %}status-success{% elif task.status.value == 'open' %}status-warning{% else %}status-primary{% endif %}">{{ {'open':'待完成','done':'已完成','cancelled':'已取消'}.get(task.status.value, task.status.value) }}</span></td><td class="action-cell">{% if task.status.value == 'open' %}<form method="post" action="/api/onboarding/{{ task.id }}/complete"><button class="button button-primary button-sm" type="submit">确认完成</button></form>{% else %}<span class="muted">无需处理</span>{% endif %}</td></tr>
+    {% for task in tasks %}
+    {% set application = task.offer.application %}
+    {% set link = '/onboarding?recruitment_type=' ~ application.job.recruitment_type ~ '&application_id=' ~ task.application_id %}
+    <tr><td><strong>{{ task.title }}</strong></td>
+      <td class="workflow-description"><a href="{{ link }}">{{ application.candidate.name or '待补充姓名' }}</a><small>{{ task.offer.job_title }} · {{ recruitment_types[application.job.recruitment_type] }}</small></td>
+      <td class="nowrap">{{ (task.due_at|beijing_time).strftime('%Y-%m-%d %H:%M') if task.due_at else '待确认' }}</td>
+      <td><span class="status {% if task.status.value == 'done' %}status-success{% elif task.status.value == 'open' %}status-warning{% else %}status-primary{% endif %}">{{ {'open':'待完成','done':'已完成','cancelled':'已取消'}.get(task.status.value, task.status.value) }}</span></td>
+      <td class="action-cell">
+        {% if task.status.value != 'open' %}<span class="muted">无需处理</span>
+        {% elif (application.extra_data or {}).get('onboarding', {}).get('supplement_task_id') == task.id %}
+          <a class="button button-primary button-sm" href="{{ link }}#onboarding-{{ task.application_id }}">核实补件</a>
+        {% else %}<form method="post" action="/api/onboarding/{{ task.id }}/complete"><button class="button button-primary button-sm" type="submit">确认完成</button></form>{% endif %}
+      </td>
+    </tr>
     {% else %}<tr><td colspan="5"><div class="empty-state"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#checklist"/></svg><h3>暂无入职事项</h3><p>候选人接受 Offer 后，资料准备与到岗确认事项会出现在这里。</p><a class="button" href="/offers?recruitment_type={{ recruitment_type }}">查看 Offer 进度</a></div></td></tr>{% endfor %}
   </tbody></table></div>
   {% with page_label='入职事项' %}{% include "_candidate_pager.html" %}{% endwith %}

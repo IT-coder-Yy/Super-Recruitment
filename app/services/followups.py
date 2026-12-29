@@ -212,7 +212,9 @@ def _evaluate_rule(
             return None, 0
         return due_at, max(0, int((current - due_at).total_seconds()))
     if rule.mode == "upcoming":
-        if anchor < current or anchor > current + rule.threshold:
+        # 报到日期没有具体时刻，当天零点过后仍需提醒 HR 核实。
+        passed = anchor.date() < current.date() if rule.code == "onboarding_approaching" else anchor < current
+        if passed or anchor > current + rule.threshold:
             return None, 0
         return anchor, 0
     raise ValueError(f"未知跟进规则模式：{rule.mode}")

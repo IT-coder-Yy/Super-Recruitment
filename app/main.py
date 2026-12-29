@@ -48,7 +48,7 @@ from app.services import meetings
 from app.services.privacy import (expire_purged_audits, finish_file_removals, purge_candidate, purge_orphan_import,
                                   queue_upload_removals, rejected_copies)
 from app.ai.service import AIService
-from app.ai.prompts import EVALUATION_VERSION
+from app.ai.prompts import ScoringInputError
 from app.db import SessionLocal, get_db, init_db, session_scope
 from app.migrations import expire_backups
 from app.models import (
@@ -89,9 +89,12 @@ from app.workbench import (STAGES, appointment_time, build_workbench_context, la
 from app.interview_calendar import build_interview_calendar
 from app.services.auth import current_actor, current_user_id, normalize_username, verify_password
 from app.ownership import AccountAccessDenied, account_scope
-from app.services.candidates import (application_chat, candidate_for_edit, experience_text, normalize_name, normalize_phone,
-                                     other_owner_notice, revise_candidate, separate_experiences)
+from app.services.candidates import (application_chat, application_resume, application_sources, candidate_for_edit,
+                                     experience_text, normalize_name, normalize_phone, other_owner_notice,
+                                     revise_candidate, separate_experiences, set_candidate_archived)
 from app.services.exporter import export_recruitment_csv, export_recruitment_xlsx
+from app.services.evaluations import (EvaluationInProgress, evaluate_application_record, evaluation_summary,
+                                      import_evaluation_attempt)
 from app.services.imports import (
     confirm_import_task,
     create_file_import_task,
@@ -154,7 +157,7 @@ from app.services.workflow import (
 
 from contextlib import asynccontextmanager
 from apscheduler.schedulers.background import BackgroundScheduler
-from app.services.periodic import (REVIEW_RULES, REVIEW_STATUSES, archive_review_tasks, can_retry_followup,
+from app.services.periodic import (REVIEW_RULES, REVIEW_STATUSES, can_retry_followup,
                                    followup_application_id, recover_inflight, run_account_followups)
 
 
@@ -425,7 +428,8 @@ def _latest(items: list[Any]) -> Any | None:
 
 def _manual_screening_ids():
     return (select(Application.id).join(ImportTask, ImportTask.confirmed_application_id == Application.id)
-            .where(Application.status == ApplicationStatus.CAPTURED, ImportTask.status == ImportTaskStatus.CONFIRMED))
+            .where(Application.status == ApplicationStatus.CAPTURED, ImportTask.status == ImportTaskStatus.CONFIRMED,
+                   ~Application.evaluation_attempts.any(EvaluationAttempt.status == "running")))
 
 
 def _candidate_rows(session, candidate):
@@ -442,8 +446,16 @@ def _application_row(application: Application, can_screen_manually: bool) -> dic
     return row
 
 
+def _attempt_summary(attempt: EvaluationAttempt | None) -> dict[str, Any] | None:
+    if not attempt:
+        return None
+    return {"id": attempt.id, "status": attempt.status, "error": attempt.error, "evaluation_id": attempt.evaluation_id}
+
+
 def _summary_row(application, evaluation, attempt, interview, can_screen_manually=False) -> dict[str, Any]:
     meeting_url, meeting_notice = meetings.meeting_entry(interview)
+    running = bool(attempt and attempt.status == "running")
+    screening = running and application.status == ApplicationStatus.CAPTURED
     return {
         "id": application.id,
         "candidate_id": application.candidate_id,
@@ -454,22 +466,24 @@ def _summary_row(application, evaluation, attempt, interview, can_screen_manuall
         "recruitment_type": application.job.recruitment_type,
         "recruitment_type_label": RECRUITMENT_TYPES[application.job.recruitment_type],
         "status": application.status.value,
-        "status_label": STATUS_LABELS.get(application.status.value, application.status.value),
+        "status_label": "AI 评估中" if screening else STATUS_LABELS.get(application.status.value, application.status.value),
         "owner": application.owner or "未分配",
         "channel": application.channel or "未知",
         "score": evaluation.total_score if evaluation else None,
         "evaluation_id": evaluation.id if evaluation else None,
-        "can_screen_manually": can_screen_manually,
-        "evaluation_stale": (evaluation.is_stale or evaluation.evaluation_version != EVALUATION_VERSION) if evaluation else False,
+        "can_screen_manually": can_screen_manually and not running,
+        "evaluation_stale": evaluation.needs_reevaluation if evaluation else False,
         "evaluation_version": evaluation.evaluation_version if evaluation else None,
-        "evaluation_attempt": {"id": attempt.id, "status": attempt.status, "error": attempt.error} if attempt else None,
+        "evaluation_attempt": _attempt_summary(attempt),
+        "evaluation_running": running,
         "workflow_revision": (application.extra_data or {}).get("workflow_revision", 0),
         "exam_decisions": (application.extra_data or {}).get("exams", {}),
         "evaluation_reason": evaluation.reason if evaluation else None,
         "dimensions": evaluation.scores if evaluation else [],
         "missing_information": evaluation.missing_information if evaluation else [],
         "interview_id": interview.id if interview else None,
-        "interview_time": interview.confirmed_start_at if interview else None,
+        "interview_status": interview.status.value if interview else None,
+        "interview_time": interview.confirmed_start_at if interview and interview.status == InterviewStatus.CONFIRMED else None,
         "meeting_url": meeting_url,
         "meeting_notice": meeting_notice,
         "meeting_status": interview.meeting_status if interview else None,
@@ -487,7 +501,7 @@ def _applications_query(ids):
         .options(joinedload(Application.candidate).load_only(Candidate.name, Candidate.email, Candidate.phone),
                  joinedload(Application.job).load_only(Job.title, Job.recruitment_type),
                  defer(Evaluation.input_snapshot), defer(EvaluationAttempt.input_snapshot),
-                 load_only(Interview.id, Interview.confirmed_start_at, Interview.confirmed_end_at, Interview.meeting_url,
+                 load_only(Interview.id, Interview.status, Interview.confirmed_start_at, Interview.confirmed_end_at, Interview.meeting_url,
                            Interview.meeting_status, Interview.meeting_request))
         .order_by(Application.updated_at.desc(), Application.id.desc()))
 
@@ -529,16 +543,18 @@ def _candidate_page(session: Session, kind: str, params: CandidateListParams, *,
             "rows": _application_rows(session, ids=ids), "status_counts": counts, "job_options": jobs}
 
 
-def _candidate_profile(candidate: Candidate) -> dict[str, Any]:
-    structured = candidate.structured_data or {}
+def _candidate_profile(candidate: Candidate, application: Application | None = None) -> dict[str, Any]:
+    sources = application_sources(application) if application else candidate.sources
+    resume = application_resume(application)
+    structured = resume or candidate.structured_data or {}
     human_summary = structured.get("human_summary") if isinstance(structured, dict) else None
-    editable = candidate_for_edit(candidate)[0]["candidate"] if isinstance(structured, dict) else {}
+    editable = (resume or candidate_for_edit(candidate, sources=sources)[0])["candidate"] if isinstance(structured, dict) else {}
     skills = editable.get("skills") or []
     # 编辑框必须使用完整经历，摘要最多只有六条。
     projects = _profile_experiences(editable.get("project_experience"))
 
     raw_chat_lines: list[str] = []
-    for source in candidate.sources:
+    for source in sources:
         for message in source.raw_chat or []:
             content = message.get("content") if isinstance(message, dict) else None
             if content:
@@ -570,12 +586,14 @@ def _candidate_profile(candidate: Candidate) -> dict[str, Any]:
     if isinstance(skills, str):
         skills = [skills]
     if not headline:
-        latest_resume = next((source.raw_resume for source in candidate.sources if source.raw_resume), "")
+        latest_resume = next((source.raw_resume for source in sources if source.raw_resume), "")
         headline = latest_resume[:240] if latest_resume else "暂无简历摘要"
     if not chat_summary:
         chat_summary = "；".join(raw_chat_lines) if raw_chat_lines else "暂无聊天记录，本地上传任务可后续补充。"
 
     return {
+        "sources": sources,
+        "structured": structured,
         "headline": headline,
         "skills": skills,
         "education": education,
@@ -1038,19 +1056,25 @@ def _saved_exam_receipt(session: Session, application: Application, kind: str) -
 
 @app.get("/candidates/{candidate_id}")
 def candidate_detail(
-    candidate_id: int, request: Request, session: Session = Depends(get_db)
+    candidate_id: int, request: Request, application_id: int | None = None, session: Session = Depends(get_db)
 ):
     candidate = session.get(Candidate, candidate_id)
     if candidate is None:
         raise HTTPException(404, "候选人不存在")
     rows = _candidate_rows(session, candidate)
-    profile = _candidate_profile(candidate)
-    selected = next((a for a in candidate.applications if str(a.id) == request.query_params.get("application_id")), None)
+    selected = next((a for a in candidate.applications if a.id == application_id), None)
     kind = request.query_params.get("exam_receipt")
     exam_receipt = _saved_exam_receipt(session, selected, kind) if selected and kind in exams.KINDS else None
     selected = selected or next(iter(candidate.applications), None)
+    profile = _candidate_profile(candidate, selected)
     if selected:
         profile["chat_summary"] = application_chat(selected)
+        pending = ((selected.extra_data or {}).get("confirmed_resume") or {}).get("unassigned_edits")
+        if pending:
+            edits = session.scalars(select(AuditLog).filter_by(entity_type="candidate", entity_id=candidate.id,
+                action="candidate.supplemented").where(AuditLog.id.in_(pending.values()), AuditLog.purged_at.is_(None)))
+            profile["unassigned"] = {k: v for e in edits for k, v in (e.after_data or {}).get("candidate", {}).items()
+                                     if pending.get(k) == e.id}
     audits = session.scalars(
         select(AuditLog)
         .where(
@@ -1070,6 +1094,7 @@ def candidate_detail(
         other_owner_notice=other_owner_notice(session, candidate.name, candidate.phone),
         rejected_tasks=rejected_copies(session, candidate),
         profile=profile,
+        current=next((row for row in rows if row["id"] == selected.id), None) if selected else None,
         exam_receipt=exam_receipt,
         rows=rows,
         audits=audits,
@@ -1087,6 +1112,7 @@ def supplement_candidate_api(
     skills: str | None = Form(None),
     experience: str | None = Form(None),
     experience_items: list[str] | None = Form(None),
+    keep_current_resume: bool = Form(False),
     chat_summary: str | None = Form(None),
     note: str | None = Form(None),
     version: int = Form(...),
@@ -1100,6 +1126,8 @@ def supplement_candidate_api(
         "name": name, "phone": phone, "email": email, "skills": skills,
         "experience": experience, "experience_items": experience_items, "chat_summary": chat_summary, "note": note,
     }.items() if value is not None}
+    if keep_current_resume:
+        changes["keep_current_resume"] = True
     try:
         changed = revise_candidate(session, candidate, changes, version=version, application_id=application_id)
         message = "资料已保存"
@@ -1127,13 +1155,8 @@ def archive_candidate(candidate_id: int, archived: bool = Form(...), session: Se
     candidate = session.get(Candidate, candidate_id)
     if candidate is None:
         raise HTTPException(404, "候选人不存在")
-    if candidate.archived != archived:
-        candidate.archived = archived
-        session.flush()
-        archive_review_tasks(session, candidate.id, archived)
-        write_audit_log(session, actor="HR", action="candidate.archived" if archived else "candidate.restored",
-                        entity_type="candidate", entity_id=candidate.id)
-        session.commit()
+    set_candidate_archived(session, candidate, archived)
+    session.commit()
     return {"ok": True, "redirect": "/candidates?archived=" + str(archived).lower()}
 
 
@@ -1228,7 +1251,7 @@ def interviews_page(request: Request, only_pending: bool = Query(False, alias="p
     if only_pending:
         query = query.where(pending_feedback(now))
     elif not interview_id:
-        finished = Interview.status.in_((InterviewStatus.COMPLETED, InterviewStatus.CANCELLED))
+        finished = Interview.status.in_((InterviewStatus.COMPLETED, InterviewStatus.CANCELLED, InterviewStatus.NO_SHOW))
         # 保留未核实结案的线上会议，以及待重约或安排下一轮的最后一次预约。
         to_schedule = (Application.status.in_((ApplicationStatus.INTERVIEW_PENDING, ApplicationStatus.NEXT_ROUND))
                        & (Interview.id == latest_interview_id()))
@@ -1366,9 +1389,10 @@ def _onboarding_page(session, kind, params):
     if params.status:
         query = query.where(OnboardingTask.status == params.status)
     if keyword := params.q.strip():
-        query = query.where(or_(*(column.icontains(keyword, autoescape=True)
-                                  for column in (Offer.candidate_name, Offer.job_title, OnboardingTask.title))))
-    query = query.options(joinedload(OnboardingTask.offer).joinedload(Offer.application).joinedload(Application.job))
+        query = query.join(Application.candidate).where(or_(*(column.icontains(keyword, autoescape=True)
+            for column in (Candidate.name, Offer.job_title, OnboardingTask.title))))
+    query = query.options(joinedload(OnboardingTask.offer).joinedload(Offer.application).options(
+        joinedload(Application.job), joinedload(Application.candidate)))
     return _queue_page(session, query.order_by((OnboardingTask.status == OnboardingStatus.OPEN).desc(),
                                               Application.status != ApplicationStatus.ONBOARDING,
                                               OnboardingTask.due_at, OnboardingTask.id), params)
@@ -1716,14 +1740,13 @@ def list_import_tasks(page: int = Query(1, ge=1, le=2_147_483_647), session: Ses
 
 @app.get("/api/import/tasks/{task_id}")
 def get_import_task(task_id: int, session: Session = Depends(get_db)) -> dict[str, Any]:
-    from app.models import ImportTask
-
     task = session.get(ImportTask, task_id)
     if task is None:
         raise HTTPException(404, "导入任务不存在")
     payload, = current_import_previews(session, [task])
     if task.confirmed_application_id:
         payload["candidate_id"] = session.scalar(select(Application.candidate_id).where(Application.id == task.confirmed_application_id))
+        payload["evaluation_attempt"] = _attempt_summary(import_evaluation_attempt(session, task))
     return payload
 
 
@@ -1774,6 +1797,7 @@ async def supplement_import_api(task_id: int, request: Request, session: Session
 def confirm_import_task_api(
     task_id: int,
     start_evaluation: bool = Form(False),
+    restore_archived: bool = Form(False),
     version: int | None = Form(None),
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -1782,23 +1806,43 @@ def confirm_import_task_api(
             session,
             task_id,
             start_evaluation=start_evaluation,
+            restore_archived=restore_archived,
             version=version,
         )
         notice = other_owner_notice(session, application.candidate.name, application.candidate.phone)
-        session.commit()
-        evaluation_result, evaluation_error = None, None
-        if start_evaluation:
+        if application.candidate.archived:
+            notice += "档案已归档，请在候选人详情的「数据管理」中取消归档后继续。"
+        # confirm_import_task 已锁定本任务。首次评估与入库记录一起提交，重复确认只读取原尝试。
+        task = session.get(ImportTask, task_id)
+        summary = task.summary_json or {}
+        evaluation_result, evaluation_error = None, summary.get("evaluation_skipped")
+        if (start_evaluation and summary.get("evaluation_requested")
+                and not summary.get("evaluation_attempt_id") and not evaluation_error):
             try:
-                evaluation_result = _evaluate_application_record(session, application)
+                evaluation_result = evaluate_application_record(session, application, import_task=task)
+            except EvaluationInProgress:
+                # 同岗的另一份简历正在评分。本次仅入库，重放确认不能稍后悄悄开始评分。
+                evaluation_error = "入库时该投递已有其他评估，未重复调用模型。请核对最新资料后手动重评。"
+                task.summary_json = {**summary, "evaluation_skipped": evaluation_error}
             except ValueError as exc:
                 evaluation_error = str(exc)
+        attempt = import_evaluation_attempt(session, task)
+        if attempt and attempt.error:
+            evaluation_error = attempt.error
+        if attempt and attempt.evaluation_id and not evaluation_result:
+            evaluation = session.get(Evaluation, attempt.evaluation_id)
+            evaluation_result = evaluation_summary(evaluation, attempt, summary["evaluation_provider"])
+        session.commit()
+        if attempt and attempt.status == "running":
+            notice += "正在进行 AI 评估，请稍后刷新查看结果。"
+        elif evaluation_result:
+            notice += "AI 评估已完成，可查看评估记录。"
         return {
             "ok": True,
-            "message": "已确认入库，候选人和投递记录已创建。"
-            + notice
-            + ("AI 评估已完成，等待人工审核。" if evaluation_result else evaluation_error or ""),
+            "message": "已确认入库。" + notice + (evaluation_error or ""),
             "candidate_id": application.candidate_id,
             "application_id": application.id,
+            "evaluation_attempt": _attempt_summary(attempt),
             "evaluation": evaluation_result,
             "evaluation_error": evaluation_error,
             "candidate_url": f"/candidates/{application.candidate_id}?application_id={application.id}",
@@ -1834,22 +1878,22 @@ def candidates_api(request: Request, response: Response, filters: Annotated[Cand
 
 
 @app.get("/api/candidates/{candidate_id}")
-def candidate_api(candidate_id: int, session: Session = Depends(get_db)) -> dict[str, Any]:
+def candidate_api(candidate_id: int, application_id: int | None = None, session: Session = Depends(get_db)) -> dict[str, Any]:
     candidate = session.get(Candidate, candidate_id)
     if candidate is None:
         raise HTTPException(404, "候选人不存在")
+    selected = next((a for a in candidate.applications if application_id is None or a.id == application_id), None)
+    if application_id is not None and selected is None:
+        raise HTTPException(404, "投递记录不存在")
     return {
         "id": candidate.id,
         "name": candidate.name,
         "phone": candidate.phone,
         "email": candidate.email,
         "dedup_status": candidate.dedup_status.value,
-        "structured_data": candidate.structured_data,
+        "structured_data": application_resume(selected) or candidate.structured_data,
         "applications": _candidate_rows(session, candidate),
     }
-
-
-from app.services.evaluations import evaluate_application_record as _evaluate_application_record
 
 
 @app.post("/api/applications/{application_id}/parse")
@@ -1864,7 +1908,7 @@ def parse_application(
         str(item.get("content", "")) for item in (source.raw_chat or [])
     ) if source else ""
     # 已确认资料仅重新展示；解析不能覆盖人工事实或倒退招聘阶段。
-    structured = application.candidate.structured_data
+    structured = application_resume(application) or application.candidate.structured_data
     if not structured:
         structured = build_rule_parse(source.raw_resume if source else "", job_title=application.job.title, jd_text=application.job_version.jd_raw)
         application.candidate.structured_data = structured
@@ -1888,7 +1932,11 @@ def evaluate_application(
     if application is None:
         raise HTTPException(404, "投递记录不存在")
     try:
-        evaluation = _evaluate_application_record(session, application)
+        evaluation = evaluate_application_record(session, application)
+    except ScoringInputError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except EvaluationInProgress as exc:
+        raise HTTPException(409, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(502, str(exc)) from exc
     session.commit()
@@ -2138,15 +2186,19 @@ def reconcile_interview_meeting(interview_id: int, meeting_code: str = Form(""),
 @app.post("/api/interviews/{interview_id}/meeting/change")
 def change_interview_meeting(interview_id: int, action: str = Form(...), revision: str = Form(...),
                              reason: str = Form(..., max_length=300), start_at: datetime | None = Form(None),
-                             end_at: datetime | None = Form(None), session: Session = Depends(get_db)):
+                             end_at: datetime | None = Form(None), no_show_confirmed: bool = Form(False),
+                             session: Session = Depends(get_db)):
     try:
-        meetings.change_booking(session, interview_id, action=action, revision=revision,
-                                reason=reason, start_at=start_at, end_at=end_at)
+        interview = meetings.change_booking(session, interview_id, action=action, revision=revision,
+                                            reason=reason, start_at=start_at, end_at=end_at,
+                                            no_show_confirmed=no_show_confirmed)
     except MeetingError as exc:
         raise HTTPException(503, str(exc)) from None
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
-    return {"ok": True, "redirect": f"/interviews#interview-{interview_id}"}
+    # 另一标签页可能已经切换招聘类型，提交后仍应看到刚处理的预约。
+    kind = interview.application.job.recruitment_type
+    return {"ok": True, "redirect": f"/interviews?recruitment_type={kind}#interview-{interview_id}"}
 
 
 @app.post("/api/interviews/{interview_id}/send-invite")
@@ -2470,7 +2522,7 @@ def onboarding_api(request: Request, response: Response, filters: Annotated[Onbo
             "id": task.id,
             "offer_id": task.offer_id,
             "application_id": task.offer.application_id if task.offer else None,
-            "candidate_name": task.offer.candidate_name if task.offer else "",
+            "candidate_name": task.offer.application.candidate.name or "",
             "recruitment_type": task.offer.application.job.recruitment_type,
             "title": task.title,
             "status": task.status.value,
@@ -2523,7 +2575,7 @@ def confirm_booking(
     slot_id: int = Form(...),
     session: Session = Depends(get_db),
 ):
-    # 先获取 SQLite 写锁，再按面试官和地点复查时段占用。
+    # 先获取 SQLite 写锁，再按候选人、面试官和地点复查时段占用。
     from sqlalchemy import update
     session.execute(update(Interview).where(Interview.id == -1).values(id=Interview.id))
     try:
@@ -2595,7 +2647,10 @@ def _export_rows(session: Session, recruitment_type: str, filters: CandidateList
             "job_title": row["job_title"],
             "recruitment_type": row["recruitment_type_label"],
             "status": row["status_label"],
-            "total_score": row["score"],
+            "total_score": None if row["evaluation_stale"] else row["score"],
+            "score_status": "已过期，待重评" if row["evaluation_stale"] else (
+                "有效" if row["score"] is not None else "评估中" if row["evaluation_running"] else "未评估"
+            ),
             "owner": row["owner"],
             "interview_time": appointment_time(row["interview_time"]) if row["interview_time"] else None,
             "assessment": row["exam_decisions"].get("assessment", {}).get("result", "历史未记录 / 未办理"),

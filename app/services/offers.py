@@ -16,15 +16,13 @@ from sqlalchemy.orm import Session
 from app.adapters.notifications import send_wecom_notification
 from app.config import smtp_settings
 from app.services.auth import current_actor, current_user_id
-from app.services.onboarding import ensure_single_hire, issued_link
+from app.services.onboarding import ensure_single_hire, issued_link, preparation_due, reporting_day
 from app.models import (
     Application,
     ApplicationStatus,
     AuditLog,
     ExportRun,
     ExportRunStatus,
-    FollowUpStatus,
-    FollowUpTask,
     Interview,
     InterviewStatus,
     Notification,
@@ -65,7 +63,7 @@ def submit_interview_feedback(
     actual_confirmed: bool = False,
     actor: str = "本地管理员",
 ) -> dict[str, Any]:
-    from app.services.meetings import CHANGE_PENDING
+    from app.services.meetings import CHANGE_PENDING, release_slots, resolve_feedback_reminders
     from app.workbench import appointment_time
 
     interview = lock_record(session, Interview, interview_id)
@@ -95,6 +93,10 @@ def submit_interview_feedback(
     application = interview.application
     interview.feedback = {**feedback, "actor": actor, "submitted_at": now.isoformat()}
     interview.status = InterviewStatus.COMPLETED
+    if (interview.meeting_status == "onsite_confirmed" and actual_end_at and interview.confirmed_end_at
+            and actual_end_at < appointment_time(interview.confirmed_end_at)):
+        release_slots(interview)
+        interview.calendar_status = "local_completed"
 
     _move_to_feedback_pending(session, application, actor=actor)
     if next_action == "next_round":
@@ -126,10 +128,7 @@ def submit_interview_feedback(
         )
         offer = create_offer(session, application.id, actor=actor)
 
-    session.execute(update(FollowUpTask).where(
-        FollowUpTask.target_type == "application", FollowUpTask.target_id == application.id,
-        FollowUpTask.rule_code == "interview_feedback_pending", FollowUpTask.status == FollowUpStatus.OPEN,
-    ).values(status=FollowUpStatus.RESOLVED, resolved_at=now))
+    resolve_feedback_reminders(session, interview, now)
     write_audit_log(
         session,
         actor=actor,
@@ -585,8 +584,11 @@ def confirm_onboarding_task(
     application = lock_record(session, Application, task.application_id)
     if application.status != ApplicationStatus.ONBOARDING:
         raise ValueError("该投递已结束入职办理，不能修改遗留任务")
+    session.refresh(task)
     if task.status == OnboardingStatus.DONE:
         return task
+    if (application.extra_data or {}).get("onboarding", {}).get("supplement_task_id") == task.id:
+        raise ValueError("请在办理操作中选择「确认材料已补齐」")
     task.status = OnboardingStatus.DONE
     task.completed_at = utc_now()
     task.note = note
@@ -920,7 +922,7 @@ def _ensure_onboarding_tasks(session: Session, offer: Offer) -> None:
     existing = session.scalar(select(OnboardingTask).where(OnboardingTask.offer_id == offer.id).limit(1))
     if existing:
         return
-    due = utc_now() + timedelta(days=3)
+    due = preparation_due(reporting_day({}, offer), utc_now())
     tasks = [
         "确认入职时间与报到地址",
         "核对入职材料",

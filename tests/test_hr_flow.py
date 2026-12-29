@@ -50,7 +50,7 @@ def test_manual_hiring_from_resume_to_joining(env, monkeypatch):
     monkeypatch.setenv("LLM_PROVIDER", "disabled")
     monkeypatch.setenv("MEETING_PROVIDER", "disabled")
     monkeypatch.setenv("SMTP_HOST", "")
-    path = upload(client, headers, recruitment_type="internship", job_title="开发实习生")
+    path = upload(client, headers, recruitment_type="internship", job_title="开发实习生", jd_text="Python")
     post(client, headers, path + "/parse")
     confirmed = post(client, headers, path + "/confirm", version=1)
     aid = confirmed["application_id"]

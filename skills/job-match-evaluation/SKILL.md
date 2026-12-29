@@ -2,9 +2,9 @@
 name: job-match-evaluation
 description: 根据提供的候选人事实、证据目录和JD评分契约，逐条评估岗位相关性、本人实现和迁移证据，输出供HR复核的JSON评分；不执行录用或淘汰。
 metadata:
-  prompt_version: "3.8-rules-v2.1"
+  prompt_version: "3.9-rules-v2.1"
   evaluation_version: "2.1-r1-r5"
-  system_prompt_sha256: "77ead2c7e8246fdbfbcc62c86678df8a32809b6b8874dc810cec8751d3191e72"
+  system_prompt_sha256: "4c217739977af1d7b58d98c363d6e4556593a76b2d233b80e037873d06ac8400"
   runtime: "app.ai.prompts从本文件加载指令正文；frontmatter不发送给模型"
 ---
 
@@ -52,6 +52,7 @@ candidate 中人工确认的字段优先于原文，原文只是证据，不能�
 每条计分criteria的 references 必须引用 evidence_catalog 中的 id 和逐字 quote；无证据返回空列表、0 分并说明未知。
 引用只能支持相应维度，不能用联系方式、无关字段或其他岗位聊天代替经历证据。
 否定片段不能作为该项的正向技能证据，但同句或同一经历中其他正向动作仍应分别评估；队友成果不能归为本人，同一项目或经历重复出现不能增加分数。
+仅“在学习”某技术不能证明本人已会用，也不能按技能自述给30分。若该技术只有学习、未用过或他人使用的描述且无其他正向或迁移证据，按0/unknown处理。明确否认所需能力才用0/conflict。同句中本人实际完成的其他工作仍独立计分。
 逐项核对完整JD，技能关键词命中不等于全部要求符合；未知不等于不满足，简历自述不等于已核实。
 只输出一个合法 JSON 对象，不要输出 Markdown。
 

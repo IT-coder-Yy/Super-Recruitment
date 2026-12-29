@@ -1,6 +1,6 @@
 """HR 登记与独立到岗确认，复用投递 JSON 和原有准备任务。"""
 from copy import deepcopy
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
@@ -76,6 +76,93 @@ def check_candidate_hires(session, candidate):
         ensure_single_hire(session, session.get(Application, app_id), day)
 
 
+def reporting_day(registration: dict, offer: Offer | None) -> str | None:
+    """登记优先，尚未登记时参考已接受的条款。旧版报到时间可能是自由文本。"""
+    value = registration.get("expected_date")
+    if not value and offer and offer.status == OfferStatus.ACCEPTED:
+        value = offer.report_time
+    try:
+        return datetime.fromisoformat(value).date().isoformat() if value else None
+    except (TypeError, ValueError):
+        return None
+
+
+def preparation_due(day: str | None, started_at: datetime) -> datetime:
+    """准备工作仍限三天内完成，近期报到时提前到北京时间报到日零点。"""
+    deadline = started_at + timedelta(days=3)
+    if not day:
+        return deadline
+    report = datetime.fromisoformat(day).replace(tzinfo=ZoneInfo(DEFAULT_TIMEZONE))
+    return min(deadline, report.astimezone(timezone.utc))
+
+
+def _add_supplement_task(session, application, registration, offer, now):
+    task = OnboardingTask(application_id=application.id, offer_id=offer.id,
+                          title="补充入职材料", owner=application.owner or "HR",
+                          due_at=preparation_due(reporting_day(registration, offer), now))
+    session.add(task)
+    session.flush()
+    registration["supplement_task_id"] = task.id
+
+
+def recover_supplement_tasks(session):
+    """旧版只记录了补件状态，启动时为仍在办理的投递补上对应事项。"""
+    info = Application.extra_data["onboarding"]
+    missing = select(Application, Offer).join(Application.offers).where(
+        Application.status == ApplicationStatus.ONBOARDING, Offer.status == OfferStatus.ACCEPTED,
+        info["state"].as_string() == "needs_supplement", info["supplement_task_id"].as_integer().is_(None))
+    for application, offer in session.execute(missing):
+        data = deepcopy(application.extra_data)
+        _add_supplement_task(session, application, data["onboarding"], offer, utc_now())
+        application.extra_data = data
+    session.flush()
+
+
+def _save_arrangement(session, application, registration, action, values, now):
+    from app.services.periodic import reschedule_arrival
+
+    missing = registration.get("state") == "needs_supplement"
+    if action == "confirm_supplement" and not missing:
+        raise ValueError("当前没有待补材料，请刷新后核实")
+    offer = next((o for o in application.offers if o.status == OfferStatus.ACCEPTED), None)
+    previous = reporting_day(registration, offer)
+    expected = values.get("expected_date", previous)
+    expected = date.fromisoformat(expected) if expected else None
+    day = expected.isoformat() if expected else None
+    # 补件跨天时仍可核实原安排；改期不能填过去的日期。
+    supplement = missing or action == "needs_supplement"
+    keep_day = supplement and action != "defer" and day == previous
+    if not expected or (expected < now.astimezone(ZoneInfo(DEFAULT_TIMEZONE)).date() and not keep_day):
+        raise ValueError("请填写今天或未来的预计到岗日期")
+    default_location = registration.get("location") or (offer.report_location if offer else "")
+    location = (values.get("location", default_location) or "").strip()
+    if not location:
+        raise ValueError("请填写实际办理的报到地点")
+    ensure_single_hire(session, application, day)
+    registration.update(expected_date=day, location=location)
+    if day != previous:
+        due = preparation_due(day, now)
+        for task in session.scalars(select(OnboardingTask).where(
+                OnboardingTask.application_id == application.id, OnboardingTask.status == OnboardingStatus.OPEN)):
+            task.due_at = due
+        reschedule_arrival(session, application, registration, now)
+
+    if supplement and action != "confirm_supplement":
+        registration["state"] = "needs_supplement"
+        if not registration.get("supplement_task_id"):
+            if not offer:
+                raise ValueError("请核实该投递已接受的 Offer")
+            _add_supplement_task(session, application, registration, offer, now)
+        return
+
+    if action == "confirm_supplement" and (task_id := registration.pop("supplement_task_id", None)):
+        task = session.get(OnboardingTask, task_id)
+        if not task or task.application_id != application.id or task.status != OnboardingStatus.OPEN:
+            raise ValueError("补件事项已变化，请刷新后核实")
+        task.status, task.completed_at, task.note = OnboardingStatus.DONE, now, values.get("note", "").strip()
+    registration["state"] = "deferred" if action == "defer" else "preparing"
+
+
 def update_onboarding(session, application_id: int, *, action: str, version: int, values: dict):
     application = lock_record(session, Application, application_id)
     data = deepcopy(application.extra_data or {})
@@ -100,19 +187,8 @@ def update_onboarding(session, application_id: int, *, action: str, version: int
         if not any(o.id == offer_id and o.status == OfferStatus.ACCEPTED for o in application.offers):
             raise ValueError("请核对该投递已接受的 Offer")
         registration["signed_offer_id"] = offer_id if action == "sign" else None
-    elif action in {"update", "defer"}:
-        expected = values.get("expected_date") or before.get("expected_date")
-        expected = date.fromisoformat(expected) if expected else None
-        if not expected or expected < today:
-            raise ValueError("请填写今天或未来的预计到岗日期")
-        location = values.get("location") or before.get("location")
-        if not location:
-            raise ValueError("请填写实际办理的报到地点")
-        expected = expected.isoformat()
-        ensure_single_hire(session, application, expected)
-        registration.update(expected_date=expected, location=location, state="deferred" if action == "defer" else "preparing")
-    elif action == "needs_supplement":
-        registration["state"] = "needs_supplement"
+    elif action in {"update", "defer", "needs_supplement", "confirm_supplement"}:
+        _save_arrangement(session, application, registration, action, values, now)
     elif action == "withdraw":
         registration["state"] = "withdrawn"
         for task in session.scalars(select(OnboardingTask).where(OnboardingTask.application_id == application.id, OnboardingTask.status == OnboardingStatus.OPEN)):

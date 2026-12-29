@@ -98,7 +98,23 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || '.test-runs/ui-flow
     assert.equal((await supplement).status(),200);
     await page.waitForFunction(()=>document.querySelector('#previewEdit [name=email]')?.value==='ui-flow@example.test');
     await shot('01-preview-corrected');
-    await Promise.all([page.waitForURL(/\/candidates\/\d+/),page.locator('[data-import-action="confirm-evaluate"]').click()]);
+    const confirmEvaluation=page.locator('[data-import-action="confirm-evaluate"]');
+    if(recruitment==='internship'){
+      // 暂缓返回确认结果，等入库后开始录入下一份简历。
+      const draft='姓名：虚构下一位';
+      await page.route(base+'/api/import/tasks/'+taskId+'/confirm',async route=>{
+        const response=await route.fetch();
+        await form.locator('summary').filter({hasText:'或粘贴一份简历'}).click();
+        await page.locator('#resumeText').fill(draft);
+        await route.fulfill({response});
+      },{times:1});
+      await confirmEvaluation.click();
+      await page.locator('#toastStack strong').filter({hasText:'已入库'}).waitFor();
+      assert.equal(await page.locator('#resumeText').inputValue(),draft);
+      await page.locator('#importPreview').getByRole('link',{name:'查看候选人'}).click();
+      steps.push('上一份评估结束后保留下一份简历草稿');
+    }else await confirmEvaluation.click();
+    await page.waitForURL(/\/candidates\/\d+/);
     const candidateUrl=new URL(page.url()).pathname;
     const candidate=await (await context.request.get(base+'/api'+candidateUrl)).json();
     const app=candidate.applications[0]; const appId=app.id;
@@ -200,11 +216,21 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || '.test-runs/ui-flow
     await registration.locator('[name=expected_date]').fill(localDate());
     await registration.locator('[name=location]').fill('虚构前台'); await registration.locator('[name=note]').fill('虚构入职登记');
     await submit(registration);
-    for(const action of ['needs_supplement','update','defer','update']){
+    for(const action of ['needs_supplement','confirm_supplement','defer','update']){
       await registration.locator('[name=action]').selectOption(action);
-      await registration.locator('[name=expected_date]').fill(localDate(action==='defer'?10:0));
+      const expected=localDate(action==='defer'?10:action==='needs_supplement'?2:0);
+      await registration.locator('[name=expected_date]').fill(expected);
+      if(action==='needs_supplement') await registration.locator('[name=location]').fill('虚构三楼补件处');
       await registration.locator('[name=note]').fill('虚构办理：'+action);
       await submit(registration); await state('onboarding');
+      if(action==='needs_supplement'){
+        assert.equal(await registration.locator('[name=expected_date]').inputValue(),expected);
+        assert.equal(await registration.locator('[name=location]').inputValue(),'虚构三楼补件处');
+        await submit(registration);
+        assert.equal(await registration.locator('option[value=join]:disabled').count(),1);
+        await page.getByRole('link',{name:'核实补件'}).waitFor();
+        await shot('05-pending-supplement');
+      }
     }
     steps.push('需补充后补齐、延期后继续办理');
     const tasks=page.locator('#onboardingTable tr').filter({hasText:name});

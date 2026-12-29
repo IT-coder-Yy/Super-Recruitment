@@ -8,12 +8,13 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session, defer, selectinload
+from sqlalchemy.orm import Session, defer, object_session, selectinload
 
 from app.backup_paths import usable_path
 from app.config import ROOT_DIR, UPLOAD_DIR, get_setting
 from app.models import (
     Application,
+    AuditLog,
     ImportFile,
     ImportFileStatus,
     ImportTask,
@@ -25,15 +26,17 @@ from app.models import (
     utc_now,
 )
 from app.schemas import ApplicationCreate, CandidateCreate, CandidateSourceCreate, JobCreate
-from app.services.candidates import (ingest_candidate, matching_candidates, normalize_name, normalize_phone,
-                                     other_owner_notices, validate_identity)
+from app.services.candidates import (RESUME_FIELDS, application_chat_input, build_resume_snapshot, ingest_candidate,
+                                     matching_candidates, normalize_name, normalize_phone, other_owner_notices,
+                                     resume_snapshot, set_candidate_archived, validate_identity)
 from app.services.redaction import iter_contacts
 from copy import deepcopy
 from app.services.workflow import create_application, get_or_create_job_version, hash_jd_content, lock_record, write_audit_log
 
 
 SUPPORTED_EXTENSIONS = {"txt", "md", "pdf", "docx"}
-PARSER_VERSION = "local-rule-2.2"
+PARSER_VERSION = "local-rule-2.6"
+_PREVIEW_FIELDS = {"name": "name", "phone": "phone", "email": "email", **RESUME_FIELDS}
 
 
 @dataclass(frozen=True)
@@ -161,6 +164,22 @@ def create_file_import_task(
     return task
 
 
+def _preview_changes(before: dict, after: dict) -> set[str]:
+    def value(preview, key):
+        field = preview["candidate"].get(key)
+        if key == "project_experience":
+            return [p.get("description") or p.get("evidence") or p.get("name") or "" for p in field or []]
+        return field or ""
+
+    return {name for name, key in _PREVIEW_FIELDS.items() if value(before, key) != value(after, key)}
+
+
+def _set_manual_fields(preview: dict, fields: set[str]) -> None:
+    preview["manual_fields"] = sorted(fields)
+    quality = preview.setdefault("quality", {})
+    quality["missing_fields"] = [f"candidate.{key}" for key in ("name", "phone", "email") if not preview["candidate"].get(key)]
+
+
 def parse_import_task(session: Session, task_id: int) -> ImportTask:
     task = lock_record(session, ImportTask, task_id)
     if task.status == ImportTaskStatus.CONFIRMED:
@@ -239,13 +258,27 @@ def parse_import_task(session: Session, task_id: int) -> ImportTask:
         output_json=partial,
     )
 
-    structured = previous if previous.get("manual_fields") else partial
-    structured["job"] = partial["job"]
+    structured = deepcopy(partial)
+    structured["parser_version"] = PARSER_VERSION
+    manual = _PREVIEW_FIELDS.keys() & (previous.get("manual_fields") or [])
+    if manual and previous.get("parser_version") != PARSER_VERSION:
+        # 旧版整表回传会把默认值也标为手改，按实际修改记录区分默认值和主动清空。
+        edits = session.scalars(select(AuditLog).filter_by(owner_user_id=task.owner_user_id,
+            entity_type="import_task", entity_id=task.id, action="import_task.supplemented", purged_at=None))
+        changes = [_preview_changes(e.before_data, e.after_data) for e in edits
+                   if (e.before_data or {}).get("candidate") and (e.after_data or {}).get("candidate")]
+        if changes:
+            manual &= set.union(*changes)
+    if manual:
+        for field in manual:
+            key = _PREVIEW_FIELDS[field]
+            structured["candidate"][key] = previous["candidate"][key]
+        _set_manual_fields(structured, manual)
     structured["revision"] = int(previous.get("revision", 0)) + 1
     structured["human_summary"] = build_human_summary(structured, raw_text=raw_text)
 
     task.preview_json = structured
-    task.duplicate_json = _duplicate_preview(session, structured["candidate"])
+    task.duplicate_json = _duplicate_preview(session, task, structured["candidate"])
     task.summary_json = {
         **metadata,
         "human_summary": structured.get("human_summary", {}),
@@ -263,6 +296,7 @@ def confirm_import_task(
     task_id: int,
     *,
     start_evaluation: bool = False,
+    restore_archived: bool = False,
     version: int | None = None,
 ) -> Application:
     task = lock_record(session, ImportTask, task_id)
@@ -276,16 +310,23 @@ def confirm_import_task(
     if version is None or version != task.preview_json.get("revision"):
         raise ValueError("预览版本缺失或已更新，请刷新后确认")
 
+    if task.preview_json.get("parser_version") != PARSER_VERSION:
+        raise ValueError("解析规则已更新，请重新解析并核对，已保存的人工补充将保留")
+
     structured = dict(task.preview_json)
     structured["confirmed"] = True
     candidate_data = structured.get("candidate") or {}
     validate_identity(candidate_data)
     previous = task.duplicate_json or {}
-    current = _duplicate_preview(session, candidate_data)
+    current = _duplicate_preview(session, task, candidate_data)
     if current["status"] == "ambiguous":
         raise ValueError(current["label"])
     if _match_changed(previous, current):
-        raise ValueError("查重结果已变化，请重新解析并核对候选人和邮箱。已保存的人工补充会保留")
+        raise ValueError("查重结果已变化，请重新解析并核对候选人、归档状态和邮箱。已保存的人工补充会保留")
+    if previous.get("chat_hash") != current.get("chat_hash"):
+        raise ValueError("同岗沟通记录已变化，请重新解析并核对后确认")
+    if current.get("archived") and not restore_archived:
+        raise ValueError("候选人已归档，请确认恢复档案后再入库，或取消本次导入")
     task.duplicate_json = current
     name = candidate_data["name"]
     job_data = structured.get("job") or {}
@@ -297,7 +338,7 @@ def confirm_import_task(
     jd_raw = task.jd_text or _build_jd_text(job_title, job_data)
     raw_text = "\n\n".join(file.raw_text or "" for file in task.files).strip()
 
-    candidate, source, _ = ingest_candidate(
+    candidate, source, candidate_created = ingest_candidate(
         session,
         candidate_data=CandidateCreate(
             name=name,
@@ -327,9 +368,6 @@ def confirm_import_task(
         ),
         actor="本地导入",
     )
-    if not candidate.structured_data:
-        candidate.structured_data = structured
-
     metadata = task.summary_json or {}
     if selected_job_id := _import_job_id(session, metadata):
         job, job_version = _selected_job(session, selected_job_id)
@@ -354,7 +392,7 @@ def confirm_import_task(
             ),
             actor="本地导入",
         )
-    application, _ = create_application(
+    application, application_created = create_application(
         session,
         ApplicationCreate(
             candidate_id=candidate.id,
@@ -372,8 +410,23 @@ def confirm_import_task(
         actor="本地导入",
     )
 
+    if not candidate_created:
+        # 身份沿用主档。本岗取本次确认的简历，旧原件和预览仍可通过来源记录追溯。
+        resume = build_resume_snapshot(structured, source.id)
+        profile = candidate.structured_data or {}
+        previous_resume = resume_snapshot(application, exclude_source_id=source.id) or profile
+        previous_facts = previous_resume.get("candidate") or {}
+        if not application_created and any(previous_facts.get(key) != candidate_data.get(key)
+                                           for key in ("skills", "project_experience")):
+            # 同岗编辑项已变，旧详情页不能把原来的编辑框内容写回新版本。
+            candidate.structured_data = {**profile, "revision": int(profile.get("revision", 0)) + 1}
+        application.extra_data = {**(application.extra_data or {}), "confirmed_resume": resume}
+    if current.get("archived"):
+        set_candidate_archived(session, candidate, False)
+        task.duplicate_json = {**current, "archived": False, "label": "已按确认恢复原档案并保留历史投递"}
     task.status = ImportTaskStatus.CONFIRMED
     task.confirmed_application_id = application.id
+    task.summary_json = {**metadata, "evaluation_requested": start_evaluation}
     write_audit_log(
         session,
         actor="本地管理员",
@@ -407,12 +460,14 @@ def supplement_import_task(session: Session, task_id: int, changes: dict[str, An
         updated["candidate"]["project_experience"] = [{"name": "人工确认经历", "description": v.strip(), "evidence": v.strip()}
                                                        for v in changes["experience"].splitlines() if v.strip()]
     updated["revision"] = version + 1
-    updated["manual_fields"] = sorted(set(updated.get("manual_fields", [])) | set(changes))
-    missing = [f"candidate.{key}" for key in ("name", "phone", "email") if not updated["candidate"].get(key)]
-    updated.setdefault("quality", {})["missing_fields"] = missing
+    edited = _preview_changes(before, updated)
+    if "experience" in changes and "experience" not in edited:
+        updated["candidate"]["project_experience"] = before["candidate"].get("project_experience", [])
+    _set_manual_fields(updated, set(updated.get("manual_fields", [])) | edited)
+    missing = updated["quality"]["missing_fields"]
     updated["human_summary"] = build_human_summary(updated)
     task.preview_json = updated
-    task.duplicate_json = _duplicate_preview(session, updated["candidate"])
+    task.duplicate_json = _duplicate_preview(session, task, updated["candidate"])
     task.summary_json = {**(task.summary_json or {}), "missing_fields": missing, "human_summary": updated["human_summary"]}
     write_audit_log(session, actor="HR", action="import_task.supplemented", entity_type="import_task", entity_id=task.id,
                     before_data=before, after_data=updated)
@@ -457,6 +512,7 @@ def current_import_previews(session, tasks, *, include_detail=True):
 
 def _match_changed(previous, current):
     return (current.get("candidate_id") != previous.get("candidate_id")
+            or current.get("archived", False) != previous.get("archived", False)
             or (previous.get("status") == "ambiguous") != (current.get("status") == "ambiguous")
             or current.get("email_conflict", False) != previous.get("email_conflict", False))
 
@@ -503,6 +559,9 @@ def serialize_import_task(
         "confirmed_application_id": task.confirmed_application_id,
     }
     if include_detail:
+        if task.status == ImportTaskStatus.NEEDS_REVIEW and not row["duplicate_changed"]:
+            row["prior_chat"] = _prior_chat(object_session(task), task, duplicate)
+            row["duplicate_changed"] = (task.duplicate_json or {}).get("chat_hash") != _chat_hash(row["prior_chat"])
         row.update(
             {
                 "preview": task.preview_json,
@@ -697,8 +756,27 @@ def _record_parse_run(
     session.flush()
 
 
-def _duplicate_preview(session: Session, fields: dict) -> dict[str, Any]:
-    return _duplicate_previews(session, [fields])[0]
+def _prior_chat(session: Session, task: ImportTask, duplicate: dict) -> str:
+    from app.ai.service import eligibility_chat_text
+
+    if duplicate.get("candidate_id") and (job_id := _import_job_id(session, task.summary_json or {})):
+        application = session.scalar(select(Application).filter_by(
+            candidate_id=duplicate["candidate_id"], job_id=job_id).order_by(Application.id))
+        if application:
+            return eligibility_chat_text(application_chat_input(application))
+    return ""
+
+
+def _chat_hash(text: str) -> str | None:
+    return hashlib.sha256(text.encode()).hexdigest() if text else None
+
+
+def _duplicate_preview(session: Session, task: ImportTask, fields: dict) -> dict[str, Any]:
+    duplicate = _duplicate_previews(session, [fields])[0]
+    # 查重快照只保存核对凭据，不把已有沟通原文复制到另一份导入任务。
+    if chat := _prior_chat(session, task, duplicate):
+        duplicate["chat_hash"] = _chat_hash(chat)
+    return duplicate
 
 
 def _duplicate_previews(session, fields):
@@ -720,7 +798,9 @@ def _match_label(fields, matches, notice):
     conflict = candidate.email != fields.get("email")
     return {
         "status": "matched",
-        "label": notice + ("邮箱与已有档案不同，请核对。确认后将沿用原档案邮箱" if conflict else "疑似重复，确认后将复用候选人主记录"),
+        "label": notice + ("该候选人已归档。" if candidate.archived else "")
+                 + ("邮箱与已有档案不同，请核对。确认后将沿用原档案邮箱" if conflict else "疑似重复，确认后将复用候选人主记录"),
+        "archived": candidate.archived,
         "email_conflict": conflict,
         "candidate_id": candidate.id,
         "name": candidate.name,
@@ -805,6 +885,10 @@ def _guess_name(text: str) -> str | None:
 
 
 def _extract_known_skills(text: str) -> list[str]:
+    return known_skills("\n".join(_positive_fragments(text, for_skills=True)))
+
+
+def known_skills(text: str) -> list[str]:
     skills = [
         "Python",
         "Java",
@@ -849,37 +933,122 @@ def _extract_known_skills(text: str) -> list[str]:
         "Pandas",
         "Excel",
     ]
-    positive = "\n".join(_positive_fragments(text, for_skills=True))
-    return [skill for skill in skills if _contains_term(positive, skill)]
+    return [skill for skill in skills if _contains_term(text, skill)]
 
 
 def _contains_term(text: str, term: str) -> bool:
     return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?:\d+(?:\.\d+)*)?(?![A-Za-z0-9_])", text, re.IGNORECASE))
 
 
+_SKILL_VERB = r"(?:会用|会写|能写|在用|学会|常用|使用|用过|熟悉|熟练|精通|擅长|掌握|了解|懂)"
+_NON_PERSONAL_OR_NEGATIVE = re.compile(
+    rf"未|没有|[不没](?:[是算]?(?:[太很大够甚]|特别|非常|十分|怎么)|算)?(?:{_SKILL_VERB}|会|熟|学|用|接触|具备|涉及|能|可以)"
+    r"|无(?!障碍)|队友|他人|同事|其他成员|(?:非|不[是由])(?:我|本人)|计划|希望|打算"
+    r"|\b(?:not|no|never|without|teammate)\b", re.IGNORECASE,
+)
+_OTHER_PERSON = (r"(?:队友|他人|别人|同事|同学|导师|组长|组员|主管|项目负责人|"
+                 r"(?:(?:团队|小组|同组|组)[里内中]?的?)?其他(?:成员|同事|同学|人)|(?:团队|小组|同组)成员)")
+_PERSONAL_SUBJECT = re.compile(
+    rf"(?:本人|我)(?:[和与及跟、]|担任|作为|是){_OTHER_PERSON}|{_OTHER_PERSON}[和与及跟、](?:本人|我)"
+)
+_OTHER_SUBJECT = re.compile(rf"{_OTHER_PERSON}|团队(?=使用|采用|负责)|由(?!本人|我|于)[\u4e00-\u9fff]{{1,8}}(?:使用|负责|维护|开发|实现)")
+_SKILL_DENIAL = re.compile(
+    rf"{_NON_PERSONAL_OR_NEGATIVE.pattern}|{_OTHER_SUBJECT.pattern}|一窍不通|^(?:非(?!常)|不是)"
+    rf"|没(?!问题|关系)|不(?!仅|只|但|止|少|同)[\u4e00-\u9fff]{{0,6}}?(?:{_SKILL_VERB}|曾|会|熟|学|用|写|接触|知道|具备|涉及|能|可以|负责)",
+    re.IGNORECASE,
+)
+_POSITIVE_SKILL = re.compile(
+    rf"(?:^|[:：])\s*(?:本人|我)?(?:[只仅]|已(?:经)?|经常|共同|一起)?(?:{_SKILL_VERB}|会|用|负责|独立|具备|可以|能|有[^:：、]+经验)"
+    r"|(?:本人|我)(?:的(?:任务|职责|工作)是)?(?:独立|负责|维护|实现|使用|用|写|开发)|[只仅](?:会|用|使用)"
+    r"|^(?:就|已(?:经)?)?在使用"
+    r"|(?:项目|实习|工作)[中里](?:使用|用|负责)"
+    rf"|[都均皆](?:能|可以|已经|已)?(?:{_SKILL_VERB}|用|有[^:：、]*经验)"
+    rf"|(?:{_SKILL_VERB}|能用|可以用|[都均皆我也]会|(?<![\u4e00-\u9fff])会)了?$"
+)
+_SHARED_PREDICATE = re.compile(rf"[都均皆]|全(?=[部不没未无会])|由(?:本人|我|{_OTHER_PERSON})")
+
+
+def _negative_skill(text: str) -> re.Match[str] | None:
+    # 只排除正在学习的技术，不影响“在学习平台使用 Java”或同句的出勤和项目。
+    if learning := re.search(r"在学习\s*", text):
+        subject = text[learning.end():].casefold()
+        if any(subject.startswith(s.casefold()) for s in known_skills(subject)):
+            return learning
+    return _SKILL_DENIAL.search(text)
+
+
+def _skill_fragments(clause: str):
+    # 联合主语包括本人。“队友会 Java”与“我和队友都会 Java”应区别处理。
+    clause = _PERSONAL_SUBJECT.sub("本人", clause)
+    pending = []
+    groups = re.split(r"[，,]|而(?!且)|并(?=正?在学习)|[而并]且(?=没|未|不)|[并也](?=[没未不][\u4e00-\u9fff]{0,6}\s*[a-zA-Z])"
+                      r"|(?:的?同时|期间|之[前后])(?=(?:就|已(?:经)?)?在?(?:我|本人|使用|负责|独立))", clause)
+    for i, group in enumerate(groups):
+        # “不会 Python、Java，Redis 都会用”中，后半句只有一个技能名，需向前找“都”的范围。
+        following = groups[i + 1] if "、" in group and i + 1 < len(groups) else ""
+        shared = _SHARED_PREDICATE.search(following)
+        parts = [part.strip() for part in group.split("、")]
+        marks = [_negative_skill(p) or _POSITIVE_SKILL.search(p) for p in parts]
+        if (sum(map(bool, marks)) < 2 and not any(m and m.start() == 0 for m in marks[1:])
+                and not (shared and len(known_skills(following[:shared.start()])) == 1)):
+            parts = [group.strip()]
+        for index, part in enumerate(parts):
+            # “Java，Redis 都会用”和“Java，Redis 都不太熟悉”都要等读到末尾才知道范围。
+            negative = _negative_skill(part)
+            mark = negative or _POSITIVE_SKILL.search(part)
+            if not mark:
+                pending.append(part)
+                continue
+            shared = negative or _SHARED_PREDICATE.search(part)
+            if pending and (mark.group() == part or (index and mark.start())
+                            or (shared and (mark.end() == len(part) or known_skills(part[:mark.start()])))):
+                part = "、".join([*pending, part])
+            else:
+                yield from pending
+            pending.clear()
+            yield part
+    yield from pending
+
+
 def _positive_fragments(text: str, *, for_skills: bool = False) -> list[str]:
-    # shortcut: 仅处理明确否定、意向和他人归属；复杂语义保留原文交HR核对。
     result = []
     intent_section = False
+    negative_list = False
+    exclude = _negative_skill if for_skills else _NON_PERSONAL_OR_NEGATIVE.search
     for line in text.splitlines():
         if for_skills:
             # 求职意向中的技术名不是技能自述，但此处的到岗天数仍可供意向校验使用。
+            line = line.lstrip(" \t-•*").rstrip(" \t；;。!?！？")
             heading = line.strip(" #*\t")
             if heading in {"意向", "求职意向", "应聘岗位"}:
                 intent_section = True
             elif re.match(r"^(?:#{1,3}\s|[\w /]{1,24}[:：\t])", line) or heading.endswith(("经历", "技能", "教育背景")):
                 intent_section = False
+                negative_list = False
             if intent_section or re.match(r"^#\s+\S.*\s[-—|｜]", line) or re.match(
                 r"(?:求职意向|应聘岗位|邮箱|电子邮件)\s*[:：\t]", heading
             ):
                 continue
         if re.match(r"\s*(?:声明|意向|求职|应聘|岗位|职位|目标|计划)\s*[:：\t]", line):
             continue
-        for fragment in re.split(r"[，,；;。!?！？\n]|但是|但|然而|\bbut\b", line, flags=re.IGNORECASE):
-            if re.search(r"未|没有|不(?:会|熟|了解|掌握|具备|使用|懂|涉及)|无(?!障碍)|队友|他人|同事|非本人|计划|希望|打算|\b(?:not|no|never|without|teammate)\b", fragment, re.IGNORECASE):
-                continue
-            if fragment.strip():
-                result.append(fragment.strip())
+        # 逗号、顿号可连接同一个否定列表。转折、新句或明确的肯定陈述才结束否定。
+        for index, clause in enumerate(re.split(r"[；;。!?！？]|但是?|然而|\bbut\b", line, flags=re.IGNORECASE)):
+            denied = negative_list and index == 0
+            other_subject = False
+            for fragment in _skill_fragments(clause) if for_skills else re.split(r"[，,]", clause):
+                fragment = fragment.strip()
+                if not fragment:
+                    continue
+                if exclude(fragment):
+                    denied = for_skills
+                    other_subject = for_skills and bool(_OTHER_SUBJECT.search(fragment))
+                    continue
+                if denied and (not _POSITIVE_SKILL.search(fragment) or (other_subject and not re.search("我|本人", fragment))):
+                    continue
+                denied = False
+                result.append(fragment)
+        # 只有明确引出的清单或尚未列完的枚举才跨行延续。
+        negative_list = denied and (negative_list or bool(re.search(r"以下|下列|[，,、:：]\s*$", line)))
     return result
 
 

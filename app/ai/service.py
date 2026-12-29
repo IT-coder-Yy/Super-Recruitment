@@ -14,6 +14,7 @@ from app.ai.prompts import (
     EVALUATION_VERSION,
     PROMPT_VERSION,
     SCORING_DIMENSIONS,
+    ScoringInputError,
     STRUCTURE_SCHEMA_VERSION,
     build_evaluation_messages,
     build_scoring_contract,
@@ -172,10 +173,15 @@ def _evaluation_summary(dimensions: list[dict[str, Any]], checks: dict[str, Any]
     return f"条款证据：{evidence}。{attendance}（均不计分）。缺证不代表不会，详情交HR核实。"
 
 
-def _normalize_evaluation(raw: dict[str, Any], structured_data: dict[str, Any]) -> dict[str, Any]:
+def _validated_contract(structured_data: dict[str, Any]) -> list[dict[str, Any]]:
     contract = build_scoring_contract(structured_data)
     if not any(item["weight"] for item in contract):
-        raise ValueError("JD未提供可评分的岗位要求，请先补充JD")
+        raise ScoringInputError("JD未提供可评分的岗位要求，请先在岗位管理中补充 JD，再重新评估")
+    return contract
+
+
+def _normalize_evaluation(raw: dict[str, Any], structured_data: dict[str, Any]) -> dict[str, Any]:
+    contract = _validated_contract(structured_data)
     dimensions = raw.get("dimensions")
     if not isinstance(dimensions, list):
         raise ValueError("dimensions必须是列表")
@@ -286,12 +292,16 @@ def _weekly_days(text: str) -> tuple[int | None, str]:
     return next(iter(found.items())) if len(found) == 1 else (None, "")
 
 
-def _eligibility_checks(structured_data: dict[str, Any]) -> dict[str, Any]:
-    candidate, chat, job = (structured_data.get(key) or {} for key in ("candidate", "chat", "job"))
-    chat_text = _text(chat.get("summary")) or "\n".join(
+def eligibility_chat_text(chat: dict) -> str:
+    return _text(chat.get("summary")) or "\n".join(
         _text(message.get("content")) for message in chat.get("messages") or []
         if isinstance(message, Mapping) and message.get("role") == "candidate"
     ) or "\n".join(_flatten_strings({key: chat.get(key) for key in ("intent", "availability")}))
+
+
+def _eligibility_checks(structured_data: dict[str, Any]) -> dict[str, Any]:
+    candidate, chat, job = (structured_data.get(key) or {} for key in ("candidate", "chat", "job"))
+    chat_text = eligibility_chat_text(chat)
     source = "本投递沟通" if chat_text.strip() else "简历自述"
     hr_verified = chat.get("summary_source") == "hr_manual" and bool(re.match(r"\s*HR已(?:确认|核实)[:：]", _text(chat.get("summary"))))
     available_text = chat_text if chat_text.strip() else "\n".join(
@@ -389,7 +399,7 @@ class AIService:
                 for key, value in (safe_data.get("candidate") or {}).items()
                 if key not in {"name", "phone", "email"} and value
             }
-        messages = build_evaluation_messages(safe_data)
+        messages = build_evaluation_messages(safe_data, contract=_validated_contract(safe_data))
         result = self.client.generate_json(
             messages=messages,
             validator=lambda raw: _normalize_evaluation(raw, safe_data),

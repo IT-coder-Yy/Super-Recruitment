@@ -6,7 +6,7 @@ from datetime import datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import JSON, case, func, select
+from sqlalchemy import JSON, DateTime, case, func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.models import (
@@ -14,6 +14,7 @@ from app.models import (
     Offer, OfferStatus, OnboardingStatus, OnboardingTask,
 )
 from app.services.offers import offer_expired
+from app.services.onboarding import reporting_day
 from app.services.scheduling import DEFAULT_TIMEZONE
 
 
@@ -63,6 +64,20 @@ def latest_interview_id():
     return latest_application_record_id(Interview, Interview.booking_number.desc())
 
 
+def calendar_end():
+    """在读日程时截短已提前结束的预约，历史记录仍保留原计划。"""
+    # 反馈时间带时区，SQLite 中的排期存的是北京时间钟面值。
+    actual = func.datetime(Interview.feedback["actual_end_at"].as_string(), "+08:00", type_=DateTime)
+    early = (Interview.status == InterviewStatus.COMPLETED) & (actual < Interview.confirmed_end_at)
+    return case((early, actual), else_=Interview.confirmed_end_at)
+
+
+def on_calendar():
+    # 已在原定开始时间前面完的场次不再出现在原日程中。
+    return Interview.status.in_([InterviewStatus.CONFIRMED, InterviewStatus.COMPLETED]) & (
+        Interview.confirmed_end_at.is_(None) | (calendar_end() > Interview.confirmed_start_at))
+
+
 def pending_feedback(now: datetime):
     """预约时间按北京时间存储。只取当前轮已结束、还没提交反馈的面试。"""
     return (
@@ -99,9 +114,12 @@ def build_workbench_context(
         Offer.expires_at.is_(None) | (Offer.expires_at > now),
         True if recruitment_type == "all" else Offer.application_id.in_(scope)))
     latest_offers = {offer.application_id: offer for offer in session.scalars(offers)}
-    onboarding = dict(session.execute(select(OnboardingTask.application_id, func.count()).where(
-        OnboardingTask.status == OnboardingStatus.OPEN, OnboardingTask.application_id.in_(application_ids)
-    ).group_by(OnboardingTask.application_id)).all())
+    onboarding = {key: (registration or {}, count) for key, registration, count in session.execute(
+        select(Application.id, Application.extra_data["onboarding"], func.count(OnboardingTask.id))
+        .outerjoin(OnboardingTask, (OnboardingTask.application_id == Application.id)
+                   & (OnboardingTask.status == OnboardingStatus.OPEN))
+        .where(Application.id.in_(application_ids), Application.status.in_(("offer_accepted", "onboarding")))
+        .group_by(Application.id))}
     overdue_count = summary.get("overdue")
     if overdue_count is None:
         overdue_count = session.scalar(select(func.count(FollowUpTask.id)).where(
@@ -140,7 +158,9 @@ def build_workbench_context(
                     "evaluation_review": "辅助评估已完成，等待人工复核。",
                     "on_hold": "当前投递已暂缓，可查看已有决策记录。",
                 }[row["status"]]
-                if row.get("can_screen_manually"):
+                if row.get("evaluation_running"):
+                    card["note"] = "已入库，正在进行 AI 评估。可稍后刷新查看结果。"
+                elif row.get("can_screen_manually"):
                     card["action"] = "处理初筛"
                 elif row["status"] in {"needs_review", "evaluation_review"}:
                     card["tone"] = "warning"
@@ -155,7 +175,7 @@ def build_workbench_context(
                 card["tone"] = "info"
                 if pending_interview:
                     card["status"], card["status_label"] = "feedback_pending", "待反馈"
-                if row.get("interview_id"):
+                if row.get("interview_id") and row["status"] != "interview_pending":
                     card["action_href"] = f"/interviews?recruitment_type={row.get('recruitment_type', 'autumn')}#interview-{row['interview_id']}"
                     card["action"] = "补充反馈" if card["status"] == "feedback_pending" else "查看面试"
                 else:
@@ -185,13 +205,17 @@ def build_workbench_context(
                 card["action"] = "查看方案" if offer else "查看候选人"
                 card["tone"] = "warning"
             else:
-                card["note"] = f"{onboarding[row['id']]} 项入职事项待完成。" if onboarding.get(row["id"]) else "当前没有未完成的入职事项。"
+                registration, count = onboarding.get(row["id"], ({}, 0))
+                if registration.get("state") == "needs_supplement":
+                    card["note"] = f"{count} 项入职事项待完成，需补充材料。"
+                    card["tone"] = "warning"
+                else:
+                    card["note"] = f"{count} 项入职事项待完成。" if count else "当前没有未完成的入职事项。"
                 card["action"] = "入职跟进"
                 card["action_href"] = f"/onboarding?recruitment_type={row.get('recruitment_type', 'autumn')}&application_id={row['id']}"
                 card["facts"].append(("负责人", row.get("owner") or "未分配"))
-                offer = latest_offers.get(row["id"])
-                if offer and offer.report_time:
-                    card["facts"].append(("预计报到", offer.report_time))
+                if day := reporting_day(registration, latest_offers.get(row["id"])):
+                    card["facts"].append(("预计报到", day))
             jobs[card["job_id"]] = row["job_title"]
             cards.append(card)
         count = len(cards) if status_counts is None else sum(status_counts.get(status, 0) for status in statuses)
@@ -199,7 +223,7 @@ def build_workbench_context(
 
     order = (Interview.confirmed_start_at, Interview.id)
     today_filter = (
-        Interview.status.in_([InterviewStatus.CONFIRMED, InterviewStatus.COMPLETED]),
+        on_calendar(),
         Interview.confirmed_start_at >= day_start,
         Interview.confirmed_start_at < day_end,
         True if recruitment_type == "all" else Interview.application_id.in_(scope),

@@ -287,12 +287,12 @@ def test_upgrade_repairs_only_current_handlers_once(secure_env, tmp_path):
     with factory.begin() as db:
         db.add(FollowUpTask(target_type="application", target_id=record.id, rule_code="legacy",
                             window_key="legacy", owner="未认领"))
-        db.connection().exec_driver_sql("DELETE FROM app_schema_versions WHERE version=13")
+        db.connection().exec_driver_sql("DELETE FROM app_schema_versions WHERE version>=13")
         actors = db.execute(select(AuditLog.id, AuditLog.actor).order_by(AuditLog.id)).all()
     init_db(engine)
     init_db(engine)
     with factory() as db:
-        assert db.connection().exec_driver_sql("SELECT max(version) FROM app_schema_versions").scalar() == 13
+        assert db.connection().exec_driver_sql("SELECT max(version) FROM app_schema_versions").scalar() == 15
         assert db.get(Application, record.id).updated_at == updated.replace(tzinfo=None)
         assert db.get(Job, record.job_id).owner == "岗位联系人"
         assert db.scalars(select(FollowUpTask.owner).order_by(FollowUpTask.id)).all() == ["owner-a", "旧经办", "未认领"]

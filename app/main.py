@@ -85,7 +85,7 @@ from app.models import (
 from app.schemas import (AuditListParams, CandidateListParams, EvaluationCreate, EvaluationDimension, ExportParams,
                          InterviewCreate, InterviewSlotCreate, ListParams, OfferListParams, OnboardingListParams)
 from app.workbench import (STAGES, appointment_time, build_workbench_context, latest_application_record_id,
-                           latest_interview_id, pending_feedback)
+                           latest_interview_id, offer_release_states, pending_feedback)
 from app.interview_calendar import build_interview_calendar
 from app.services.auth import current_actor, current_user_id, normalize_username, verify_password
 from app.ownership import AccountAccessDenied, account_scope
@@ -1426,6 +1426,7 @@ def offers_page(
     offers = pager["rows"]
     team = _team_offers(session, request, filters)
     selected_offer = session.get(Offer, filters.offer_id) if filters.offer_id else next(iter(offers), None)
+    release_labels, reply_ids = offer_release_states(session, [*offers, selected_offer])
     return _render(
         request,
         session,
@@ -1434,6 +1435,7 @@ def offers_page(
         offers=offers, pager=pager,
         team=team, team_offers=team["rows"] if team else [],
         expired_offer_ids={item.id for item in [*offers, selected_offer] if item and offer_expired(item)},
+        release_labels=release_labels, reply_ids=reply_ids,
         selected_offer=selected_offer,
         offer_detail=_offer_detail(session, selected_offer) if selected_offer else None,
     )

@@ -14,7 +14,7 @@ from app.models import (
     Offer, OfferStatus, OnboardingStatus, OnboardingTask,
 )
 from app.services.offers import offer_expired
-from app.services.onboarding import reporting_day
+from app.services.onboarding import issued_link, reporting_day
 from app.services.scheduling import DEFAULT_TIMEZONE
 
 
@@ -35,9 +35,28 @@ STAGES = (
 
 OFFER_LABELS = {
     "draft": "Offer 草稿", "pending_approval": "待人工审批", "approved": "已审批，待发放",
-    "sent": "等待候选人确认", "accepted": "Offer 已接受", "declined": "Offer 已拒绝",
+    "sent": "邮件已发送，待答复", "accepted": "Offer 已接受", "declined": "Offer 已拒绝",
     "expired": "Offer 已过期",
 }
+
+
+def offer_release_states(session: Session, offers, *, now: datetime | None = None) -> tuple[dict[int, str], set[int]]:
+    """批量核对当前答复链接。旧档案的收件人可能已变更，发信失败也可能留下令牌。"""
+    active = {item.id: item.status for item in offers if item and item.status in {OfferStatus.APPROVED, OfferStatus.SENT}
+              and not offer_expired(item, now=now)}
+    if not active:
+        return {}, set()
+    issued = select(Offer.id).join(Offer.application).join(Application.candidate).where(
+        Offer.id.in_(active), Offer.candidate_token != "", Offer.candidate_name == Candidate.name,
+        Offer.candidate_email.is_not_distinct_from(Candidate.email), (Offer.status == OfferStatus.SENT) | issued_link())
+    reply_ids = set(session.scalars(issued))
+    labels = {}
+    for key, status in active.items():
+        if status == OfferStatus.SENT:
+            labels[key] = OFFER_LABELS["sent"] if key in reply_ids else "邮件已发送，链接失效"
+        else:
+            labels[key] = "链接已签发，待答复" if key in reply_ids else OFFER_LABELS["approved"]
+    return labels, reply_ids
 
 
 def month_day_label(value: datetime) -> str:
@@ -114,6 +133,7 @@ def build_workbench_context(
         Offer.expires_at.is_(None) | (Offer.expires_at > now),
         True if recruitment_type == "all" else Offer.application_id.in_(scope)))
     latest_offers = {offer.application_id: offer for offer in session.scalars(offers)}
+    release_labels, _ = offer_release_states(session, latest_offers.values(), now=now)
     onboarding = {key: (registration or {}, count) for key, registration, count in session.execute(
         select(Application.id, Application.extra_data["onboarding"], func.count(OnboardingTask.id))
         .outerjoin(OnboardingTask, (OnboardingTask.application_id == Application.id)
@@ -192,7 +212,7 @@ def build_workbench_context(
             elif stage_key == "offer":
                 offer = latest_offers.get(row["id"])
                 if offer:
-                    card["status_label"] = OFFER_LABELS[offer.status.value]
+                    card["status_label"] = release_labels.get(offer.id, OFFER_LABELS[offer.status.value])
                     card["action_href"] = f"/offers?recruitment_type={row.get('recruitment_type', 'autumn')}&offer_id={offer.id}"
                     card["facts"].append(("预计报到", offer.report_time or "待确认"))
                     card["note"] = "方案经人工审批后发放。" if offer.status in {OfferStatus.DRAFT, OfferStatus.PENDING_APPROVAL} else "查看 Offer 内容与候选人回复。"

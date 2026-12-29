@@ -15,6 +15,67 @@ from tests.test_account_isolation import secure_env, upload
 from tests.test_demo_contracts import delivery_fields, env, post, ready_offer
 
 
+def test_manual_link_is_visible_even_when_another_offer_is_selected(env):
+    client, headers, factory = env
+    with factory() as db:
+        manual, _ = ready_offer(db)
+        pending, _ = ready_offer(db)
+        emailed, _ = ready_offer(db)
+    post(client, headers, f"/api/offers/{manual.id}/share", version=1)
+    post(client, headers, f"/api/offers/{emailed.id}/send", **delivery_fields(emailed))
+    labels = {manual.candidate_name: "链接已签发，待答复", pending.candidate_name: "已审批，待发放",
+              emailed.candidate_name: "邮件已发送，待答复"}
+    board = client.get("/").context["workbench"]
+    cards = next(column["cards"] for column in board["columns"] if column["key"] == "offer")
+    assert {card["candidate_name"]: card["status_label"] for card in cards} == labels
+    for current in (manual, pending, emailed):
+        html = client.get(f"/offers?offer_id={current.id}").text
+        rows = re.findall(r"<tr[^>]*>(.*?)</tr>", html.split("</tbody>")[0], re.S)
+        for name, label in labels.items():
+            assert label in next(row for row in rows if name in row)
+        assert f'<span class="status status-primary">{labels[current.candidate_name]}</span>' in html
+    with factory() as db:
+        assert db.get(Offer, manual.id).sent_at is None
+
+
+def test_legacy_sent_offer_with_changed_recipient_no_longer_accepts_replies(env):
+    client, headers, factory = env
+    with factory() as db:
+        offer, _ = ready_offer(db)
+    link = post(client, headers, f"/api/offers/{offer.id}/send", **delivery_fields(offer))["offer_url"]
+    with factory.begin() as db:
+        db.get(Offer, offer.id).application.candidate.email = "changed@example.test"
+    assert client.get(link).status_code == 404
+    page = client.get(f"/offers?offer_id={offer.id}")
+    assert page.context["offer_detail"]["reply_url"] is None and "候选人链接</a>" not in page.text
+    assert "邮件已发送，链接失效" in page.text.split("</tbody>")[0]
+    assert '<span class="status status-primary">邮件已发送，链接失效</span>' in page.text
+    assert "邮件已发送，链接失效" in client.get("/").text
+
+
+@pytest.mark.parametrize("outcome", ["accept", "decline", "expire", "return", "invalid_token"])
+def test_inactive_manual_link_is_not_waiting_for_reply(env, outcome):
+    client, headers, factory = env
+    with factory() as db:
+        offer, _ = ready_offer(db)
+    base = f"/api/offers/{offer.id}"
+    link = post(client, headers, base + "/share", version=1)["offer_url"]
+    assert "链接已签发，待答复" in client.get("/offers").text
+    if outcome in ("accept", "decline"):
+        assert client.post(link + "/respond", data={"accepted": outcome == "accept"}).status_code == 200
+    elif outcome == "return":
+        post(client, headers, base + "/return", version=1, reason="核对条款")
+    else:
+        with factory.begin() as db:
+            row = db.get(Offer, offer.id)
+            if outcome == "expire":
+                row.expires_at = utc_now() - timedelta(seconds=1)
+            else:
+                row.candidate_token = "other-token-without-issue-record"
+    for url in ("/", "/offers"):
+        assert "链接已签发，待答复" not in client.get(url).text
+
+
 @pytest.fixture
 def legacy_onboarding_reminders(env):
     client, headers, factory = env

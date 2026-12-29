@@ -33,7 +33,8 @@
           {% if interview.status.value in ['completed','cancelled','no_show'] %}原定 {% endif %}
           {{ start.strftime('%Y-%m-%d %H:%M') }}{% if interview.confirmed_end_at %}{% set end = interview.confirmed_end_at|appointment_time %} – {{ end.strftime('%Y-%m-%d %H:%M' if end.date() != start.date() else '%H:%M') }}{% endif %} 北京时间
           {% elif inviting %}已生成 {{ interview.slots|length }} 个时段 · 当前可预约 {{ available or 0 }} 个
-          {% elif interview.meeting_status in ['real_creating','real_unknown','real_failed'] %}待核实建会结果{% endif %}
+          {% elif interview.meeting_status == 'real_failed' %}建会明确失败
+          {% elif interview.meeting_status in ['real_creating','real_unknown'] %}待核实建会结果{% endif %}
         </small>
       </div>
       <span class="status {% if interview.status.value in ['confirmed','completed'] %}status-success{% else %}status-warning{% endif %}">{{ '请重新生成时段' if inviting and not available else interview_labels.get(interview.status.value, interview.status.value) }}</span>

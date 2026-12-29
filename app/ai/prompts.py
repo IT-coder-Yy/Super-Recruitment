@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 
-PROMPT_VERSION = "3.8-rules-v2.1"
+PROMPT_VERSION = "3.9-rules-v2.1"
 STRUCTURE_SCHEMA_VERSION = "1.0"
 EVALUATION_VERSION = "2.1-r1-r5"
 

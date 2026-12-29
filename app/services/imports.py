@@ -14,6 +14,7 @@ from app.backup_paths import usable_path
 from app.config import ROOT_DIR, UPLOAD_DIR, get_setting
 from app.models import (
     Application,
+    AuditLog,
     ImportFile,
     ImportFileStatus,
     ImportTask,
@@ -25,9 +26,9 @@ from app.models import (
     utc_now,
 )
 from app.schemas import ApplicationCreate, CandidateCreate, CandidateSourceCreate, JobCreate
-from app.services.candidates import (application_chat_input, build_resume_snapshot, ingest_candidate, matching_candidates,
-                                     normalize_name, normalize_phone, other_owner_notices, resume_snapshot,
-                                     set_candidate_archived, validate_identity)
+from app.services.candidates import (RESUME_FIELDS, application_chat_input, build_resume_snapshot, ingest_candidate,
+                                     matching_candidates, normalize_name, normalize_phone, other_owner_notices,
+                                     resume_snapshot, set_candidate_archived, validate_identity)
 from app.services.redaction import iter_contacts
 from copy import deepcopy
 from app.services.workflow import create_application, get_or_create_job_version, hash_jd_content, lock_record, write_audit_log
@@ -35,6 +36,7 @@ from app.services.workflow import create_application, get_or_create_job_version,
 
 SUPPORTED_EXTENSIONS = {"txt", "md", "pdf", "docx"}
 PARSER_VERSION = "local-rule-2.6"
+_PREVIEW_FIELDS = {"name": "name", "phone": "phone", "email": "email", **RESUME_FIELDS}
 
 
 @dataclass(frozen=True)
@@ -162,6 +164,22 @@ def create_file_import_task(
     return task
 
 
+def _preview_changes(before: dict, after: dict) -> set[str]:
+    def value(preview, key):
+        field = preview["candidate"].get(key)
+        if key == "project_experience":
+            return [p.get("description") or p.get("evidence") or p.get("name") or "" for p in field or []]
+        return field or ""
+
+    return {name for name, key in _PREVIEW_FIELDS.items() if value(before, key) != value(after, key)}
+
+
+def _set_manual_fields(preview: dict, fields: set[str]) -> None:
+    preview["manual_fields"] = sorted(fields)
+    quality = preview.setdefault("quality", {})
+    quality["missing_fields"] = [f"candidate.{key}" for key in ("name", "phone", "email") if not preview["candidate"].get(key)]
+
+
 def parse_import_task(session: Session, task_id: int) -> ImportTask:
     task = lock_record(session, ImportTask, task_id)
     if task.status == ImportTaskStatus.CONFIRMED:
@@ -240,8 +258,22 @@ def parse_import_task(session: Session, task_id: int) -> ImportTask:
         output_json=partial,
     )
 
-    structured = previous if previous.get("manual_fields") else partial
-    structured["job"] = partial["job"]
+    structured = deepcopy(partial)
+    structured["parser_version"] = PARSER_VERSION
+    manual = _PREVIEW_FIELDS.keys() & (previous.get("manual_fields") or [])
+    if manual and previous.get("parser_version") != PARSER_VERSION:
+        # 旧版整表回传会把默认值也标为手改，按实际修改记录区分默认值和主动清空。
+        edits = session.scalars(select(AuditLog).filter_by(owner_user_id=task.owner_user_id,
+            entity_type="import_task", entity_id=task.id, action="import_task.supplemented", purged_at=None))
+        changes = [_preview_changes(e.before_data, e.after_data) for e in edits
+                   if (e.before_data or {}).get("candidate") and (e.after_data or {}).get("candidate")]
+        if changes:
+            manual &= set.union(*changes)
+    if manual:
+        for field in manual:
+            key = _PREVIEW_FIELDS[field]
+            structured["candidate"][key] = previous["candidate"][key]
+        _set_manual_fields(structured, manual)
     structured["revision"] = int(previous.get("revision", 0)) + 1
     structured["human_summary"] = build_human_summary(structured, raw_text=raw_text)
 
@@ -277,6 +309,9 @@ def confirm_import_task(
         raise ValueError("请先完成解析预览，再确认入库")
     if version is None or version != task.preview_json.get("revision"):
         raise ValueError("预览版本缺失或已更新，请刷新后确认")
+
+    if task.preview_json.get("parser_version") != PARSER_VERSION:
+        raise ValueError("解析规则已更新，请重新解析并核对，已保存的人工补充将保留")
 
     structured = dict(task.preview_json)
     structured["confirmed"] = True
@@ -425,9 +460,11 @@ def supplement_import_task(session: Session, task_id: int, changes: dict[str, An
         updated["candidate"]["project_experience"] = [{"name": "人工确认经历", "description": v.strip(), "evidence": v.strip()}
                                                        for v in changes["experience"].splitlines() if v.strip()]
     updated["revision"] = version + 1
-    updated["manual_fields"] = sorted(set(updated.get("manual_fields", [])) | set(changes))
-    missing = [f"candidate.{key}" for key in ("name", "phone", "email") if not updated["candidate"].get(key)]
-    updated.setdefault("quality", {})["missing_fields"] = missing
+    edited = _preview_changes(before, updated)
+    if "experience" in changes and "experience" not in edited:
+        updated["candidate"]["project_experience"] = before["candidate"].get("project_experience", [])
+    _set_manual_fields(updated, set(updated.get("manual_fields", [])) | edited)
+    missing = updated["quality"]["missing_fields"]
     updated["human_summary"] = build_human_summary(updated)
     task.preview_json = updated
     task.duplicate_json = _duplicate_preview(session, task, updated["candidate"])

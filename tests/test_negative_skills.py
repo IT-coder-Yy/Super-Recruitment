@@ -1,9 +1,11 @@
 import json
 
 import pytest
+from sqlalchemy import select
 
 from app.ai.service import _weekly_days
-from app.models import Application
+from app.models import Application, ImportTask, ResumeParseRun
+from app.services import imports
 from app.services.evaluations import matching_input
 from app.services.imports import build_rule_parse
 from tests.test_acceptance_remaining import upload
@@ -126,3 +128,52 @@ def test_learning_a_skill_does_not_erase_experience_or_attendance():
     assert candidate["project_experience"][0]["evidence"] == project
     assert candidate["internship_experience"][0]["evidence"] == internship
     assert _weekly_days(schedule)[0] == 4
+
+
+@pytest.mark.parametrize("edits,expected", [
+    ({"email": "fixed@example.test"}, ["SQL"]),
+    ({"skills": "SQL；Linux", "experience": "独立核对订单"}, ["SQL", "Linux"]),
+    ({"skills": "", "experience": ""}, []),
+])
+def test_reparse_refreshes_defaults_and_keeps_actual_edits(env, monkeypatch, edits, expected):
+    client, headers, factory = env
+    project = "项目：在学习 Python 期间，我独立实现 SQL 查询页面"
+    original = "项目：使用 SQL 统计销售量"
+    raw = f"姓名：程果\n手机号：13900009991\n邮箱：fruit@example.test\n技能：只会 SQL，不会 Python, Java, Redis。\n{original}\n{project}"
+
+    def old_parser(*args, **kwargs):
+        parsed = build_rule_parse(*args, **kwargs)
+        parsed["candidate"]["skills"] = ["Java", "SQL", "Redis"]
+        parsed["candidate"]["project_experience"].pop()
+        return parsed
+
+    with monkeypatch.context() as old:
+        old.setattr(imports, "build_rule_parse", old_parser)
+        old.setattr(imports, "PARSER_VERSION", "local-rule-2.5")
+        task, version = upload(client, headers, raw)
+        path = f"/api/import/tasks/{task}"
+        form = dict(name="程果", phone="13900009991", email="fruit@example.test", skills="Java；SQL；Redis", experience=original)
+        form.update(edits)
+        saved = post(client, headers, path + "/supplement", version=version, **form)["task"]["preview"]
+        assert saved["manual_fields"] == sorted(edits)
+    # 旧客户端整表回传，旧版服务把所有字段标成人工修改。
+    with factory.begin() as db:
+        db.get(ImportTask, task).preview_json = {**saved, "manual_fields": list(form)}
+    blocked = client.post(path + "/confirm", headers=headers, data={"version": saved["revision"]})
+    assert blocked.status_code == 422 and "重新解析" in blocked.text
+    for _ in range(2):
+        view = post(client, headers, path + "/parse")["task"]["preview"]
+        facts = view["candidate"]
+        assert view["manual_fields"] == sorted(edits)
+        assert facts["skills"] == view["human_summary"]["skills"] == expected
+        assert facts["email"] == form["email"]
+        projects = [item["description"] for item in facts["project_experience"]]
+        assert projects == edits.get("experience", original + "\n" + project).splitlines()
+    result = post(client, headers, path + "/confirm", version=view["revision"])
+    assert client.get(result["candidate_url"]).context["profile"]["skills"] == expected
+    with factory() as db:
+        data = matching_input(db.get(Application, result["application_id"]))
+        assert data["candidate"]["skills"] == expected
+        latest = db.scalar(select(ResumeParseRun).filter_by(task_id=task, parser_name="resume_rule_parser")
+                           .order_by(ResumeParseRun.id.desc()))
+        assert latest.output_json["candidate"]["skills"] == ["SQL"]

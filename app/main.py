@@ -1254,6 +1254,16 @@ def evaluations_page(request: Request, session: Session = Depends(get_db)):
     return _render(request, session, "evaluations.html", "evaluations", rows=rows)
 
 
+def _valid_booking_link(interview: Interview, now: datetime) -> bool:
+    expires = interview.booking_token_expires_at
+    if not interview.booking_token or not expires or expires.replace(tzinfo=timezone.utc) <= now:
+        return False
+    try:
+        return verify_booking_token(interview.booking_token, SESSION_SECRET).get("application_id") == interview.application_id
+    except BookingTokenError:
+        return False
+
+
 @app.get("/interviews")
 def interviews_page(request: Request, only_pending: bool = Query(False, alias="pending_feedback"),
                     history: bool = False, interview_id: int | None = Query(None, ge=1, le=2**63 - 1),
@@ -1280,7 +1290,8 @@ def interviews_page(request: Request, only_pending: bool = Query(False, alias="p
         contains_eager(Interview.application).options(
             contains_eager(Application.job).load_only(Job.title, Job.recruitment_type),
             joinedload(Application.candidate).load_only(Candidate.name, Candidate.email)),
-        selectinload(Interview.slots).load_only(InterviewSlot.status))
+        selectinload(Interview.slots.and_(InterviewSlot.status == InterviewSlotStatus.AVAILABLE))
+        .load_only(InterviewSlot.status, InterviewSlot.start_at, InterviewSlot.end_at))
     start = Interview.confirmed_start_at
     query = query.order_by((start.desc() if history else start).nulls_last(), Interview.created_at.desc(), Interview.id.desc())
     pager = _queue_page(session, query, ListParams(page=page, limit=limit))
@@ -1289,10 +1300,14 @@ def interviews_page(request: Request, only_pending: bool = Query(False, alias="p
         url = request.url.remove_query_params("interview_id").include_query_params(page=pager["pages"])
         return RedirectResponse(url.replace(fragment="main-content"))
     interviews = pager["rows"]
+    invitations = [item for item in interviews if item.status in (InterviewStatus.DRAFT, InterviewStatus.INVITED)
+                   and item.application.status == ApplicationStatus.SCHEDULING
+                   and item.meeting_status not in meetings.PENDING and item.meeting_status != "real_failed"]
+    valid = [item for item in invitations if _valid_booking_link(item, now)]
+    available = meetings.available_slots_by_invite(session, valid, now)
     booking_urls = {
         item.id: _preview_link(f"/schedule/{item.booking_token}")
-        for item in interviews
-        if item.booking_token
+        for item in valid if available[item.id]
     }
     return _render(
         request,
@@ -1302,6 +1317,7 @@ def interviews_page(request: Request, only_pending: bool = Query(False, alias="p
         now=now, only_pending=only_pending, feedback_actions=FEEDBACK_ACTIONS,
         interviews=interviews, pager=pager, history=history, interview_id=interview_id,
         meeting_entry=meetings.meeting_entry,
+        available_counts={item.id: len(available[item.id]) if item.id in available else None for item in invitations},
         booking_urls=booking_urls,
     )
 
@@ -2079,13 +2095,7 @@ def schedule_application(
         raise HTTPException(409, str(exc)) from exc
     if not is_new:
         token = interview.booking_token
-        expired = not interview.booking_token_expires_at or interview.booking_token_expires_at.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc)
-        if token:
-            try:
-                verify_booking_token(token, SESSION_SECRET)
-            except BookingTokenError:
-                expired = True
-        if token is None or expired or changed:
+        if changed or not _valid_booking_link(interview, datetime.now(timezone.utc)):
             token = create_booking_token(
                 {"application_id": application.id},
                 SESSION_SECRET,
@@ -2235,7 +2245,9 @@ def send_interview_invite_api(
         raise HTTPException(409, "当前面试没有可发送的预约链接")
     if interview.meeting_status in meetings.PENDING or interview.meeting_status == "real_failed":
         raise HTTPException(409, "候选人已选择时段，请先处理已有建会记录")
-    if interview.status not in {InterviewStatus.DRAFT, InterviewStatus.INVITED} or not interview.booking_token_expires_at or interview.booking_token_expires_at.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc):
+    if (interview.status not in {InterviewStatus.DRAFT, InterviewStatus.INVITED}
+            or interview.application.status != ApplicationStatus.SCHEDULING
+            or not _valid_booking_link(interview, datetime.now(timezone.utc))):
         raise HTTPException(409, "预约已确认或链接已过期，请在原轮次重新生成时段")
     candidate = interview.application.candidate
     if not candidate.email:
@@ -2243,6 +2255,8 @@ def send_interview_invite_api(
     token = interview.booking_token
     if recipient != candidate.email or booking_token != token:
         raise HTTPException(409, "请刷新页面，重新确认收件人和预约安排后再发送")
+    if not meetings.available_slots(session, interview):
+        raise HTTPException(409, "暂无可用时段，请重新生成时段后再发送预约邮件")
     mail = select(Notification).where(
         Notification.target_type == "interview", Notification.target_id == interview.id,
         Notification.channel == "email", Notification.status != NotificationStatus.MOCKED,

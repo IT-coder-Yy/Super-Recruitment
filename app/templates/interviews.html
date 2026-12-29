@@ -20,6 +20,8 @@
   <section class="work-surface"><header class="surface-header"><div><h2 class="surface-title">面试安排与反馈</h2><p class="card-subtitle">面试结束后提交反馈，进入下一轮、淘汰或拟定 Offer</p></div></header><div class="surface-body calendar-list">
     {% for interview in interviews %}
     {% set onsite = (interview.meeting_request or {}).get('mode') == 'onsite' %}
+    {% set inviting = interview.id in available_counts %}
+    {% set available = available_counts.get(interview.id) %}
     {% set candidate_url = '/candidates/%s?application_id=%s'|format(interview.application.candidate_id, interview.application.id) %}
     <details class="interview-record" id="interview-{{ interview.id }}" {% if loop.first %}open{% endif %}>
     <summary class="calendar-row">
@@ -30,10 +32,11 @@
           {% set start = interview.confirmed_start_at|appointment_time %}
           {% if interview.status.value in ['completed','cancelled','no_show'] %}原定 {% endif %}
           {{ start.strftime('%Y-%m-%d %H:%M') }}{% if interview.confirmed_end_at %}{% set end = interview.confirmed_end_at|appointment_time %} – {{ end.strftime('%Y-%m-%d %H:%M' if end.date() != start.date() else '%H:%M') }}{% endif %} 北京时间
-          {% else %}候选时段 {{ interview.slots|selectattr('status.value', 'equalto', 'available')|list|length }} 个{% endif %}
+          {% elif inviting %}已生成 {{ interview.slots|length }} 个时段 · 当前可预约 {{ available or 0 }} 个
+          {% elif interview.meeting_status in ['real_creating','real_unknown','real_failed'] %}待核实建会结果{% endif %}
         </small>
       </div>
-      <span class="status {% if interview.status.value in ['confirmed','completed'] %}status-success{% else %}status-warning{% endif %}">{{ interview_labels.get(interview.status.value, interview.status.value) }}</span>
+      <span class="status {% if interview.status.value in ['confirmed','completed'] %}status-success{% else %}status-warning{% endif %}">{{ '请重新生成时段' if inviting and not available else interview_labels.get(interview.status.value, interview.status.value) }}</span>
     </summary>
     <div class="interview-record-body">
     <a class="workflow-text-link" href="{{ candidate_url }}">查看候选人资料</a>
@@ -46,7 +49,10 @@
     <a class="button" href="{{ candidate_url }}#application-{{ interview.application_id }}">重新安排本轮</a>
     {% endif %}
     {% elif interview.application.status.value == 'next_round' %}<a class="button" href="{{ candidate_url }}#application-{{ interview.application_id }}">安排下一轮</a>
-    {% elif interview.status.value in ['draft','invited'] and interview.application.status.value == 'scheduling' and interview.meeting_status not in ['real_creating','real_unknown'] %}
+    {% elif inviting or interview.meeting_status == 'real_failed' %}
+    {% if inviting and not available %}
+    <p class="notice notice-warning" role="status">{{ '预约链接已过期或失效' if available is none else '暂无可用时段' }}。请先点击“检查时段 / 过期重签”，重新生成本轮时段后再转发。</p>
+    {% endif %}
     <form method="post" action="/api/applications/{{ interview.application.id }}/schedule">
       <input type="hidden" name="booking_token" value="{{ interview.booking_token or '' }}">
       <button class="button" type="submit">检查时段 / 过期重签</button>
@@ -125,7 +131,7 @@
     </div>
     {% endif %}
     {% set booking_url = booking_urls.get(interview.id) %}
-    {% if booking_url and interview.meeting_status not in ['real_creating','real_unknown','real_failed'] %}
+    {% if booking_url %}
     <div class="inline-form">
       <div class="field">
         <label for="booking-{{ interview.id }}">候选人预约链接</label>
@@ -143,10 +149,8 @@
       </div>
       <p class="card-subtitle">生成链接不会自动发信。请复制链接或发送预约邮件，候选人确认后系统会{{ '登记线下面试' if onsite else '创建腾讯会议' }}并开放反馈入口。</p>
     </div>
-    {% elif interview.booking_token and not booking_url %}
+    {% elif available and not booking_url %}
     <p class="notice notice-warning">请联系管理员设置候选人可访问的 APP_PUBLIC_BASE_URL，再发送预约链接。</p>
-    {% elif interview.status.value in ['draft','invited'] and interview.meeting_status not in ['real_creating','real_unknown','real_failed'] %}
-    <div class="inline-form"><p class="card-subtitle">请先在候选人详情中点击“生成面试时段”，生成后这里会展示候选人预约链接。</p></div>
     {% endif %}
     {% if interview.status.value == 'confirmed' and interview.meeting_status not in ['real_updating','real_update_unknown','real_cancelling','real_cancel_unknown'] %}
     <form class="inline-form" method="post" action="/api/interviews/{{ interview.id }}/feedback" data-feedback

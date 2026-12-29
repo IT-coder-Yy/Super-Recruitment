@@ -1,11 +1,12 @@
 """面试预约、改期和取消。线下安排只写本地日历，线上请求单独核实。"""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from sqlalchemy import case, func, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy import case, func, literal, select, update
+from sqlalchemy.orm import Session, aliased
 
 from app.adapters.tencent_meeting import CLOSED_STATES, MeetingError, MeetingQuotaError, TencentMeetingAdapter, verified_meeting
 from app.config import session_secret
@@ -94,27 +95,29 @@ def configure_interview(session: Session, interview: Interview, meeting_mode: st
     return True
 
 
-def _same_resource(interview: Interview):
-    # 旧记录未填面试官时，保留原有的同账号占用规则。
-    match = Interview.owner_user_id == interview.owner_user_id
-    names = [person["name"].strip() for person in interview.interviewers or [] if person.get("name")]
-    if names:
-        people = func.json_each(Interview.interviewers).table_valued("value")
+def _same_resource(invite):
+    def names(record):
+        people = func.json_each(record.interviewers).table_valued("value")
         name = func.trim(func.json_extract(people.c.value, "$.name")).collate("NOCASE")
-        match &= func.coalesce(func.json_array_length(Interview.interviewers), 0) == 0
-        match |= select(1).select_from(people).where(name.in_(names)).exists()
-    room = (interview.meeting_request or {}).get("location")
-    if room:
-        match |= func.trim(Interview.meeting_request["location"].as_string()).collate("NOCASE") == room.strip()
+        return select(name.label("name")).select_from(people).where(name != "").correlate(record)
+
+    requested = names(invite)
+    people = names(Interview)
+    same_interviewer = people.where(people.selected_columns.name.in_(requested)).exists()
+    # 旧记录未填面试官时，保留原有的同账号占用规则。
+    same_owner = Interview.owner_user_id.is_not_distinct_from(invite.owner_user_id)
+    unspecified = same_owner & (~requested.exists() | ~people.exists())
+    room = func.trim(invite.meeting_request["location"].as_string())
+    same_room = (room != "") & (func.trim(Interview.meeting_request["location"].as_string()).collate("NOCASE") == room)
     # 一人可投递多个岗位。只按本账号的档案编号判断，不在账号间匹配姓名或联系方式。
-    match |= Interview.application_id.in_(select(Application.id).where(
-        Application.owner_user_id == interview.owner_user_id,
-        Application.candidate_id == interview.application.candidate_id,
-    ))
-    return match
+    target = aliased(Application)
+    same_candidate = select(1).join_from(Application, target, Application.candidate_id == target.candidate_id).where(
+        Application.id == Interview.application_id, target.id == invite.application_id,
+    ).exists()
+    return unspecified | same_interviewer | same_room | (same_owner & same_candidate)
 
 
-def occupied_intervals(session: Session, interview: Interview | None = None) -> list[dict]:
+def _occupied_by_invite(session: Session, ids: list[int] | None, *, window: tuple[datetime, datetime] | None = None):
     request = Interview.meeting_request
     # 线上会议在平台核实结束之前仍保留原占用，即便已提交提前反馈。
     end_at = case((Interview.meeting_status == "real_created", Interview.confirmed_end_at), else_=calendar_end())
@@ -127,13 +130,22 @@ def occupied_intervals(session: Session, interview: Interview | None = None) -> 
         (Interview.status != InterviewStatus.NO_SHOW) | (Interview.meeting_status == "real_created"),
         (Interview.confirmed_start_at.is_not(None)) | Interview.meeting_status.in_(PENDING),
     )
-    if interview is not None:
-        # 同一部署内只共享相同资源的忙闲，不跨账号加载面试对象、候选人或会议内容。
-        rows = session.connection().execute(query.where(Interview.id != interview.id, _same_resource(interview)))
+    if window:
+        # 只核对本页时段及其缓冲区。变更中的会议另有拟改时间，仍须保留新旧两段。
+        start, end = window
+        overlap = (Interview.confirmed_end_at > start) & (Interview.confirmed_start_at < end)
+        query = query.where(overlap | Interview.meeting_status.in_(PENDING))
+    if ids is not None:
+        # 一次查完本页各邀请共用资源的忙闲，不跨账号读取人员或会议内容。
+        invite = aliased(Interview)
+        query = query.add_columns(invite.id).join_from(Interview, invite, Interview.id != invite.id).where(
+            invite.id.in_(ids), _same_resource(invite))
+        rows = session.connection().execute(query)
     else:
-        rows = session.execute(query)
-    intervals = []
-    for start, end, status, held_start, held_end, new_start, new_end in rows:
+        rows = session.execute(query.add_columns(literal(None)))
+    grouped = defaultdict(list)
+    for start, end, status, held_start, held_end, new_start, new_end, key in rows:
+        intervals = grouped[key]
         if start and end and end <= start:
             continue
         if start:
@@ -142,18 +154,34 @@ def occupied_intervals(session: Session, interview: Interview | None = None) -> 
             intervals.append({"start_at": datetime.fromisoformat(held_start), "end_at": datetime.fromisoformat(held_end)})
         if status in CHANGE_PENDING and new_start:
             intervals.append({"start_at": datetime.fromisoformat(new_start), "end_at": datetime.fromisoformat(new_end)})
-    return intervals
+    return grouped
+
+
+def occupied_intervals(session: Session, interview: Interview | None = None) -> list[dict]:
+    if interview is None:
+        return _occupied_by_invite(session, None)[None]
+    return _occupied_by_invite(session, [interview.id])[interview.id]
+
+
+def available_slots_by_invite(session: Session, interviews: list[Interview], now: datetime) -> dict[int, list[InterviewSlot]]:
+    """HR 列表和候选人预约页使用同一时钟、占用范围和缓冲时间。"""
+    upcoming = {item.id: [slot for slot in item.slots if slot.status == InterviewSlotStatus.AVAILABLE
+                          and appointment_time(slot.start_at) > now] for item in interviews}
+    slots = [slot for group in upcoming.values() for slot in group]
+    if not slots:
+        return upcoming
+    buffer = timedelta(minutes=DEFAULT_BUFFER_MINUTES)
+    window = (min(appointment_time(slot.start_at) for slot in slots) - buffer,
+              max(appointment_time(slot.end_at) for slot in slots) + buffer)
+    busy = _occupied_by_invite(session, [key for key, group in upcoming.items() if group], window=window)
+    return {key: sorted((slot for slot in group if is_slot_available(
+        slot.start_at, slot.end_at, busy[key], buffer_minutes=DEFAULT_BUFFER_MINUTES
+    )), key=lambda slot: slot.start_at) for key, group in upcoming.items()}
 
 
 def available_slots(session: Session, interview: Interview) -> list[InterviewSlot]:
     """打开邀请时排除过期及已占用的时段。正式确认仍会加锁后复查。"""
-    busy = occupied_intervals(session, interview)
-    now = datetime.now(timezone.utc)
-    return sorted((
-        slot for slot in interview.slots
-        if slot.status == InterviewSlotStatus.AVAILABLE and appointment_time(slot.start_at) > now
-        and is_slot_available(slot.start_at, slot.end_at, busy, buffer_minutes=DEFAULT_BUFFER_MINUTES)
-    ), key=lambda slot: slot.start_at)
+    return available_slots_by_invite(session, [interview], datetime.now(timezone.utc))[interview.id]
 
 
 def release_slots(interview: Interview) -> None:

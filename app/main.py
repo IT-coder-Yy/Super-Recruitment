@@ -240,6 +240,14 @@ def _recruitment_type(request: Request) -> str:
     return value
 
 
+def _linked_application(request: Request, session: Session, application_id: int | None) -> Application | None:
+    application = session.get(Application, application_id) if application_id else None
+    # 旧版详情链接只带投递编号，不能沿用其他标签页刚选的招聘类型。
+    if application and "recruitment_type" not in request.query_params:
+        request.session["recruitment_type"] = application.job.recruitment_type
+    return application
+
+
 def _application_ids(recruitment_type: str):
     statement = select(Application.id)
     if recruitment_type != "all":
@@ -2749,11 +2757,11 @@ from app.services import exams
 
 @app.get("/exams")
 def exams_page(request: Request, application_id: int | None = None, resource_id: int | Literal[""] | None = None, session: Session = Depends(get_db)):
+    application = _linked_application(request, session, application_id)
     recruitment_type = _recruitment_type(request)
     application_ids = _application_ids(recruitment_type)
     job_scope = True if recruitment_type == "all" else Job.recruitment_type == recruitment_type
     resource_scope = ExamResource.job_id.in_(select(Job.id).where(job_scope))
-    application = session.get(Application, application_id) if application_id else None
     resource = session.get(ExamResource, resource_id) if resource_id else None
     if application and recruitment_type != "all" and application.job.recruitment_type != recruitment_type:
         application = None

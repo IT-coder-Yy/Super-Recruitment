@@ -278,7 +278,7 @@
             <form method="post" action="/api/applications/{{ row.id }}/decision"><input type="hidden" name="status" value="rejected"><input type="hidden" name="reason" value="HR 人工淘汰"><button class="button button-danger" type="submit" data-confirm="淘汰候选人需要人工确认，是否继续？">淘汰</button></form>
             <form method="post" action="/api/applications/{{ row.id }}/decision"><input type="hidden" name="status" value="{{ 'interview_pending' if row.recruitment_type == 'internship' else 'assessment_pending' }}"><input type="hidden" name="reason" value="HR 人工确认初筛通过"><button class="button button-primary" type="submit">{{ '进入面试' if row.recruitment_type == 'internship' else '进入测评' }}</button></form>
             {% elif row.status in ['assessment_pending','written_pending'] %}
-            <a class="button button-primary" href="/exams?application_id={{ row.id }}">发放试卷 / 记录结论</a>
+            <a class="button button-primary" href="/exams?recruitment_type={{ row.recruitment_type }}&amp;application_id={{ row.id }}">发放试卷 / 记录结论</a>
             {% elif row.status in ['interview_pending','next_round'] %}
             {% with application_id=row.id %}{% include '_schedule_form.html' %}{% endwith %}
             {% elif row.status in ['scheduling','interview_confirmed','feedback_pending'] %}

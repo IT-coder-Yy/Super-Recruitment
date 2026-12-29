@@ -18,8 +18,8 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || '.test-runs/ui-flow
   const candidateContext=await browser.newContext({viewport:{width:1440,height:1000}});
   await candidateContext.route('**/*',route=>new URL(route.request().url()).origin===base ? route.continue():route.abort());
   const page=await context.newPage(); const errors=[], steps=[];
-  let dismiss=false;
-  page.on('pageerror',e=>errors.push(e.message)); page.on('dialog',d=>dismiss?d.dismiss():d.accept());
+  let dismiss=false, dialogCount=0;
+  page.on('pageerror',e=>errors.push(e.message)); page.on('dialog',d=>{dialogCount++;return dismiss?d.dismiss():d.accept();});
   async function cancelConfirmation(form, expected){
     dismiss=true;
     const [dialog]=await Promise.all([page.waitForEvent('dialog'),form.locator('button[type=submit]').first().click()]);
@@ -251,7 +251,11 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || '.test-runs/ui-flow
     steps.push('需补充后补齐、延期后继续办理');
     let finalState='joined';
     if(process.env.UI_ONBOARDING_BRANCH==='withdraw'){
+      const location=registration.locator('[name=location]');
+      const saved=await location.inputValue(), before=dialogCount;
+      await location.fill('临时报到地点'); await location.fill(saved);
       await submit(tasks.locator('form').first());
+      assert.equal(dialogCount,before,'地点已还原，完成事项不应提示丢弃草稿');
       await registration.locator('[name=action]').selectOption('withdraw');
       assert.equal(await registration.locator('[name=withdraw_reason]').inputValue(),'');
       assert.equal(await registration.evaluate(form=>form.checkValidity()),false);

@@ -240,6 +240,15 @@
   }
 
   const pendingEdits = new WeakMap();
+  let savedRegistration = registration && new FormData(registration);
+  function pendingRevision(form) {
+    const revision = pendingEdits.get(form);
+    // 切换办理方式会暂时禁用部分输入，仍须核对其中保留的草稿。
+    if (revision && form === registration && Array.from(form.elements)
+      .every(field => !field.name || field.value === (savedRegistration.get(field.name) ?? ""))) return;
+    return revision;
+  }
+
   document.querySelectorAll("form[action^='/api/']").forEach((form) => {
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -247,7 +256,7 @@
       if (form.dataset.submitting === "true") return;
       const values = new FormData(form);
       if (form === registration && !confirmRegistration(values)) return;
-      const draftRevision = form.dataset.onboardingTask && pendingEdits.get(registration);
+      const draftRevision = form.dataset.onboardingTask && pendingRevision(registration);
       if (draftRevision && !window.confirm("上方入职办理记录尚未保存。确认完成事项并丢弃未保存的修改？取消可保留输入和事项状态。")) return;
       const submittedRevision = pendingEdits.get(form);
       form.dataset.submitting = "true";
@@ -291,6 +300,7 @@
           return;
         }
 
+        if (data.ok && form === registration) savedRegistration = values;
         if (data.ok && pendingEdits.get(form) === submittedRevision) pendingEdits.delete(form);
         if (data.ok && draftRevision && pendingEdits.get(registration) === draftRevision) pendingEdits.delete(registration);
         if (data.warning) {
@@ -338,7 +348,7 @@
       if (!event.defaultPrevented) pendingEdits.delete(form);
     });
     window.addEventListener("beforeunload", (event) => {
-      if (!pendingEdits.has(form)) return;
+      if (!pendingRevision(form)) return;
       event.preventDefault();
       event.returnValue = "";
     });

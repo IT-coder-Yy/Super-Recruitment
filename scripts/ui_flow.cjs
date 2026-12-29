@@ -18,7 +18,15 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || '.test-runs/ui-flow
   const candidateContext=await browser.newContext({viewport:{width:1440,height:1000}});
   await candidateContext.route('**/*',route=>new URL(route.request().url()).origin===base ? route.continue():route.abort());
   const page=await context.newPage(); const errors=[], steps=[];
-  page.on('pageerror',e=>errors.push(e.message)); page.on('dialog',d=>d.accept());
+  let dismiss=false;
+  page.on('pageerror',e=>errors.push(e.message)); page.on('dialog',d=>dismiss?d.dismiss():d.accept());
+  async function cancelConfirmation(form, expected){
+    dismiss=true;
+    const [dialog]=await Promise.all([page.waitForEvent('dialog'),form.locator('button[type=submit]').first().click()]);
+    dismiss=false;
+    assert.equal(dialog.type(),'confirm');
+    assert.match(dialog.message(),expected);
+  }
   async function shot(name,target=page){await target.evaluate(()=>window.scrollTo({top:0,left:0,behavior:'instant'}));await target.screenshot({path:path.join(output,name+'.png'),fullPage:true});}
   async function submit(form){
     const action=await form.getAttribute('action');
@@ -213,8 +221,16 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || '.test-runs/ui-flow
     await state('onboarding'); steps.push('条款编辑、退回修改、重审、邮件发放、候选人接受');
     await page.goto(base+'/onboarding');
     const registration=page.locator(`form[action="/api/applications/${appId}/onboarding"]`);
+    const tasks=page.locator('#onboardingTable tr').filter({hasText:name});
     await registration.locator('[name=expected_date]').fill(localDate());
-    await registration.locator('[name=location]').fill('虚构前台'); await registration.locator('[name=note]').fill('虚构入职登记');
+    await registration.locator('[name=note]').fill('虚构入职登记');
+    await registration.locator('[name=location]').fill('   ');
+    assert.equal(await registration.evaluate(form=>form.checkValidity()),false);
+    await registration.locator('[name=location]').fill('虚构前台');
+    await cancelConfirmation(tasks.locator('form').first(),/未保存/);
+    assert.equal(await registration.locator('[name=note]').inputValue(),'虚构入职登记');
+    assert.equal(await registration.locator('[name=location]').inputValue(),'虚构前台');
+    assert.equal((await (await context.request.get(base+'/api/onboarding?status=open')).json()).length,4);
     await submit(registration);
     for(const action of ['needs_supplement','confirm_supplement','defer','update']){
       await registration.locator('[name=action]').selectOption(action);
@@ -233,12 +249,16 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || '.test-runs/ui-flow
       }
     }
     steps.push('需补充后补齐、延期后继续办理');
-    const tasks=page.locator('#onboardingTable tr').filter({hasText:name});
     let finalState='joined';
     if(process.env.UI_ONBOARDING_BRANCH==='withdraw'){
       await submit(tasks.locator('form').first());
       await registration.locator('[name=action]').selectOption('withdraw');
-      await registration.locator('[name=note]').fill('虚构验收：候选人明确放弃入职');
+      assert.equal(await registration.locator('[name=withdraw_reason]').inputValue(),'');
+      assert.equal(await registration.evaluate(form=>form.checkValidity()),false);
+      await registration.locator('[name=withdraw_reason]').fill('虚构验收：候选人明确放弃入职');
+      await cancelConfirmation(registration,/取消以下未完成事项/);
+      await state('onboarding');
+      assert.equal((await (await context.request.get(base+'/api/onboarding?status=open')).json()).length,3);
       await submit(registration); await state('onboarding_withdrawn');
       assert.equal(await tasks.locator('button[type=submit]').count(),0);
       assert.ok((await tasks.allTextContents()).join(' ').includes('已取消'));
@@ -248,8 +268,11 @@ const output = path.resolve(process.env.UI_SCREENSHOT_DIR || '.test-runs/ui-flow
     while(await tasks.locator('button[type=submit]').count()) await submit(tasks.locator('form').first());
     await state('onboarding');
     await registration.locator('[name=action]').selectOption('join');
-    await registration.locator('[name=actual_date]').fill(localDate());
     await registration.locator('[name=note]').fill('虚构验收：HR 已现场核实到岗');
+    await registration.locator('[name=actual_date]').fill(localDate(-365));
+    await cancelConfirmation(registration,/核实年份和日期/);
+    await state('onboarding');
+    await registration.locator('[name=actual_date]').fill(localDate());
     await shot('05-independent-arrival'); await submit(registration); await state('joined');
     await shot('06-joined'); steps.push('入职登记、四项准备完成仍未到岗、HR 独立确认到岗');
     }

@@ -94,6 +94,28 @@ def test_weak_match_does_not_replace_unparsed_resume(env):
     assert parsed["structured"]["candidate"]["name"] == "郑理"
 
 
+@pytest.mark.parametrize("without_summary", [False, True])
+def test_legacy_preview_recovers_missing_skills_on_confirmation(env, without_summary):
+    client, headers, factory = env
+    url, task = preview(env)
+    saved = post(client, headers, url + "/supplement", version=1, email="new@example.test")["task"]
+    # 模拟旧版只改邮箱就把缺失列表清空的存量预览。
+    data, summary = saved["preview"], saved["summary"]
+    for part in (data["quality"], data["human_summary"], summary, summary["human_summary"]):
+        part["missing_fields"] = []
+    if without_summary:
+        data.pop("human_summary")
+    with factory.begin() as db:
+        row = db.get(ImportTask, task["id"])
+        row.preview_json, row.summary_json = data, summary
+    post(client, headers, url + "/confirm", version=2)
+    after = client.get(url).json()
+    assert after["missing_fields"] == after["summary"]["human_summary"]["missing_fields"] == ["candidate.skills"]
+    with factory() as db:
+        row = db.get(ImportTask, task["id"])
+        assert row.preview_json["quality"]["missing_fields"] == row.summary_json["missing_fields"] == after["missing_fields"]
+
+
 def test_missing_skills_follow_current_preview_and_resume_only(env):
     client, headers, _ = env
     url, task = preview(env)

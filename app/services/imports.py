@@ -310,7 +310,11 @@ def confirm_import_task(
     if task.preview_json.get("parser_version") != PARSER_VERSION:
         raise ValueError("解析规则已更新，请重新解析并核对，已保存的人工补充将保留")
 
-    structured = with_current_missing_fields(deepcopy(task.preview_json))
+    # 旧预览可能漏记缺失技能。确认时任务和档案共用核对结果，原始解析记录不变。
+    task.preview_json = with_current_missing_fields(task.preview_json)
+    if not task.preview_json.get("human_summary"):
+        task.preview_json["human_summary"] = build_human_summary(task.preview_json)
+    structured = deepcopy(task.preview_json)
     structured["confirmed"] = True
     candidate_data = structured.get("candidate") or {}
     validate_identity(candidate_data)
@@ -429,7 +433,8 @@ def confirm_import_task(
         receipt = f"已复用候选人档案，新建投递 #{application.id}。"
     else:
         receipt = f"已新建候选人档案和投递 #{application.id}。"
-    task.summary_json = {**metadata, "evaluation_requested": start_evaluation, "import_receipt": receipt}
+    task.summary_json = {**metadata, "evaluation_requested": start_evaluation, "import_receipt": receipt,
+                         "missing_fields": structured["quality"]["missing_fields"], "human_summary": structured["human_summary"]}
     write_audit_log(
         session,
         actor="本地管理员",
@@ -537,7 +542,8 @@ def serialize_import_task(
     duplicate: dict | None = None,
 ) -> dict[str, Any]:
     preview = task.preview_json
-    if task.status == ImportTaskStatus.NEEDS_REVIEW:
+    show_missing = task.status in (ImportTaskStatus.NEEDS_REVIEW, ImportTaskStatus.CONFIRMED)
+    if show_missing:
         preview = with_current_missing_fields(preview)
     candidate = (preview or {}).get("candidate", {})
     # 仅刷新展示。保留上次核对的快照，过时的表单仍须重新确认。
@@ -576,7 +582,7 @@ def serialize_import_task(
     }
     if include_detail:
         summary = task.summary_json
-        if task.status == ImportTaskStatus.NEEDS_REVIEW and preview:
+        if show_missing and preview:
             summary = {**(summary or {}), "missing_fields": row["missing_fields"], "human_summary": preview.get("human_summary")}
         if task.status == ImportTaskStatus.NEEDS_REVIEW and not row["duplicate_changed"]:
             row["prior_chat"] = _prior_chat(object_session(task), duplicate)

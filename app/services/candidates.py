@@ -52,7 +52,9 @@ def matching_candidates(session, keys):
     return matches
 
 
-WEAK_MATCH_WARNING = "存在同名或同手机号的其他记录，请 HR 核对身份；未自动合并"
+# 保留旧档和审计记录中的固定提示。界面文案可单独调整。
+_LEGACY_WEAK_WARNING = "存在同名或同手机号的其他记录，请 HR 核对身份；未自动合并"
+WEAK_MATCH_WARNING = _LEGACY_WEAK_WARNING
 
 
 def weak_matches(session: Session, keys: set[tuple[str, str]], *, exclude_id: int | None = None) -> set[tuple[str, str]]:
@@ -71,20 +73,31 @@ def weak_matches(session: Session, keys: set[tuple[str, str]], *, exclude_id: in
     return {(name, number) for name, number in keys if name in found_names or number in found_phones}
 
 
-def _has_match_warning(structured: dict | None) -> bool:
-    quality = structured.get("quality") if isinstance(structured, dict) else None
-    return WEAK_MATCH_WARNING in ((quality or {}).get("warnings") or [])
+def _can_recheck_match(candidate: Candidate) -> bool:
+    # 身份补齐、弱匹配出现或消失都可重算，其他原因的人工核对不能自动解除。
+    if candidate.dedup_status == DedupStatus.CONFIRMED or not (candidate.normalized_name and candidate.normalized_phone):
+        return True
+    structured = candidate.structured_data
+    if not isinstance(structured, dict):
+        return False
+    if "dedup_reason" in structured:
+        return structured["dedup_reason"] == "weak"
+    return _LEGACY_WEAK_WARNING in ((structured.get("quality") or {}).get("warnings") or [])
 
 
-def _set_match_warning(structured: dict, weak: bool) -> None:
+def _set_match_warning(structured: dict, weak: bool, *, warning: str = _LEGACY_WEAK_WARNING) -> None:
+    if weak:
+        structured["dedup_reason"] = "weak"
+    elif structured.get("dedup_reason") == "weak":
+        del structured["dedup_reason"]
     for section in ("quality", "human_summary"):
         if section == "human_summary" and not structured.get(section):
             continue
         data = structured.get(section) or {}
         original = data.get("warnings") or []
-        warnings = [item for item in original if item != WEAK_MATCH_WARNING]
+        warnings = [item for item in original if item != _LEGACY_WEAK_WARNING]
         if weak:
-            warnings.append(WEAK_MATCH_WARNING)
+            warnings.append(warning)
         if warnings != original:
             structured[section] = {**data, "warnings": warnings}
 
@@ -372,14 +385,15 @@ def current_candidate_profile(candidate: Candidate, resume: dict | None) -> tupl
             _apply_legacy_supplement(structured)
         structured = _profile_missing_fields(candidate, structured)
     status = candidate.dedup_status
-    # 被纠正或清除的可能是另一份档案。只复核本规则产生的标记，保留旧库的其他人工核对项。
-    if status == DedupStatus.NEEDS_REVIEW and _has_match_warning(candidate.structured_data):
-        key = candidate.normalized_name, normalize_phone(candidate.normalized_phone)
-        session = object_session(candidate)
-        if session and all(key) and not weak_matches(session, {key}, exclude_id=candidate.id):
-            status = DedupStatus.CONFIRMED
+    # 另一份档案也可能新增或解除冲突。只在当前详情副本上复核，不改写其他投递。
+    key = candidate.normalized_name, normalize_phone(candidate.normalized_phone)
+    session = object_session(candidate)
+    if session and all(key) and _can_recheck_match(candidate):
+        weak = bool(weak_matches(session, {key}, exclude_id=candidate.id))
+        status = DedupStatus.NEEDS_REVIEW if weak else DedupStatus.CONFIRMED
+        if isinstance(structured, dict) and structured:
             structured = dict(structured)
-            _set_match_warning(structured, False)
+            _set_match_warning(structured, weak, warning=WEAK_MATCH_WARNING)
     return structured, status
 
 
@@ -536,7 +550,6 @@ def application_resume(application: Application | None) -> dict | None:
     resume["candidate"].update(name=candidate.name, phone=candidate.phone, email=candidate.email, note=note)
     resume["revision"] = profile.get("revision", 0)
     resume = with_current_missing_fields(resume)
-    _set_match_warning(resume, _has_match_warning(profile))
     resume["human_summary"] = build_human_summary(resume)
     return resume
 
@@ -814,11 +827,12 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
     structured["human_summary"]["note"] = facts.get("note", "")
     structured["revision"] = revision + 1
     structured["manual_fields"] = sorted(set(structured.get("manual_fields", [])) | changed)
+    recheck = _can_recheck_match(candidate)
     for key, value in identity.items():
         setattr(candidate, key, value)
     candidate.normalized_name = normalize_name(candidate.name)
     candidate.normalized_phone = normalize_phone(candidate.phone)
-    if changed & {"name", "phone"} or _has_match_warning(structured):
+    if recheck and (changed & {"name", "phone"} or candidate.dedup_status == DedupStatus.NEEDS_REVIEW):
         key = candidate.normalized_name, candidate.normalized_phone
         weak = bool(weak_matches(session, {key}, exclude_id=candidate.id))
         candidate.dedup_status = DedupStatus.NEEDS_REVIEW if weak else DedupStatus.CONFIRMED

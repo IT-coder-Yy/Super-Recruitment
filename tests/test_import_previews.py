@@ -45,11 +45,11 @@ def test_invalid_email_cannot_pass_supplement_confirm_or_profile(env, suffix):
     assert client.get(candidate).json()["email"] == valid
 
 
-@pytest.mark.parametrize("identity, correction", [
-    ({"phone": "13900000124"}, {"name": "郑安"}),
-    ({"name": "郑安"}, {"phone": "13900000124"}),
+@pytest.mark.parametrize("identity, correction, repeat", [
+    ({"phone": "13900000124"}, {"name": "郑安"}, {"name": "郑理"}),
+    ({"name": "郑安"}, {"phone": "13900000124"}, {"phone": "13900000123"}),
 ])
-def test_weak_match_is_visible_and_rechecked_on_correction(env, identity, correction):
+def test_weak_match_is_visible_and_rechecked_on_correction(env, identity, correction, repeat, monkeypatch):
     client, headers, _ = env
     first, _ = preview(env)
     original = post(client, headers, first + "/confirm", version=1)
@@ -69,13 +69,29 @@ def test_weak_match_is_visible_and_rechecked_on_correction(env, identity, correc
         warnings = corrected["structured_data"][key]["warnings"]
         assert warnings and "核对身份" not in str(warnings)
     assert "待确认重复信息" not in client.get(second["candidate_url"]).text
-    post(client, headers, path + "/profile", version=2, name="郑理")
-    assert client.get(path).json()["dedup_status"] == "needs_review"
-    assert "核对身份" in client.get(second["candidate_url"]).text
-    # 更正另一份重名档案时，未编辑的档案也不能继续显示失效的核对提示。
-    post(client, headers, f"/api/candidates/{original['candidate_id']}/profile", version=1, name="郑宁")
+    monkeypatch.setattr("app.services.candidates.WEAK_MATCH_WARNING", "请核对身份（旧提示）")
+    post(client, headers, path + "/profile", version=2, **repeat)
+    for person in (original, second):
+        data = client.get(f"/api/candidates/{person['candidate_id']}").json()
+        assert data["dedup_status"] == "needs_review" and data["structured_data"]["dedup_reason"] == "weak"
+        assert "请核对身份（旧提示）" in client.get(person["candidate_url"]).text
+    # 更正另一份档案后，即使提示文案已变化，也须清除旧的核对标记。
+    monkeypatch.setattr("app.services.candidates.WEAK_MATCH_WARNING", "请核实当前身份")
+    post(client, headers, f"/api/candidates/{original['candidate_id']}/profile", version=1, **correction)
     assert client.get(path).json()["dedup_status"] == "confirmed"
     assert "核对身份" not in client.get(second["candidate_url"]).text
+
+
+def test_weak_match_does_not_replace_unparsed_resume(env):
+    client, headers, factory = env
+    first, _ = preview(env)
+    record = post(client, headers, first + "/confirm", version=1)
+    with factory.begin() as db:
+        db.get(Candidate, record["candidate_id"]).structured_data = {}
+    other, _ = preview(env, phone="13900000124")
+    post(client, headers, other + "/confirm", version=1)
+    parsed = post(client, headers, f"/api/applications/{record['application_id']}/parse")
+    assert parsed["structured"]["candidate"]["name"] == "郑理"
 
 
 def test_missing_skills_follow_current_preview_and_resume_only(env):

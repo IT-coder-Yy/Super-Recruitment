@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from app.ai.service import _weekly_days
 from app.models import Application
 from app.services.evaluations import matching_input
 from app.services.imports import build_rule_parse
@@ -23,6 +24,34 @@ from tests.test_demo_contracts import env, post
     ("Python，Java，Redis 都不熟悉，擅长 SQL", ["SQL"]),
     ("不会 Python，Java 已掌握", ["Java"]),
     ("不会 Python，Java、Redis 都已掌握", ["Java", "Redis"]),
+    ("只会 SQL，不会 Python，Java、Redis 都没真正用过", ["SQL"]),
+    ("只会 SQL，不会 Python，Java、Redis 都不曾使用", ["SQL"]),
+    ("会 SQL，Python、Java 都谈不上熟悉", ["SQL"]),
+    ("会 SQL，Python, Java, Redis 没独立用过", ["SQL"]),
+    ("只会 SQL，不会 Python，Java、Redis 仅由组长使用", ["SQL"]),
+    ("只会 SQL，不会 Python，Java、Redis 都是团队成员使用", ["SQL"]),
+    ("SQL 由本人维护，Java，Redis 由同学负责", ["SQL"]),
+    ("我和其他成员都会用 SQL，但不会 Python", ["SQL"]),
+    ("我和其他同事使用 SQL，Java 是同组成员使用", ["SQL"]),
+    ("组长写 Python，我写 Java 和 Redis", ["Java", "Redis"]),
+    ("SQL 是我写的，Java 是同事写的", ["SQL"]),
+    ("SQL 是我用的，Java、Redis 从来都没用过", ["SQL"]),
+    ("我使用 SQL 并不熟悉 Java", ["SQL"]),
+    ("我会 SQL，Java、Redis 一窍不通", ["SQL"]),
+    ("组长使用 Java，本人与同事都用 SQL", ["SQL"]),
+    ("我和其他成员都不会 Python，队友会用 Java", []),
+    ("不会 Python，Java、Redis 都会写", ["Java", "Redis"]),
+    ("不会 Python, Java, Redis 都能写", ["Java", "Redis"]),
+    ("不会 Python，项目中使用 SQL 开发接口", ["SQL"]),
+    ("我在学习 Python 的同时使用 SQL", ["SQL"]),
+    ("我使用 SQL 并在学习 Java", ["SQL"]),
+    ("我使用 SQL 而非 Python、Java", ["SQL"]),
+    ("不会 Python，Java，Redis 我已掌握", ["Redis"]),
+    ("不会 Python，Java，Redis 我都已掌握", ["Java", "Redis"]),
+    ("SQL，其他成员都在使用 Java", ["SQL"]),
+    ("组长使用 Java，负责 Redis 维护，本人负责 SQL", ["SQL"]),
+    ("我作为组长使用 SQL，而同事负责 Java", ["SQL"]),
+    ("以下技术没真正用过：\n- Java\n- Python\n本人熟悉 SQL", ["SQL"]),
     ("Java、Redis 都不太熟悉", []),
     ("Java、Redis 并非我擅长的技能，工作中只用 SQL", ["SQL"]),
     ("熟悉 SQL，Java，Redis 都不是特别熟悉", ["SQL"]),
@@ -65,6 +94,7 @@ def test_negation_covers_the_list_but_not_a_new_statement(text, expected):
 
 
 @pytest.mark.parametrize("skills,expected", [
+    ("只会 SQL，不会 Python，Java、Redis 都没真正用过", ["SQL"]),
     ("只会 SQL，Python、Java、Redis 都不会", ["SQL"]),
     ("Java、Redis 都不太熟悉", ["SQL"]),
     ("不会 Python，Java、Redis 都会用", ["Java", "SQL", "Redis"]),
@@ -85,3 +115,14 @@ def test_confirmed_skills_match_preview_and_evaluation_input(env, skills, expect
         assert data["candidate"]["skills"] == expected
         assert json.loads(data["evidence_catalog"][f"facts:{data['revision']}:skills"]) == expected
         assert record.source.raw_resume == raw
+
+
+def test_learning_a_skill_does_not_erase_experience_or_attendance():
+    project = "项目：在学习 Python 期间，我独立实现 SQL 查询页面"
+    internship = "实习：在学习 Java 的同时负责维护订单模块"
+    schedule = "每周可实习4天并在学习 Redis"
+    candidate = build_rule_parse("\n".join([project, internship, schedule]))["candidate"]
+    assert candidate["skills"] == ["SQL"]
+    assert candidate["project_experience"][0]["evidence"] == project
+    assert candidate["internship_experience"][0]["evidence"] == internship
+    assert _weekly_days(schedule)[0] == 4

@@ -34,7 +34,7 @@ from app.services.workflow import create_application, get_or_create_job_version,
 
 
 SUPPORTED_EXTENSIONS = {"txt", "md", "pdf", "docx"}
-PARSER_VERSION = "local-rule-2.5"
+PARSER_VERSION = "local-rule-2.6"
 
 
 @dataclass(frozen=True)
@@ -903,42 +903,68 @@ def _contains_term(text: str, term: str) -> bool:
     return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?:\d+(?:\.\d+)*)?(?![A-Za-z0-9_])", text, re.IGNORECASE))
 
 
-_SKILL_VERB = r"(?:会用|学会|常用|使用|用过|熟悉|熟练|精通|擅长|掌握|了解|懂)"
+_SKILL_VERB = r"(?:会用|会写|能写|在用|学会|常用|使用|用过|熟悉|熟练|精通|擅长|掌握|了解|懂)"
 _NON_PERSONAL_OR_NEGATIVE = re.compile(
     rf"未|没有|[不没](?:[是算]?(?:[太很大够甚]|特别|非常|十分|怎么)|算)?(?:{_SKILL_VERB}|会|熟|学|用|接触|具备|涉及|能|可以)"
-    r"|无(?!障碍)|队友|他人|同事|其他成员|(?:非|不[是由])(?:我|本人)|计划|希望|打算|在学习(?=\s*[a-z])"
+    r"|无(?!障碍)|队友|他人|同事|其他成员|(?:非|不[是由])(?:我|本人)|计划|希望|打算"
     r"|\b(?:not|no|never|without|teammate)\b", re.IGNORECASE,
 )
+_OTHER_PERSON = (r"(?:队友|他人|别人|同事|同学|导师|组长|组员|主管|项目负责人|"
+                 r"(?:(?:团队|小组|同组|组)[里内中]?的?)?其他(?:成员|同事|同学|人)|(?:团队|小组|同组)成员)")
+_PERSONAL_SUBJECT = re.compile(
+    rf"(?:本人|我)(?:[和与及跟、]|担任|作为|是){_OTHER_PERSON}|{_OTHER_PERSON}[和与及跟、](?:本人|我)"
+)
+_OTHER_SUBJECT = re.compile(rf"{_OTHER_PERSON}|团队(?=使用|采用|负责)|由(?!本人|我|于)[\u4e00-\u9fff]{{1,8}}(?:使用|负责|维护|开发|实现)")
+_SKILL_DENIAL = re.compile(
+    rf"{_NON_PERSONAL_OR_NEGATIVE.pattern}|{_OTHER_SUBJECT.pattern}|一窍不通|^(?:非(?!常)|不是)"
+    rf"|没(?!问题|关系)|不(?!仅|只|但|止|少|同)[\u4e00-\u9fff]{{0,6}}?(?:{_SKILL_VERB}|曾|会|熟|学|用|写|接触|知道|具备|涉及|能|可以|负责)",
+    re.IGNORECASE,
+)
 _POSITIVE_SKILL = re.compile(
-    rf"(?:^|[:：])\s*(?:本人|我)?(?:[只仅]|已(?:经)?)?(?:{_SKILL_VERB}|会|用|负责|独立|具备|可以|能|有[^:：、]+经验)"
-    r"|(?:本人|我)(?:独立|负责)|[只仅](?:会|用|使用)"
-    rf"|[都均皆](?:能|可以|已经|已)?(?:{_SKILL_VERB}|有[^:：、]*经验)"
+    rf"(?:^|[:：])\s*(?:本人|我)?(?:[只仅]|已(?:经)?|经常|共同|一起)?(?:{_SKILL_VERB}|会|用|负责|独立|具备|可以|能|有[^:：、]+经验)"
+    r"|(?:本人|我)(?:的(?:任务|职责|工作)是)?(?:独立|负责|维护|实现|使用|用|写|开发)|[只仅](?:会|用|使用)"
+    r"|^(?:就|已(?:经)?)?在使用"
+    r"|(?:项目|实习|工作)[中里](?:使用|用|负责)"
+    rf"|[都均皆](?:能|可以|已经|已)?(?:{_SKILL_VERB}|用|有[^:：、]*经验)"
     rf"|(?:{_SKILL_VERB}|能用|可以用|[都均皆我也]会|(?<![\u4e00-\u9fff])会)了?$"
 )
-_SHARED_PREDICATE = re.compile(r"[都均皆]|全(?=[部不没未无会])|由(?:队友|同事|他人)")
+_SHARED_PREDICATE = re.compile(rf"[都均皆]|全(?=[部不没未无会])|由(?:本人|我|{_OTHER_PERSON})")
+
+
+def _negative_skill(text: str) -> re.Match[str] | None:
+    # 只排除正在学习的技术，不影响“在学习平台使用 Java”或同句的出勤和项目。
+    if learning := re.search(r"在学习\s*", text):
+        subject = text[learning.end():].casefold()
+        if any(subject.startswith(s.casefold()) for s in known_skills(subject)):
+            return learning
+    return _SKILL_DENIAL.search(text)
 
 
 def _skill_fragments(clause: str):
+    # 联合主语包括本人。“队友会 Java”与“我和队友都会 Java”应区别处理。
+    clause = _PERSONAL_SUBJECT.sub("本人", clause)
     pending = []
-    groups = re.split(r"[，,]", clause)
+    groups = re.split(r"[，,]|而(?!且)|并(?=正?在学习)|[而并]且(?=没|未|不)|[并也](?=[没未不][\u4e00-\u9fff]{0,6}\s*[a-zA-Z])"
+                      r"|(?:的?同时|期间|之[前后])(?=(?:就|已(?:经)?)?在?(?:我|本人|使用|负责|独立))", clause)
     for i, group in enumerate(groups):
         # “不会 Python、Java，Redis 都会用”中，后半句只有一个技能名，需向前找“都”的范围。
         following = groups[i + 1] if "、" in group and i + 1 < len(groups) else ""
         shared = _SHARED_PREDICATE.search(following)
         parts = [part.strip() for part in group.split("、")]
-        marks = [_NON_PERSONAL_OR_NEGATIVE.search(p) or _POSITIVE_SKILL.search(p) for p in parts]
+        marks = [_negative_skill(p) or _POSITIVE_SKILL.search(p) for p in parts]
         if (sum(map(bool, marks)) < 2 and not any(m and m.start() == 0 for m in marks[1:])
                 and not (shared and len(known_skills(following[:shared.start()])) == 1)):
             parts = [group.strip()]
         for index, part in enumerate(parts):
             # “Java，Redis 都会用”和“Java，Redis 都不太熟悉”都要等读到末尾才知道范围。
-            negative = _NON_PERSONAL_OR_NEGATIVE.search(part)
+            negative = _negative_skill(part)
             mark = negative or _POSITIVE_SKILL.search(part)
             if not mark:
                 pending.append(part)
                 continue
-            if (mark.group() == part or (index and mark.start()) or (negative and negative.end() == len(part))
-                    or _SHARED_PREDICATE.search(part)):
+            shared = negative or _SHARED_PREDICATE.search(part)
+            if pending and (mark.group() == part or (index and mark.start())
+                            or (shared and (mark.end() == len(part) or known_skills(part[:mark.start()])))):
                 part = "、".join([*pending, part])
             else:
                 yield from pending
@@ -951,6 +977,7 @@ def _positive_fragments(text: str, *, for_skills: bool = False) -> list[str]:
     result = []
     intent_section = False
     negative_list = False
+    exclude = _negative_skill if for_skills else _NON_PERSONAL_OR_NEGATIVE.search
     for line in text.splitlines():
         if for_skills:
             # 求职意向中的技术名不是技能自述，但此处的到岗天数仍可供意向校验使用。
@@ -970,14 +997,16 @@ def _positive_fragments(text: str, *, for_skills: bool = False) -> list[str]:
         # 逗号、顿号可连接同一个否定列表。转折、新句或明确的肯定陈述才结束否定。
         for index, clause in enumerate(re.split(r"[；;。!?！？]|但是?|然而|\bbut\b", line, flags=re.IGNORECASE)):
             denied = negative_list and index == 0
+            other_subject = False
             for fragment in _skill_fragments(clause) if for_skills else re.split(r"[，,]", clause):
                 fragment = fragment.strip()
                 if not fragment:
                     continue
-                if _NON_PERSONAL_OR_NEGATIVE.search(fragment):
+                if exclude(fragment):
                     denied = for_skills
+                    other_subject = for_skills and bool(_OTHER_SUBJECT.search(fragment))
                     continue
-                if denied and not _POSITIVE_SKILL.search(fragment):
+                if denied and (not _POSITIVE_SKILL.search(fragment) or (other_subject and not re.search("我|本人", fragment))):
                     continue
                 denied = False
                 result.append(fragment)

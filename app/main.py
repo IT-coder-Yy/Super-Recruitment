@@ -1060,7 +1060,8 @@ def _saved_exam_receipt(session: Session, application: Application, kind: str) -
 
 @app.get("/candidates/{candidate_id}")
 def candidate_detail(
-    candidate_id: int, request: Request, application_id: int | None = None, session: Session = Depends(get_db)
+    candidate_id: int, request: Request, application_id: int | None = None, import_task_id: int | None = None,
+    session: Session = Depends(get_db),
 ):
     candidate = session.get(Candidate, candidate_id)
     if candidate is None:
@@ -1069,6 +1070,10 @@ def candidate_detail(
     selected = next((a for a in candidate.applications if a.id == application_id), None)
     kind = request.query_params.get("exam_receipt")
     exam_receipt = _saved_exam_receipt(session, selected, kind) if selected and kind in exams.KINDS else None
+    import_receipt = None
+    if selected and import_task_id:
+        import_receipt = session.scalar(select(ImportTask.summary_json["import_receipt"].as_string()).filter_by(
+            id=import_task_id, confirmed_application_id=selected.id, status=ImportTaskStatus.CONFIRMED))
     selected = selected or next(iter(candidate.applications), None)
     profile = _candidate_profile(candidate, selected)
     if selected:
@@ -1100,6 +1105,7 @@ def candidate_detail(
         profile=profile,
         current=next((row for row in rows if row["id"] == selected.id), None) if selected else None,
         exam_receipt=exam_receipt,
+        import_receipt=import_receipt,
         rows=rows,
         audits=audits,
         evaluation_history=sorted([e for a in candidate.applications for e in a.evaluations], key=lambda e: e.id, reverse=True),
@@ -1843,7 +1849,7 @@ def confirm_import_task_api(
             notice += "AI 评估已完成，可查看评估记录。"
         return {
             "ok": True,
-            "message": "已确认入库。" + notice + (evaluation_error or ""),
+            "message": (summary.get("import_receipt") or "已确认入库。") + notice + (evaluation_error or ""),
             "candidate_id": application.candidate_id,
             "application_id": application.id,
             "evaluation_attempt": _attempt_summary(attempt),

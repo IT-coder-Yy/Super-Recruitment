@@ -7,6 +7,7 @@
 <div class="workflow-page detail-layout">
   <div class="stack">
     {% if exam_receipt %}<p class="notice" role="status">{{ exam_receipt }}</p>{% endif %}
+    {% if import_receipt %}<p class="notice" role="status">{{ import_receipt }}</p>{% endif %}
     {% if other_owner_notice %}<p class="notice notice-warning" role="status">{{ other_owner_notice }}可以继续投递。</p>{% endif %}
     {% if candidate.archived %}<p class="notice notice-warning" role="status">档案已归档，所有投递均已从工作台和默认列表隐藏。请在「数据管理」中取消归档后继续。</p>{% endif %}
     <section class="work-surface">

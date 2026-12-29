@@ -3,11 +3,12 @@ from __future__ import annotations
 import hashlib
 import re
 import uuid
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 from sqlalchemy.orm import Session, defer, object_session, selectinload
 
 from app.backup_paths import usable_path
@@ -28,7 +29,8 @@ from app.models import (
 from app.schemas import ApplicationCreate, CandidateCreate, CandidateSourceCreate, JobCreate
 from app.services.candidates import (RESUME_FIELDS, application_chat_input, build_resume_snapshot, ingest_candidate,
                                      matching_candidates, normalize_name, normalize_phone, other_owner_notices,
-                                     resume_snapshot, set_candidate_archived, validate_identity)
+                                     resume_snapshot, set_candidate_archived, validate_email, validate_identity, weak_matches,
+                                     with_current_missing_fields)
 from app.services.redaction import iter_contacts
 from copy import deepcopy
 from app.services.workflow import create_application, get_or_create_job_version, hash_jd_content, lock_record, write_audit_log
@@ -174,12 +176,6 @@ def _preview_changes(before: dict, after: dict) -> set[str]:
     return {name for name, key in _PREVIEW_FIELDS.items() if value(before, key) != value(after, key)}
 
 
-def _set_manual_fields(preview: dict, fields: set[str]) -> None:
-    preview["manual_fields"] = sorted(fields)
-    quality = preview.setdefault("quality", {})
-    quality["missing_fields"] = [f"candidate.{key}" for key in ("name", "phone", "email") if not preview["candidate"].get(key)]
-
-
 def parse_import_task(session: Session, task_id: int) -> ImportTask:
     task = lock_record(session, ImportTask, task_id)
     if task.status == ImportTaskStatus.CONFIRMED:
@@ -273,12 +269,13 @@ def parse_import_task(session: Session, task_id: int) -> ImportTask:
         for field in manual:
             key = _PREVIEW_FIELDS[field]
             structured["candidate"][key] = previous["candidate"][key]
-        _set_manual_fields(structured, manual)
+        structured["manual_fields"] = sorted(manual)
+        structured = with_current_missing_fields(structured)
     structured["revision"] = int(previous.get("revision", 0)) + 1
     structured["human_summary"] = build_human_summary(structured, raw_text=raw_text)
 
     task.preview_json = structured
-    task.duplicate_json = _duplicate_preview(session, task, structured["candidate"])
+    task.duplicate_json = _duplicate_preview(session, task)
     task.summary_json = {
         **metadata,
         "human_summary": structured.get("human_summary", {}),
@@ -313,16 +310,16 @@ def confirm_import_task(
     if task.preview_json.get("parser_version") != PARSER_VERSION:
         raise ValueError("解析规则已更新，请重新解析并核对，已保存的人工补充将保留")
 
-    structured = dict(task.preview_json)
+    structured = with_current_missing_fields(deepcopy(task.preview_json))
     structured["confirmed"] = True
     candidate_data = structured.get("candidate") or {}
     validate_identity(candidate_data)
     previous = task.duplicate_json or {}
-    current = _duplicate_preview(session, task, candidate_data)
+    current = _duplicate_preview(session, task)
     if current["status"] == "ambiguous":
         raise ValueError(current["label"])
     if _match_changed(previous, current):
-        raise ValueError("查重结果已变化，请重新解析并核对候选人、归档状态和邮箱。已保存的人工补充会保留")
+        raise ValueError("查重结果已变化，请重新解析并核对候选人、同岗投递阶段、归档状态和邮箱。已保存的人工补充会保留")
     if previous.get("chat_hash") != current.get("chat_hash"):
         raise ValueError("同岗沟通记录已变化，请重新解析并核对后确认")
     if current.get("archived") and not restore_archived:
@@ -426,7 +423,13 @@ def confirm_import_task(
         task.duplicate_json = {**current, "archived": False, "label": "已按确认恢复原档案并保留历史投递"}
     task.status = ImportTaskStatus.CONFIRMED
     task.confirmed_application_id = application.id
-    task.summary_json = {**metadata, "evaluation_requested": start_evaluation}
+    if not application_created:
+        receipt = f"已向原投递 #{application.id} 追加简历，保留原办理记录。"
+    elif not candidate_created:
+        receipt = f"已复用候选人档案，新建投递 #{application.id}。"
+    else:
+        receipt = f"已新建候选人档案和投递 #{application.id}。"
+    task.summary_json = {**metadata, "evaluation_requested": start_evaluation, "import_receipt": receipt}
     write_audit_log(
         session,
         actor="本地管理员",
@@ -454,6 +457,8 @@ def supplement_import_task(session: Session, task_id: int, changes: dict[str, An
     for key in ("name", "phone", "email"):
         if key in changes:
             updated["candidate"][key] = str(changes[key]).strip()
+    if updated["candidate"].get("email"):
+        validate_email(updated["candidate"]["email"])
     if "skills" in changes:
         updated["candidate"]["skills"] = [v.strip() for v in re.split(r"[\n,，;；]", changes["skills"]) if v.strip()]
     if "experience" in changes:
@@ -463,11 +468,12 @@ def supplement_import_task(session: Session, task_id: int, changes: dict[str, An
     edited = _preview_changes(before, updated)
     if "experience" in changes and "experience" not in edited:
         updated["candidate"]["project_experience"] = before["candidate"].get("project_experience", [])
-    _set_manual_fields(updated, set(updated.get("manual_fields", [])) | edited)
+    updated["manual_fields"] = sorted(set(updated.get("manual_fields", [])) | edited)
+    updated = with_current_missing_fields(updated)
     missing = updated["quality"]["missing_fields"]
     updated["human_summary"] = build_human_summary(updated)
     task.preview_json = updated
-    task.duplicate_json = _duplicate_preview(session, task, updated["candidate"])
+    task.duplicate_json = _duplicate_preview(session, task)
     task.summary_json = {**(task.summary_json or {}), "missing_fields": missing, "human_summary": updated["human_summary"]}
     write_audit_log(session, actor="HR", action="import_task.supplemented", entity_type="import_task", entity_id=task.id,
                     before_data=before, after_data=updated)
@@ -505,13 +511,16 @@ def import_task_rows(session: Session, *, limit: int = 50, offset: int = 0, reje
 def current_import_previews(session, tasks, *, include_detail=True):
     # 清除档案时会同时清除查重快照，此时保留“待查重”，查看页面不重新关联。
     pending = [task for task in tasks if task.status == ImportTaskStatus.NEEDS_REVIEW and task.duplicate_json]
-    current = _duplicate_previews(session, [(task.preview_json or {}).get("candidate", {}) for task in pending])
+    current = _duplicate_previews(session, pending)
     matches = {task.id: result for task, result in zip(pending, current)}
     return [serialize_import_task(task, include_detail=include_detail, duplicate=matches.get(task.id)) for task in tasks]
 
 
 def _match_changed(previous, current):
     return (current.get("candidate_id") != previous.get("candidate_id")
+            or current.get("application_id") != previous.get("application_id")
+            or current.get("application_status") != previous.get("application_status")
+            or (previous.get("status") == "weak") != (current.get("status") == "weak")
             or current.get("archived", False) != previous.get("archived", False)
             or (previous.get("status") == "ambiguous") != (current.get("status") == "ambiguous")
             or current.get("email_conflict", False) != previous.get("email_conflict", False))
@@ -523,10 +532,13 @@ def serialize_import_task(
     include_detail: bool = True,
     duplicate: dict | None = None,
 ) -> dict[str, Any]:
-    candidate = (task.preview_json or {}).get("candidate", {})
+    preview = task.preview_json
+    if task.status == ImportTaskStatus.NEEDS_REVIEW:
+        preview = with_current_missing_fields(preview)
+    candidate = (preview or {}).get("candidate", {})
     # 仅刷新展示。保留上次核对的快照，过时的表单仍须重新确认。
     duplicate = duplicate or task.duplicate_json or {"status": "unchecked", "label": "待查重"}
-    quality = (task.preview_json or {}).get("quality", {})
+    quality = (preview or {}).get("quality", {})
     row: dict[str, Any] = {
         "id": task.id,
         "status": task.status.value,
@@ -559,14 +571,17 @@ def serialize_import_task(
         "confirmed_application_id": task.confirmed_application_id,
     }
     if include_detail:
+        summary = task.summary_json
+        if task.status == ImportTaskStatus.NEEDS_REVIEW and preview:
+            summary = {**(summary or {}), "missing_fields": row["missing_fields"], "human_summary": preview.get("human_summary")}
         if task.status == ImportTaskStatus.NEEDS_REVIEW and not row["duplicate_changed"]:
-            row["prior_chat"] = _prior_chat(object_session(task), task, duplicate)
+            row["prior_chat"] = _prior_chat(object_session(task), duplicate)
             row["duplicate_changed"] = (task.duplicate_json or {}).get("chat_hash") != _chat_hash(row["prior_chat"])
         row.update(
             {
-                "preview": task.preview_json,
+                "preview": preview,
                 "resume_text": "\n".join(item.raw_text or "" for item in task.files),
-                "summary": task.summary_json,
+                "summary": summary,
                 "parse_runs": [
                     {
                         "parser_name": run.parser_name,
@@ -631,23 +646,12 @@ def build_rule_parse(
     projects = _experience_lines(raw_text, ("项目", "项目经历", "项目经验", "Project", "Projects"), limit=6)
     internships = _experience_lines(raw_text, ("实习", "实习经历", "Internship", "Internships"), limit=4)
     works = _experience_lines(raw_text, ("工作", "工作经历", "任职", "Work Experience"), limit=4)
-    missing = []
-    if not name:
-        missing.append("candidate.name")
-    if not phone:
-        missing.append("candidate.phone")
-    if not email:
-        missing.append("candidate.email")
-        if "@" in raw_text or "＠" in raw_text:
-            warnings.append("未识别完整邮箱，请核对原文并手动补充")
-    if not skills:
-        missing.append("candidate.skills")
-    if not job_title and not jd_text:
-        missing.append("job.title")
+    if not email and ("@" in raw_text or "＠" in raw_text):
+        warnings.append("未识别完整邮箱，请核对原文并手动补充")
 
     evidence_count = sum(bool(value) for value in (name, phone, email, skills, education, projects, internships, works))
     confidence = min(0.35 + evidence_count * 0.07, 0.88)
-    return {
+    return with_current_missing_fields({
         "schema_version": "1.0",
         "candidate": {
             "name": name,
@@ -680,10 +684,10 @@ def build_rule_parse(
         },
         "quality": {
             "confidence": round(confidence, 2),
-            "missing_fields": missing,
+            "missing_fields": [] if job_title or jd_text else ["job.title"],
             "warnings": warnings + ["本地规则仅提取明确标签与肯定技能；未识别或有歧义的经历保留在原文，入库前请人工确认"],
         },
-    }
+    })
 
 
 def build_human_summary(
@@ -756,13 +760,12 @@ def _record_parse_run(
     session.flush()
 
 
-def _prior_chat(session: Session, task: ImportTask, duplicate: dict) -> str:
+def _prior_chat(session: Session, duplicate: dict) -> str:
     from app.ai.service import eligibility_chat_text
 
-    if duplicate.get("candidate_id") and (job_id := _import_job_id(session, task.summary_json or {})):
-        application = session.scalar(select(Application).filter_by(
-            candidate_id=duplicate["candidate_id"], job_id=job_id).order_by(Application.id))
-        if application:
+    if application_id := duplicate.get("application_id"):
+        application = session.get(Application, application_id)
+        if application and application.candidate_id == duplicate["candidate_id"]:
             return eligibility_chat_text(application_chat_input(application))
     return ""
 
@@ -771,26 +774,54 @@ def _chat_hash(text: str) -> str | None:
     return hashlib.sha256(text.encode()).hexdigest() if text else None
 
 
-def _duplicate_preview(session: Session, task: ImportTask, fields: dict) -> dict[str, Any]:
-    duplicate = _duplicate_previews(session, [fields])[0]
+def _duplicate_preview(session: Session, task: ImportTask) -> dict[str, Any]:
+    duplicate = _duplicate_previews(session, [task])[0]
     # 查重快照只保存核对凭据，不把已有沟通原文复制到另一份导入任务。
-    if chat := _prior_chat(session, task, duplicate):
+    if chat := _prior_chat(session, duplicate):
         duplicate["chat_hash"] = _chat_hash(chat)
     return duplicate
 
 
-def _duplicate_previews(session, fields):
+def _duplicate_previews(session, tasks):
+    fields = [(task.preview_json or {}).get("candidate", {}) for task in tasks]
     contacts = [(normalize_name(row.get("name")), normalize_phone(row.get("phone"))) for row in fields]
     keys = {key for key in contacts if all(key)}
     matches = matching_candidates(session, keys) if keys else {}
+    weak = weak_matches(session, keys - matches.keys())
     notices = other_owner_notices(session, keys) if keys else {}
-    return [_match_label(row, matches.get(key, []), notices.get(key, "")) for row, key in zip(fields, contacts)]
+    results = [_match_label(row, matches.get(key, []), notices.get(key, ""), key in weak) for row, key in zip(fields, contacts)]
+    matched = [(task.summary_json or {}, item) for task, item in zip(tasks, results) if item.get("candidate_id")]
+    if matched:
+        _add_existing_applications(session, matched)
+    return results
 
 
-def _match_label(fields, matches, notice):
+def _add_existing_applications(session: Session, matched: list) -> None:
+    # 批量解析时岗位可能还未创建。按批次标识找回首份简历入库的岗位，不能仅凭岗位名合并。
+    batches = {meta["new_job_source_id"] for meta, _ in matched if not meta.get("job_id") and meta.get("new_job_source_id")}
+    batch_jobs = dict(session.execute(select(Job.source_job_id, Job.id).where(
+        Job.platform == "file", Job.source_job_id.in_(batches))).all()) if batches else {}
+    pending = defaultdict(list)
+    for meta, item in matched:
+        job_id = meta.get("job_id") or batch_jobs.get(meta.get("new_job_source_id"))
+        if job_id:
+            pending[item["candidate_id"], job_id].append(item)
+    if not pending:
+        return
+    # 和 create_application 一致，历史重复投递取编号最小的一条。
+    query = select(Application.candidate_id, Application.job_id, Application.id, Application.status).where(
+        tuple_(Application.candidate_id, Application.job_id).in_(list(pending))).order_by(Application.id)
+    for cid, jid, aid, status in session.execute(query):
+        for item in pending.pop((cid, jid), []):
+            item.update(application_id=aid, application_status=status.value)
+
+
+def _match_label(fields, matches, notice, weak):
     if len(matches) > 1:
         return {"status": "ambiguous", "label": "同名同手机对应多份历史档案，请先人工核对"}
     if not matches:
+        if weak:
+            return {"status": "weak", "label": notice + "存在同名或同手机号的其他记录，请核对身份。确认后单独建档，不会自动合并。"}
         if notice:
             return {"status": "other_owner", "label": notice + "可以继续投递"}
         return {"status": "none", "label": "未发现重复候选人"}

@@ -110,7 +110,11 @@ def test_replaying_an_import_skipped_during_another_evaluation_never_starts_it_l
     ("招聘要求、岗位描述", "补充 JD"),
     ("一、任职条件\n二、岗位描述", "补充 JD"),
     ("任职条件：无\n岗位描述：暂无", "补充 JD"),
+    ("岗位职责\n任职资格要求", "补充 JD"),
+    ("岗位要求：待定", "补充 JD"),
     ("每周实习 4 天", "补充 JD"),
+    ("每周4天；需实习3个月", "补充 JD"),
+    ("实习期不少于半年", "补充 JD"),
     ("熟悉 Python，每周实习 4 天", "出勤与技术要求请用分号或换行分开"),
     ("SQL；Python 每周实习 4 天", "出勤与技术要求请用分号或换行分开"),
     ("SQL；Go 每周实习 4 天", "出勤与技术要求请用分号或换行分开"),
@@ -118,6 +122,10 @@ def test_replaying_an_import_skipped_during_another_evaluation_never_starts_it_l
     ("SQL；每周出勤 4 天，Python", "出勤与技术要求请用分号或换行分开"),
     ("SQL；Kotlin，每周4天", "出勤与技术要求请用分号或换行分开"),
     ("SQL；每周4天写 Shell 脚本", "出勤与技术要求请用分号或换行分开"),
+    ("SQL；每周4天，能写项目启动脚本", "出勤与技术要求请用分号或换行分开"),
+    ("SQL；每周4天，项目上线前需完成自动化脚本", "出勤与技术要求请用分号或换行分开"),
+    ("SQL；每周4天，需使用办公软件", "出勤与技术要求请用分号或换行分开"),
+    ("SQL；需实习3个月，有脚本开发经验", "出勤与技术要求请用分号或换行分开"),
     ("SQL；每周4天，需求分析", "出勤与技术要求请用分号或换行分开"),
     ("Python；每周4天，能独立完成日志分析", "出勤与技术要求请用分号或换行分开"),
     ("Python；每周4天负责需求分析", "出勤与技术要求请用分号或换行分开"),
@@ -150,6 +158,14 @@ def test_invalid_jd_does_not_call_model_and_can_be_corrected(env, monkeypatch, j
     ("Python", "每周实习 4 天，可连续实习 3 个月，与 HR 协调 ASAP 到岗"),
     ("Kotlin", "每周4天，项目期内可到岗"),
     ("Shell", "项目启动前到岗，每周4天，9:00-18:00"),
+    ("SQL", "每周4天，上午或下午均可"),
+    ("SQL", "每周4天，上下午皆可，到岗日期面议"),
+    ("负责出勤系统开发", "每周4天，仅下午到岗"),
+    ("工作3年", "每周4天，要求稳定实习3个月以上"),
+    ("SQL", "每周4天，法定假日除外"),
+    ("SQL", "每周4天，寒暑假可全勤，需线下"),
+    ("SQL", "每周4天；需实习3个月"),
+    ("SQL", "任职资格要求：每周4天，项目期内可到岗"),
     ("Python", "每周4天，早九晚六"),
     ("Python", "每周4天，需线下办公"),
     ("Python", "每周4天，项目上线前需坐班，节假日除外"),
@@ -162,7 +178,19 @@ def test_attendance_can_contain_commas_after_a_separate_skill(env, skill, attend
     with factory() as db:
         scores = db.scalars(select(Evaluation)).one().scores
         assert scores[0]["jd_requirement"] == skill and scores[0]["weight"] == 1
-        assert scores[-1]["weight"] == 0
+        assert scores[-1]["jd_requirement"] == attendance
+        assert scores[-1]["weight"] == 0 and scores[-1]["criteria"] == []
+
+
+def test_split_work_and_past_experience_still_count(env):
+    client, headers, factory = env
+    requirements = ["能用办公软件", "能写项目启动脚本", "有3个月实习经历"]
+    path, fields = _preview(client, headers, "；".join([*requirements, "需实习3个月"]))
+    post(client, headers, path + "/confirm", **fields)
+    with factory() as db:
+        scores = db.scalars(select(Evaluation)).one().scores
+        assert [s["jd_requirement"] for s in scores if s["weight"]] == requirements
+        assert scores[-1]["jd_requirement"] == "需实习3个月"
 
 
 @pytest.mark.parametrize(("error", "hint"), [

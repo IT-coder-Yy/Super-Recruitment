@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.models import (
     Application, Candidate, FollowUpStatus, FollowUpTask, Interview, InterviewStatus, Job,
-    Offer, OfferStatus, OnboardingStatus, OnboardingTask,
+    Notification, NotificationStatus, Offer, OfferStatus, OnboardingStatus, OnboardingTask,
 )
 from app.services.offers import offer_expired
 from app.services.onboarding import issued_link, reporting_day
@@ -42,20 +42,30 @@ OFFER_LABELS = {
 
 def offer_release_states(session: Session, offers, *, now: datetime | None = None) -> tuple[dict[int, str], set[int]]:
     """批量核对当前答复链接。旧档案的收件人可能已变更，发信失败也可能留下令牌。"""
-    active = {item.id: item.status for item in offers if item and item.status in {OfferStatus.APPROVED, OfferStatus.SENT}
-              and not offer_expired(item, now=now)}
+    active = [item.id for item in offers if item and item.status in {OfferStatus.APPROVED, OfferStatus.SENT}
+              and not offer_expired(item, now=now)]
     if not active:
         return {}, set()
-    issued = select(Offer.id).join(Offer.application).join(Application.candidate).where(
-        Offer.id.in_(active), Offer.candidate_token != "", Offer.candidate_name == Candidate.name,
-        Offer.candidate_email.is_not_distinct_from(Candidate.email), (Offer.status == OfferStatus.SENT) | issued_link())
-    reply_ids = set(session.scalars(issued))
-    labels = {}
-    for key, status in active.items():
-        if status == OfferStatus.SENT:
-            labels[key] = OFFER_LABELS["sent"] if key in reply_ids else "邮件已发送，链接失效"
+    issued = ((Offer.candidate_token != "") & (Offer.candidate_name == Candidate.name)
+              & Offer.candidate_email.is_not_distinct_from(Candidate.email)
+              & ((Offer.status == OfferStatus.SENT) | issued_link()))
+    latest_mail = select(Notification.status).where(
+        Notification.channel == "email", Notification.target_type == "offer", Notification.target_id == Offer.id,
+        Notification.template == "offer_email_v" + Offer.terms["revision"].as_string(),
+        Notification.recipient == Offer.candidate_email, Notification.status != NotificationStatus.MOCKED,
+    ).order_by(Notification.id.desc()).limit(1).scalar_subquery()
+    rows = select(Offer.id, Offer.status, issued, latest_mail).join(Offer.application).join(
+        Application.candidate).where(Offer.id.in_(active))
+    labels, reply_ids = {}, set()
+    for key, status, can_reply, delivery in session.execute(rows):
+        if can_reply:
+            reply_ids.add(key)
+        if delivery == NotificationStatus.UNKNOWN:
+            labels[key] = "邮件待核实，链接有效" if can_reply else "邮件送达待核实"
+        elif status == OfferStatus.SENT:
+            labels[key] = OFFER_LABELS["sent"] if can_reply else "邮件已发送，链接失效"
         else:
-            labels[key] = "链接已签发，待答复" if key in reply_ids else OFFER_LABELS["approved"]
+            labels[key] = "链接已签发，待答复" if can_reply else OFFER_LABELS["approved"]
     return labels, reply_ids
 
 

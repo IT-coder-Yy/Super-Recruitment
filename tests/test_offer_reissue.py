@@ -95,6 +95,10 @@ def test_verified_old_email_counts_without_reopening_the_link(env, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(offers.smtplib.SMTP_SSL, "send_message", timeout)
         pending = post(client, headers, path + "/send", **delivery_fields(second))
+    assert "邮件送达待核实" in client.get("/").text
+    page = client.get(f"/offers?offer_id={second.id}")
+    assert page.context["release_labels"][second.id] == "邮件送达待核实"
+    assert second.id not in page.context["reply_ids"]
     assert client.get("/api/dashboard/summary").json()["offer_acceptance_rate"] == 100
     email = "new@example.test"
     post(client, headers, f"/api/candidates/{person.id}/profile", email=email, version=1)

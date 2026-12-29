@@ -30,7 +30,7 @@
 
     {% if profile.unassigned %}
     <div class="notice notice-warning"><span>
-      旧版人工修改未记录所属岗位，不会自动用于本岗新评估。请核对后，在“补充资料”中填写本岗适用的内容。
+      旧版人工修改未记录所属岗位，不会自动用于本岗新评估。请在“补充资料”中填写适用内容，或勾选保留本岗资料后保存。
       {% if 'skills' in profile.unassigned %}<br>旧档技能　{{ profile.unassigned.skills|join('、') or '已清空' }}{% endif %}
       {% if 'project_experience' in profile.unassigned %}<br>旧档经历　{{ profile.unassigned.project_experience|map(attribute='description')|join('；') or '已清空' }}{% endif %}
     </span></div>
@@ -60,6 +60,9 @@
           <div class="field"><label for="supplement-chat">聊天摘要</label><textarea class="textarea" id="supplement-chat" name="chat_summary" placeholder="补充初步沟通、到岗时间、意向城市等">{{ profile.chat_summary if profile.chat_summary != '暂无聊天记录，本地上传任务可后续补充。' else '' }}</textarea></div>
           <div class="field"><label for="supplement-note">备注</label><textarea class="textarea" id="supplement-note" name="note" placeholder="仅内部可见的补充备注">{{ profile.note if profile.note is defined else '' }}</textarea></div>
           <small class="muted">更正姓名或邮箱会撤销原待预约链接和 Offer 链接。请重新核对收件人，未答复的 Offer 需重新审批。</small>
+          {% if profile.unassigned %}
+          <label><input type="checkbox" name="keep_current_resume"> 已核对旧档，保留本岗技能和经历</label>
+          {% endif %}
           <div class="form-actions"><button class="button button-primary" type="submit">保存补充资料</button></div>
         </form>
       </div>

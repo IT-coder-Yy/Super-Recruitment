@@ -1112,6 +1112,7 @@ def supplement_candidate_api(
     skills: str | None = Form(None),
     experience: str | None = Form(None),
     experience_items: list[str] | None = Form(None),
+    keep_current_resume: bool = Form(False),
     chat_summary: str | None = Form(None),
     note: str | None = Form(None),
     version: int = Form(...),
@@ -1125,6 +1126,8 @@ def supplement_candidate_api(
         "name": name, "phone": phone, "email": email, "skills": skills,
         "experience": experience, "experience_items": experience_items, "chat_summary": chat_summary, "note": note,
     }.items() if value is not None}
+    if keep_current_resume:
+        changes["keep_current_resume"] = True
     try:
         changed = revise_candidate(session, candidate, changes, version=version, application_id=application_id)
         message = "资料已保存"

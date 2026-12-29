@@ -657,7 +657,7 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
     application = applications[0] if len(applications) == 1 else None
     if application_id is not None and application is None:
         raise ValueError("投递与候选人不匹配，请刷新后核对")
-    if len(applications) > 1 and {"skills", "experience", "experience_items"} & changes.keys():
+    if len(applications) > 1 and {"skills", "experience", "experience_items", "keep_current_resume"} & changes.keys():
         raise ValueError("请指定本次投递，避免修改其他岗位的简历")
     resume = resume_snapshot(application)
     if not resume and application and any(a != application and a.source_id and not (a.extra_data or {}).get("confirmed_resume")
@@ -683,12 +683,15 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
         updated["manual_fields"] = sorted(set(updated.get("manual_fields", [])) | edits)
         for key in edits:
             updated.get("unassigned_edits", {}).pop(RESUME_FIELDS[key], None)
-        application.extra_data = {**(application.extra_data or {}), "confirmed_resume": updated}
-        write_audit_log(session, actor="HR", action="application.resume_revised", entity_type="application",
-                        entity_id=application.id, before_data=resume, after_data=updated, details={"revision": revision + 1})
         edited = application
     else:
         changed |= edits
+    if resume and changes.get("keep_current_resume"):
+        updated.pop("unassigned_edits", None)
+    if resume and updated != resume:
+        application.extra_data = {**(application.extra_data or {}), "confirmed_resume": updated}
+        write_audit_log(session, actor="HR", action="application.resume_revised", entity_type="application",
+                        entity_id=application.id, before_data=resume, after_data=updated, details={"revision": revision + 1})
     if "chat_summary" in changes:
         if application is None:
             raise ValueError("沟通记录需要指定本次投递，避免混入其他岗位")

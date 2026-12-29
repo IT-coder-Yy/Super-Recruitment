@@ -318,6 +318,16 @@ def test_upgrade_recovers_only_edits_with_job_evidence(env, edits, paired):
             assert data["candidate"]["skills"] == expected
             assert (PROJECT in str(data)) == (record is second)
             assert ("SQL" in str(data)) == ("SQL" in expected)
+    if not paired:
+        save_form(env, second, note="仅修改备注")
+        assert 'name="keep_current_resume"' in client.get(results[1]["candidate_url"]).text
+        evaluation = post(client, headers, f"/api/applications/{second.id}/evaluate")
+        save_form(env, second, keep_current_resume="on")
+        assert "未记录所属岗位" not in client.get(results[1]["candidate_url"]).text
+        assert "未记录所属岗位" in client.get(results[0]["candidate_url"]).text
+        with factory() as db:
+            assert not db.get(Evaluation, evaluation["evaluation_id"]).is_stale
+            assert matching_input(db.get(Application, second.id))["candidate"]["skills"] == ["Spring Boot"]
     save_form(env, second, skills="Java；SQL")
     assert "未记录所属岗位" not in client.get(results[1]["candidate_url"]).text
     with factory() as db:

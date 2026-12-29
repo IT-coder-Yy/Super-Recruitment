@@ -17,7 +17,8 @@
 <section class="work-surface" id="onboarding-{{ a.id }}"><header class="surface-header"><h2><a href="/onboarding?recruitment_type={{ a.job.recruitment_type }}&amp;application_id={{ a.id }}">{{ a.candidate.name }}</a> · {{ a.job.title }} · {{ recruitment_types[a.job.recruitment_type] }} · {{ status_labels[a.status.value] }}</h2></header><div class="surface-body">
 <p>{{ a.candidate.phone }} · {{ a.candidate.email }} · 办理状态：{{ {'preparing':'准备中','deferred':'延期','needs_supplement':'需补充材料','withdrawn':'放弃入职','joined':'已到岗'}.get(registration.get('state'),'待登记') }} · 实际到岗：{{ registration.get('actual_date','未确认') }}</p>
 {% if accepted %}<p>录用通知线下签署 · {{ '已签署' if registration.get('signed_offer_id') == accepted.id else '未登记' }} · <a href="/offers?offer_id={{ accepted.id }}&amp;recruitment_type={{ a.job.recruitment_type }}">查看 Offer</a></p>{% endif %}
-{% if a.status.value == 'onboarding' %}<form method="post" action="/api/applications/{{ a.id }}/onboarding" class="form-grid">
+{% if a.status.value == 'onboarding' %}<form method="post" action="/api/applications/{{ a.id }}/onboarding" class="form-grid"
+  data-unsaved-warning data-arrival-reference="{{ arrival_reference }}">
 <input type="hidden" name="version" value="{{ registration.get('revision',0) }}">
 {% set missing = registration.get('state') == 'needs_supplement' %}
 <label class="field">办理操作<select class="select" name="action">
@@ -27,12 +28,17 @@
   <option value="defer">延期入职</option><option value="withdraw">放弃入职</option>
   <option value="join" {% if missing %}disabled{% endif %}>独立确认实际到岗</option>
 </select>{% if missing %}<small>请先核实材料并选择「确认材料已补齐」，保存后再单独确认到岗。</small>{% endif %}</label>
-<label class="field">预计到岗日期<input class="input" type="date" name="expected_date" value="{{ registration.get('expected_date', accepted.report_time if accepted else '') }}"></label>
-<label class="field">报到地点<input class="input" name="location" value="{{ registration.get('location', accepted.report_location if accepted else '') }}"></label>
+<label class="field">预计到岗日期<input class="input" type="date" name="expected_date" value="{{ registration.get('expected_date', accepted.report_time if accepted else '') or '' }}"></label>
+<label class="field">报到地点<input class="input" name="location" value="{{ registration.get('location', accepted.report_location if accepted else '') or '' }}" required pattern=".*\S.*" title="请填写有效的报到地点"></label>
 <label class="field">实际到岗日期（到岗确认时填写）<input class="input" type="date" name="actual_date"></label>
 <label class="field">核实说明<textarea class="textarea" name="note">{{ registration.get('note','') }}</textarea></label>
+<label class="field" hidden>本次放弃入职的原因<textarea class="textarea" name="withdraw_reason" required disabled></textarea></label>
+<p class="notice notice-danger" data-withdraw-warning hidden>放弃后不能恢复办理。{% if open_titles %}将取消以下未完成事项：{{ open_titles|join('、') }}。{% endif %}相关跟进将关闭，已完成事项和原办理记录会保留。</p>
 <div class="form-actions"><button class="button button-primary" type="submit">保存办理记录</button></div>
-</form>{% else %}<p>{{ registration.get('note','') }}</p>{% endif %}
+</form>{% elif a.status.value == 'onboarding_withdrawn' %}
+{% if registration.get('withdraw_reason') and registration.get('note') %}<p>原核实说明：{{ registration.note }}</p>{% endif %}
+<p>放弃原因：{{ registration.get('withdraw_reason') or registration.get('note') or '未记录' }}</p>
+{% else %}<p>{{ registration.get('note','') }}</p>{% endif %}
 </div></section>{% endfor %}
 <section class="workflow-page work-surface workflow-table">
   <header class="surface-header"><div><h2 class="surface-title">入职事项 <span class="count-badge">{{ pager.total }}</span></h2><p class="card-subtitle">点击候选人姓名，查看这次投递的全部事项并办理入职。</p></div><a class="button button-sm" href="/offers?recruitment_type={{ recruitment_type }}">查看 Offer</a></header>

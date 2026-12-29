@@ -197,12 +197,56 @@
     });
   });
 
+  const registration = document.querySelector("form[data-arrival-reference]");
+  if (registration) {
+    const fields = registration.elements;
+    const button = registration.querySelector('[type="submit"]');
+    function updateAction() {
+      const withdrawing = fields.action.value === "withdraw";
+      for (const field of [fields.expected_date, fields.location, fields.actual_date, fields.note, fields.withdraw_reason]) {
+        field.disabled = field === fields.withdraw_reason ? !withdrawing : withdrawing;
+        field.parentElement.hidden = field.disabled;
+      }
+      registration.querySelector("[data-withdraw-warning]").hidden = !withdrawing;
+      button.classList.toggle("button-danger", withdrawing);
+      button.classList.toggle("button-primary", !withdrawing);
+      button.textContent = withdrawing ? "确认放弃入职" : "保存办理记录";
+    }
+    fields.action.addEventListener("change", updateAction);
+    updateAction();
+  }
+
+  function confirmRegistration(values) {
+    const action = values.get("action");
+    if (action === "withdraw") {
+      const reason = values.get("withdraw_reason").trim();
+      if (!reason) {
+        registration.elements.withdraw_reason.focus();
+        showToast("请填写放弃原因", "请单独填写本次放弃入职的原因。", "error");
+        return false;
+      }
+      const warning = registration.querySelector("[data-withdraw-warning]").textContent;
+      if (!window.confirm(`确认放弃入职？\n放弃原因：${reason}\n${warning}`)) return false;
+      values.set("withdraw_confirmed", "on");
+    } else if (action === "join") {
+      const day = values.get("actual_date");
+      const reference = registration.dataset.arrivalReference;
+      if (day && day < reference) {
+        if (!window.confirm(`实际到岗日 ${day} 早于投递或接受 Offer 的日期（${reference}）。请核实年份和日期，确定要补录这一天吗？`)) return false;
+        values.set("confirm_actual_date", day);
+      }
+    }
+    return true;
+  }
+
   const pendingEdits = new WeakMap();
   document.querySelectorAll("form[action^='/api/']").forEach((form) => {
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       const submitButton = form.querySelector('[type="submit"]');
       if (form.dataset.submitting === "true") return;
+      const values = new FormData(form);
+      if (form === registration && !confirmRegistration(values)) return;
       const submittedRevision = pendingEdits.get(form);
       form.dataset.submitting = "true";
       form.setAttribute("aria-busy", "true");
@@ -221,7 +265,7 @@
       try {
         const response = await fetch(form.getAttribute("action"), {
           method: form.getAttribute("method") || "POST",
-          body: new FormData(form),
+          body: values,
           headers: { Accept: "application/json", "X-CSRF-Token": csrfToken }
         });
         let data = {};

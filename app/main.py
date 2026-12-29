@@ -136,7 +136,7 @@ from app.services.offers import (
     submit_interview_feedback,
     confirm_onboarding_task,
 )
-from app.services.onboarding import has_hire_conflict, update_onboarding
+from app.services.onboarding import arrival_reference_day, has_hire_conflict, update_onboarding
 from app.services.scheduling import (
     BookingTokenError,
     create_booking_token,
@@ -1465,13 +1465,22 @@ def onboarding_page(request: Request, filters: Annotated[OnboardingListParams, Q
     _set_web_limit(request, filters)
     pager = _onboarding_page(session, _recruitment_type(request), filters)
     applications = {task.offer.application for task in pager["rows"]}
+    current = next(iter(applications)) if len(applications) == 1 else None
+    arrival_reference = None
+    open_titles = []
+    if current and current.status == ApplicationStatus.ONBOARDING:
+        arrival_reference = arrival_reference_day(current)
+        # 筛选或翻页不能遗漏将被取消的事项。
+        open_titles = session.scalars(select(OnboardingTask.title).where(
+            OnboardingTask.application_id == current.id, OnboardingTask.status == OnboardingStatus.OPEN
+        ).order_by(OnboardingTask.id)).all()
     return _render(
         request,
         session,
         "onboarding.html",
         "onboarding",
         tasks=pager["rows"], pager=pager,
-        applications=applications if len(applications) == 1 else [],
+        applications=[current] if current else [], open_titles=open_titles, arrival_reference=arrival_reference,
     )
 
 

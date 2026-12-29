@@ -16,7 +16,12 @@ EMAIL_PATTERN = re.compile(
     rf"(?<![^{_SEPARATORS}])(?:电子邮箱|邮箱|电子邮件)?([^{_SEPARATORS}@]+)[ \t]*@[ \t]*([\w-]+(?:\.[\w-]+)+)"
 )
 _EMAIL_END = re.compile(rf"\.?(?:$|[{_SEPARATORS}])")
-_RECIPIENT = re.compile(r"[\w%+-]+(?:\.[\w%+-]+)*@(?:[a-z0-9-]+\.)+[a-z]{2,}", re.I | re.ASCII)
+# 自动提取、手工保存和浏览器共用地址校验。脱敏仍使用上面的宽匹配。
+_MAIL_ATOM = r"[\w!#$%&'*+\-\/=?^`\{\|\}~]+"
+_DOMAIN_LABEL = r"[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?"
+CANDIDATE_EMAIL = re.compile(rf"(?=.{{1,254}}$){_MAIL_ATOM}(?:\.{_MAIL_ATOM})*@{_DOMAIN_LABEL}(?:\.{_DOMAIN_LABEL})+", re.ASCII)
+# 原文可能混入 Markdown 标记等，自动填入收件人时只识别常见写法。
+_RECIPIENT = re.compile(r"[\w.%+-]+@.+\.[a-z]{2,}", re.I | re.ASCII)
 PHONE_PATTERN = re.compile(
     r"(?<!\d)(?:(?:\+?86|0086)[-\s]*)?(1[3-9]\d)[-\s\u2010-\u2014]*(\d{4})[-\s\u2010-\u2014]*(\d{4})(?!\d)"
 )
@@ -27,13 +32,14 @@ ID_CARD_PATTERN = re.compile(
 LEGACY_ID_CARD_PATTERN = re.compile(r"(?<!\d)(\d{6})(\d{5})(\d{4})(?!\d)")
 
 
-def iter_contacts(text: str) -> Iterator[tuple[str, str]]:
+def iter_contacts(text: str) -> Iterator[tuple[str, str | None]]:
     source = text.translate(_CONTACT_CHARS)
     if "@" in source:
         for match in EMAIL_PATTERN.finditer(source):
             address = "@".join(match.groups())
-            if len(address) <= 254 and _EMAIL_END.match(source, match.end()) and _RECIPIENT.fullmatch(address):
-                yield "email", address
+            # 首个地址不可靠时留待人工补齐，不能顺延到项目联系人等其他人的邮箱。
+            valid = CANDIDATE_EMAIL.fullmatch(address) and _EMAIL_END.match(source, match.end()) and _RECIPIENT.fullmatch(address)
+            yield "email", address if valid else None
         # QQ 邮箱等可能用纯数字账号，不能当作额外的手机号。
         source = EMAIL_PATTERN.sub("@", source)
     for match in PHONE_PATTERN.finditer(source):

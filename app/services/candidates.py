@@ -14,6 +14,7 @@ from app.models import (Application, AuditLog, Candidate, CandidateSource, Dedup
                         sqlite_timestamp)
 from app.ownership import session_account
 from app.services.auth import current_actor
+from app.services.redaction import CANDIDATE_EMAIL
 from copy import deepcopy
 from app.schemas import CandidateCreate, CandidateSourceCreate
 
@@ -317,14 +318,11 @@ def _write_audit(
     session.flush()
 
 
-# 与浏览器的 email 输入框共用，保留加号别名等常用格式，地址中不能夹带分隔符。
-_MAIL_ATOM = r"[\w!#$%&'*+\-\/=?^`\{\|\}~]+"
-_DOMAIN_LABEL = r"[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?"
-CANDIDATE_EMAIL_PATTERN = rf"(?=.{{1,254}}$){_MAIL_ATOM}(?:\.{_MAIL_ATOM})*@{_DOMAIN_LABEL}(?:\.{_DOMAIN_LABEL})+"
+CANDIDATE_EMAIL_PATTERN = CANDIDATE_EMAIL.pattern
 
 
 def validate_email(email: str) -> None:
-    if not re.fullmatch(CANDIDATE_EMAIL_PATTERN, email, re.ASCII):
+    if not CANDIDATE_EMAIL.fullmatch(email):
         raise ValueError("邮箱格式不正确，请填写完整邮箱地址，末尾不要加标点")
 
 

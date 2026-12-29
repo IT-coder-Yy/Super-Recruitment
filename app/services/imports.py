@@ -861,7 +861,7 @@ def _clean(value: Any, *, limit: int) -> str | None:
     return text[:limit] if text else None
 
 
-def _resume_identity(text: str) -> tuple[dict[str, str], list[str]]:
+def _resume_identity(text: str) -> tuple[dict[str, str | None], list[str]]:
     labels = {"name": "姓名", "phone": "手机号", "email": "邮箱"}
     identity, conflicts = {}, set()
     for raw in text.splitlines():
@@ -886,7 +886,7 @@ def _resume_identity(text: str) -> tuple[dict[str, str], list[str]]:
                     and any(c.isalpha() for c in value)):
                 fields.append(("name", value))
         for key, value in fields:
-            if identity.setdefault(key, value) != value:
+            if identity.setdefault(key, value) != value and identity[key]:
                 conflicts.add(labels[key])
     if "name" not in identity and (name := _guess_name(text)):
         identity["name"] = name

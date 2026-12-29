@@ -143,7 +143,8 @@ def test_explicit_tools_do_not_imply_similarly_named_skills():
     assert set(person["skills"]) == {"SQLAlchemy", "REST API", "Pandas", "接口测试"}
 
 
-@pytest.mark.parametrize("address", ["joséluis@example.test", "anna@example.com.中国", "jose\u0301luis@example.test"])
+@pytest.mark.parametrize("address", ["joséluis@example.test", "anna@example.com.中国", "jose\u0301luis@example.test",
+                                     "user@-example.test", "user@example-.test", "user@" + "a" * 64 + ".test"])
 def test_unsupported_address_is_not_silently_shortened(address):
     raw = f"Email: {address}"
     parsed = build_rule_parse(raw)
@@ -151,6 +152,8 @@ def test_unsupported_address_is_not_silently_shortened(address):
     assert "candidate.email" in parsed["quality"]["missing_fields"]
     assert any("邮箱" in item and "核对" in item for item in parsed["quality"]["warnings"])
     assert address not in redact_data(raw)
+    mixed = raw + "\n项目维护人邮箱：maintainer@example.test"
+    assert build_rule_parse(mixed)["candidate"]["email"] is None and extract_contact_info(mixed)["email"] is None
 
 
 def test_contact_masking_preserves_fullwidth_evidence_and_masks_numeric_email_once():

@@ -358,12 +358,15 @@ def _confirmed_import(application: Application, source: CandidateSource) -> Impo
     return None
 
 
+RESUME_FIELDS = {"skills": "skills", "experience": "project_experience"}
+
+
 def _resume_edits(edit: AuditLog) -> dict:
     before = (edit.before_data or {}).get("candidate") or {}
     after = (edit.after_data or {}).get("candidate") or {}
     # 旧主档为空时，旧版会从所有原件重建数据，只取明确人工修改的字段。
     manual = (edit.after_data or {}).get("manual_fields") or []
-    return {k: after[k] for k, name in (("skills", "skills"), ("project_experience", "experience"))
+    return {k: after[k] for name, k in RESUME_FIELDS.items()
             if k in after and before.get(k) != after[k] and (before or name in manual)}
 
 
@@ -642,7 +645,7 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
         updated["confirmed"] = True
         updated["manual_fields"] = sorted(set(updated.get("manual_fields", [])) | edits)
         for key in edits:
-            updated.get("unassigned_edits", {}).pop("project_experience" if key == "experience" else key, None)
+            updated.get("unassigned_edits", {}).pop(RESUME_FIELDS[key], None)
         application.extra_data = {**(application.extra_data or {}), "confirmed_resume": updated}
         write_audit_log(session, actor="HR", action="application.resume_revised", entity_type="application",
                         entity_id=application.id, before_data=resume, after_data=updated, details={"revision": revision + 1})

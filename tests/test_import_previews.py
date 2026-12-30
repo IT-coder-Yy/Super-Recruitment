@@ -49,6 +49,7 @@ def test_invalid_email_cannot_pass_supplement_confirm_or_profile(env, suffix):
     ("local-rule-2.6", "alice|cv@example.test", "cv@example.test"),
     ("local-rule-2.7", "alice| cv@example.test", "cv@example.test"),
     ("local-rule-2.7", "无\n项目维护人邮箱：\nother@example.test", "other@example.test"),
+    ("local-rule-2.8", "无\n联系人（非本人）：maintainer@example.test", "maintainer@example.test"),
 ])
 def test_old_automatic_email_must_be_checked_before_confirmation(env, version, source, old_email):
     client, headers, factory = env
@@ -72,7 +73,7 @@ def test_old_automatic_email_must_be_checked_before_confirmation(env, version, s
         assert db.get(ImportTask, task["id"]).preview_json["candidate"]["skills"] == ["Excel"]
 
 
-@pytest.mark.parametrize("version", ["local-rule-2.6", "local-rule-2.7"])
+@pytest.mark.parametrize("version", ["local-rule-2.6", "local-rule-2.7", "local-rule-2.8"])
 def test_unchanged_automatic_email_does_not_require_reparsing(env, version):
     client, headers, factory = env
     url, task = preview(env)

@@ -37,7 +37,7 @@ from app.services.workflow import create_application, get_or_create_job_version,
 
 
 SUPPORTED_EXTENSIONS = {"txt", "md", "pdf", "docx"}
-PARSER_VERSION = "local-rule-2.8"
+PARSER_VERSION = "local-rule-2.9"
 _PREVIEW_FIELDS = {"name": "name", "phone": "phone", "email": "email", **RESUME_FIELDS}
 
 
@@ -292,7 +292,7 @@ def _preview_rule_warning(preview: dict, raw_text: str) -> str | None:
     version = preview.get("parser_version")
     if version == PARSER_VERSION:
         return None
-    if version not in ("local-rule-2.6", "local-rule-2.7"):
+    if version not in ("local-rule-2.6", "local-rule-2.7", "local-rule-2.8"):
         return "解析规则已更新，请重新解析并核对，已保存的人工补充将保留"
     # 2.6 起已记录实际手改字段，只复核与新规则结果不一致的自动邮箱。
     if ("email" not in (preview.get("manual_fields") or [])

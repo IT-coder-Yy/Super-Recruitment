@@ -18,7 +18,7 @@ EMAIL_PATTERN = re.compile(
 _EMAIL_END = re.compile(rf"\.?(?:$|[{_SEPARATORS}])")
 # 竖线也可能是账号的一部分，不能只取右侧。未组成完整地址的 @ 也占据原有顺序。
 _EMAIL_OR_AT = re.compile(rf"(?<![|｜]){EMAIL_PATTERN.pattern}|@")
-_OTHER_CONTACT = re.compile(r"联系人|维护人|负责人|推荐人|证明人|管理员|maintainer|emergency contact", re.I)
+_OTHER_CONTACT = re.compile(r"非本人|联系人|维护人|负责人|推荐人|证明人|管理员|maintainer|emergency contact", re.I)
 # 地址后的括号或同一行末尾的角色列不能包含另一个地址。
 _CONTACT_NOTE = re.compile(
     r">?(?:\s*[（(【\[][^@）)】\]\r\n]*[）)】\]]|[ \t\u3000|｜]+\w+(?: +\w+)*[ \t\u3000|｜]*\r?$)", re.M,
@@ -46,8 +46,11 @@ LEGACY_ID_CARD_PATTERN = re.compile(r"(?<!\d)(\d{6})(\d{5})(\d{4})(?!\d)")
 
 
 def _uncertain_recipient(prefix: str, note: re.Match | None) -> bool:
-    # 联系人标签和邮箱可能分属不同行。明确的本人资料栏目开始后重新判断。
-    prefix = re.split(r"本人|候选人|个人信息|基本信息|\bcandidate\b", prefix, flags=re.I)[-1]
+    # 只在行首的本人资料栏目重新判断，保留“联系人（非本人）”等跨行归属说明。
+    prefix = re.split(
+        r"^[^\w\r\n]*(?:本人|候选人|个人信息|基本信息|candidate)(?=\b|(?:电子)?邮|联系|姓名|信息|资料|手机|电话)",
+        prefix, flags=re.I | re.M,
+    )[-1]
     if _OTHER_CONTACT.search(prefix) or (note and _OTHER_CONTACT.search(note[0])):
         return True
     if re.search(r"(?:邮箱|邮件|e-?mail)\s*[:：|｜\t]\s*(?:暂?无|未填写|未提供|待补充|none|n/?a)(?:\s|$)", prefix, re.I):
@@ -69,6 +72,8 @@ def _uncertain_recipient(prefix: str, note: re.Match | None) -> bool:
 def iter_contacts(text: str) -> Iterator[tuple[str, str | None]]:
     source = text.translate(_CONTACT_CHARS)
     if "@" in source:
+        # 文档换行可能拆开否定词，先统一前后两种位置的归属说明。
+        source = re.sub(r"(?:非|不是)\s*(?:本人|候选人)", "非本人", source)
         start = 0
         for match in _EMAIL_OR_AT.finditer(source):
             # 首个地址不可靠时留待人工补齐，不能顺延到项目联系人等其他人的邮箱。

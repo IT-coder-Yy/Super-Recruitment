@@ -175,6 +175,12 @@ def test_unrecognized_first_address_blocks_later_recipients(first):
 
 @pytest.mark.parametrize("first,other,expected", [
     ("无", "项目维护人 邮箱：maintainer@example.test", None),
+    ("无", "项目维护人（非本人）邮箱：maintainer@example.test", None),
+    ("", "联系人（非本人）：maintainer@example.test", None),
+    ("", "非\n本人邮箱：maintainer@example.test", None),
+    ("", "maintainer@example.test（非本人）", None),
+    ("", "maintainer@example.test（不是\n候选人）", None),
+    ("", "项目维护人：小南\n本人未参与维护，邮箱：maintainer@example.test", None),
     ("无", "项目维护人：小南，邮箱：<maintainer@example.test>", None),
     ("无", "项目维护人邮箱：\t\n\tmaintainer@example.test", None),
     ("", "项目维护人：小南\n邮箱：maintainer@example.test", None),
@@ -195,9 +201,11 @@ def test_project_address_cannot_replace_the_applicant_email(first, other, expect
     assert any("邮箱" in item and "核对" in item for item in parsed["quality"]["warnings"])
 
 
-@pytest.mark.parametrize("prefix", ["| 姓名 | 林月 | 邮箱 | ", "姓名：林月\n手机：13900000123 | "])
+@pytest.mark.parametrize("prefix", [
+    "个人信息\n| 姓名 | 林月 | 邮箱 | ", "个人信息\n姓名：林月\n手机：13900000123 | ", "本人邮箱：",
+])
 def test_explicit_email_column_and_own_contact_are_kept(prefix):
-    raw = f"项目维护人：小南\n个人信息\n{prefix}owner+cv@example.test |"
+    raw = f"项目维护人：小南\n{prefix}owner+cv@example.test |"
     assert build_rule_parse(raw)["candidate"]["email"] == extract_contact_info(raw)["email"] == "owner+cv@example.test"
 
 

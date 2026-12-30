@@ -16,6 +16,9 @@ EMAIL_PATTERN = re.compile(
     rf"(?<![^{_SEPARATORS}])(?:电子邮箱|邮箱|电子邮件)?([^{_SEPARATORS}@]+)[ \t]*@[ \t]*([\w-]+(?:\.[\w-]+)+)"
 )
 _EMAIL_END = re.compile(rf"\.?(?:$|[{_SEPARATORS}])")
+# 竖线也可能是账号的一部分，不能只取右侧。未组成完整地址的 @ 也占据原有顺序。
+_EMAIL_OR_AT = re.compile(rf"(?<![|｜]){EMAIL_PATTERN.pattern}|@")
+_OTHER_CONTACT = re.compile(r"联系人|维护人|负责人|推荐人|证明人")
 # 自动提取、手工保存和浏览器共用地址校验。脱敏仍使用上面的宽匹配。
 _MAIL_ATOM = r"[\w!#$%&'*+\-\/=?^`\{\|\}~]+"
 _DOMAIN_LABEL = r"[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?"
@@ -35,9 +38,15 @@ LEGACY_ID_CARD_PATTERN = re.compile(r"(?<!\d)(\d{6})(\d{5})(\d{4})(?!\d)")
 def iter_contacts(text: str) -> Iterator[tuple[str, str | None]]:
     source = text.translate(_CONTACT_CHARS)
     if "@" in source:
-        for match in EMAIL_PATTERN.finditer(source):
-            address = "@".join(match.groups())
+        start = 0
+        for match in _EMAIL_OR_AT.finditer(source):
             # 首个地址不可靠时留待人工补齐，不能顺延到项目联系人等其他人的邮箱。
+            prefix = source[start:match.start()].rpartition("\n")[2]
+            start = match.end()
+            if not match[1] or _OTHER_CONTACT.search(prefix):
+                yield "email", None
+                continue
+            address = "@".join(match.groups())
             valid = CANDIDATE_EMAIL.fullmatch(address) and _EMAIL_END.match(source, match.end()) and _RECIPIENT.fullmatch(address)
             yield "email", address if valid else None
         # QQ 邮箱等可能用纯数字账号，不能当作额外的手机号。

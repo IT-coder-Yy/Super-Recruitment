@@ -144,6 +144,7 @@ def test_explicit_tools_do_not_imply_similarly_named_skills():
 
 
 @pytest.mark.parametrize("address", ["joséluis@example.test", "anna@example.com.中国", "jose\u0301luis@example.test",
+                                     "alice|cv@example.test", "alice｜cv@example.test",
                                      "user@-example.test", "user@example-.test", "user@" + "a" * 64 + ".test"])
 def test_unsupported_address_is_not_silently_shortened(address):
     raw = f"Email: {address}"
@@ -154,6 +155,28 @@ def test_unsupported_address_is_not_silently_shortened(address):
     assert address not in redact_data(raw)
     mixed = raw + "\n项目维护人邮箱：maintainer@example.test"
     assert build_rule_parse(mixed)["candidate"]["email"] is None and extract_contact_info(mixed)["email"] is None
+
+
+@pytest.mark.parametrize("first", ["bad@example", "bad@example..test", "bad@@example.test", "@example.test", "bad＠"])
+def test_unrecognized_first_address_blocks_later_recipients(first):
+    raw = f"邮箱：{first}，备用邮箱：other@example.test"
+    parsed = build_rule_parse(raw)
+    assert parsed["candidate"]["email"] is None and extract_contact_info(raw)["email"] is None
+    assert "candidate.email" in parsed["quality"]["missing_fields"]
+    assert any("邮箱" in item and "核对原文" in item for item in parsed["quality"]["warnings"])
+
+
+@pytest.mark.parametrize("first,other,expected", [
+    ("无", "项目维护人 邮箱：maintainer@example.test", None),
+    ("无", "项目维护人：小南，邮箱：<maintainer@example.test>", None),
+    ("bad@example..test", "项目维护人邮箱：maintainer@example.test", None),
+    ("owner+cv@example.test", "项目维护人邮箱：maintainer@example.test", "owner+cv@example.test"),
+])
+def test_project_address_cannot_replace_the_applicant_email(first, other, expected):
+    raw = f"邮箱：{first}\n{other}"
+    parsed = build_rule_parse(raw)
+    assert parsed["candidate"]["email"] == extract_contact_info(raw)["email"] == expected
+    assert any("邮箱" in item and "核对" in item for item in parsed["quality"]["warnings"])
 
 
 def test_contact_masking_preserves_fullwidth_evidence_and_masks_numeric_email_once():

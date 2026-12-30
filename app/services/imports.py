@@ -895,16 +895,24 @@ def _clean(value: Any, *, limit: int) -> str | None:
 def _resume_identity(text: str) -> tuple[dict[str, str | None], list[str]]:
     labels = {"name": "姓名", "phone": "手机号", "email": "邮箱"}
     identity, conflicts = {}, set()
+    fields, lines = [], []
     for raw in text.splitlines():
         # 每行独立取值，空姓名不能吞掉下一行；不要使用证明人、紧急联系人的资料。
         # 只去掉成对的 Markdown 加粗标记，不能把邮箱开头或内部的字符删掉。
         line = re.sub(r"(?<!\w)\*\*([^*]+)\*\*(?!\w)", r"\1", raw).strip(" •")
         reference = re.search(r"紧急联系人|推荐人|证明人|紧急电话|Emergency Contact", line, re.I)
         if reference:
-            if not line[:reference.start()].strip(" #•-") and (identity or not line[reference.end():].strip(":： \t")):
-                break
-            line = line[:reference.start()]
-        fields = list(iter_contacts(line))
+            before, after = line[:reference.start()], line[reference.end():]
+            if not before.strip(" #•-"):
+                if fields or not after.strip(":： \t") or any(iter_contacts("\n".join(lines))):
+                    break
+                if not re.search(r"[@＠]", after):
+                    lines.append(reference.group())
+                continue
+            # 保留邮箱后的“（推荐人）”等归属说明，排除另一人的联系方式。
+            if after.strip(" \t）)】]|｜"):
+                line = before
+        lines.append(line)
         line = line.strip(" #-")
         match = re.search(r"(?:^|[\s|｜,，;；])(?:(?:候选人)?姓\s*名|候选人|Name) *(?:[:：|｜\t]| )\s*", line, re.I)
         if match:
@@ -916,9 +924,11 @@ def _resume_identity(text: str) -> tuple[dict[str, str | None], list[str]]:
             if (value not in {"未填写", "未知", "待补充", "无", "简历", "姓名"} and re.fullmatch(r"[\w·.' -]{1,60}", value)
                     and any(c.isalpha() for c in value)):
                 fields.append(("name", value))
-        for key, value in fields:
-            if identity.setdefault(key, value) != value and identity[key]:
-                conflicts.add(labels[key])
+    # 姓名按行取值，邮箱归属需要保留跨行的联系人标签（含 DOCX 表格）。
+    fields.extend(iter_contacts("\n".join(lines)))
+    for key, value in fields:
+        if identity.setdefault(key, value) != value and identity[key]:
+            conflicts.add(labels[key])
     if "name" not in identity and (name := _guess_name(text)):
         identity["name"] = name
     warnings = [f"识别到多个{label}，已保留第一项，请核对" for label in sorted(conflicts)]

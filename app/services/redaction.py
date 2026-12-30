@@ -18,7 +18,11 @@ EMAIL_PATTERN = re.compile(
 _EMAIL_END = re.compile(rf"\.?(?:$|[{_SEPARATORS}])")
 # 竖线也可能是账号的一部分，不能只取右侧。未组成完整地址的 @ 也占据原有顺序。
 _EMAIL_OR_AT = re.compile(rf"(?<![|｜]){EMAIL_PATTERN.pattern}|@")
-_OTHER_CONTACT = re.compile(r"联系人|维护人|负责人|推荐人|证明人")
+_OTHER_CONTACT = re.compile(r"联系人|维护人|负责人|推荐人|证明人|管理员|maintainer|emergency contact", re.I)
+# 地址后的括号或同一行末尾的角色列不能包含另一个地址。
+_CONTACT_NOTE = re.compile(
+    r">?(?:\s*[（(【\[][^@）)】\]\r\n]*[）)】\]]|[ \t\u3000|｜]+\w+(?: +\w+)*[ \t\u3000|｜]*\r?$)", re.M,
+)
 # 自动提取、手工保存和浏览器共用地址校验。脱敏仍使用上面的宽匹配。
 _MAIL_CHARS = r"a-zA-Z0-9_!#$%&'*+\-\/=?^`\{\}~"
 _MAIL_ATOM = rf"[{_MAIL_CHARS}\|]+"
@@ -41,15 +45,25 @@ ID_CARD_PATTERN = re.compile(
 LEGACY_ID_CARD_PATTERN = re.compile(r"(?<!\d)(\d{6})(\d{5})(\d{4})(?!\d)")
 
 
+def _uncertain_recipient(prefix: str, note: re.Match | None) -> bool:
+    # 联系人标签和邮箱可能分属不同行。明确的本人资料栏目开始后重新判断。
+    prefix = re.split(r"本人|候选人|个人信息|基本信息|\bcandidate\b", prefix, flags=re.I)[-1]
+    if _OTHER_CONTACT.search(prefix) or (note and _OTHER_CONTACT.search(note[0])):
+        return True
+    if re.search(r"(?:邮箱|邮件|e-?mail)\s*[:：|｜\t]\s*(?:暂?无|未填写|未提供|待补充|none|n/?a)(?:\s|$)", prefix, re.I):
+        return True
+    return False
+
+
 def iter_contacts(text: str) -> Iterator[tuple[str, str | None]]:
     source = text.translate(_CONTACT_CHARS)
     if "@" in source:
         start = 0
         for match in _EMAIL_OR_AT.finditer(source):
             # 首个地址不可靠时留待人工补齐，不能顺延到项目联系人等其他人的邮箱。
-            prefix = source[start:match.start()].rpartition("\n")[2]
+            prefix = source[start:match.start()]
             start = match.end()
-            if not match[1] or _OTHER_CONTACT.search(prefix):
+            if not match[1] or _uncertain_recipient(prefix, _CONTACT_NOTE.match(source, start)):
                 yield "email", None
                 continue
             address = "@".join(match.groups())
@@ -57,8 +71,9 @@ def iter_contacts(text: str) -> Iterator[tuple[str, str | None]]:
             yield "email", address if valid else None
         # QQ 邮箱等可能用纯数字账号，不能当作额外的手机号。
         source = EMAIL_PATTERN.sub("@", source)
-    for match in PHONE_PATTERN.finditer(source):
-        yield "phone", "".join(match.groups())
+    for line in source.splitlines():
+        for match in PHONE_PATTERN.finditer(line):
+            yield "phone", "".join(match.groups())
 
 
 def extract_contact_info(text: str | None) -> dict[str, str | None]:

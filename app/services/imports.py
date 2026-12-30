@@ -338,7 +338,7 @@ def confirm_import_task(
         raise ValueError(current["label"])
     if _match_changed(previous, current):
         raise ValueError("查重结果已变化，请重新解析并核对候选人、同岗投递阶段、归档状态和邮箱。已保存的人工补充会保留")
-    if previous.get("chat_hash") != current.get("chat_hash"):
+    if _chat_changed(previous, current.get("chat_hash")):
         raise ValueError("同岗沟通记录已变化，请重新解析并核对后确认")
     if current.get("archived") and not restore_archived:
         raise ValueError("候选人已归档，请确认恢复档案后再入库，或取消本次导入")
@@ -494,7 +494,7 @@ def supplement_import_task(session: Session, task_id: int, changes: dict[str, An
     previous = task.duplicate_json or {}
     task.duplicate_json = _duplicate_preview(session, task)
     review_required = (_match_changed(previous, task.duplicate_json)
-                       or previous.get("chat_hash") != task.duplicate_json.get("chat_hash"))
+                       or _chat_changed(previous, task.duplicate_json.get("chat_hash")))
     task.summary_json = {**(task.summary_json or {}), "missing_fields": missing, "human_summary": updated["human_summary"]}
     write_audit_log(session, actor="HR", action="import_task.supplemented", entity_type="import_task", entity_id=task.id,
                     before_data=before, after_data=updated)
@@ -603,7 +603,7 @@ def serialize_import_task(
             summary = {**(summary or {}), "missing_fields": row["missing_fields"], "human_summary": preview.get("human_summary")}
         if task.status == ImportTaskStatus.NEEDS_REVIEW and not row["duplicate_changed"]:
             row["prior_chat"] = _prior_chat(object_session(task), duplicate)
-            row["duplicate_changed"] = (task.duplicate_json or {}).get("chat_hash") != _chat_hash(row["prior_chat"])
+            row["duplicate_changed"] = _chat_changed(task.duplicate_json, _chat_hash(row["prior_chat"]))
         row.update(
             {
                 "preview": preview,
@@ -799,6 +799,10 @@ def _prior_chat(session: Session, duplicate: dict) -> str:
 
 def _chat_hash(text: str) -> str | None:
     return hashlib.sha256(text.encode()).hexdigest() if text else None
+
+
+def _chat_changed(previous: dict, current_hash: str | None) -> bool:
+    return previous.get("chat_hash") != current_hash
 
 
 def _duplicate_preview(session: Session, task: ImportTask) -> dict[str, Any]:

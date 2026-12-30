@@ -37,7 +37,7 @@ from app.services.workflow import create_application, get_or_create_job_version,
 
 
 SUPPORTED_EXTENSIONS = {"txt", "md", "pdf", "docx"}
-PARSER_VERSION = "local-rule-2.6"
+PARSER_VERSION = "local-rule-2.7"
 _PREVIEW_FIELDS = {"name": "name", "phone": "phone", "email": "email", **RESUME_FIELDS}
 
 
@@ -288,6 +288,19 @@ def parse_import_task(session: Session, task_id: int) -> ImportTask:
     return task
 
 
+def _preview_rule_warning(preview: dict, raw_text: str) -> str | None:
+    version = preview.get("parser_version")
+    if version == PARSER_VERSION:
+        return None
+    if version != "local-rule-2.6":
+        return "解析规则已更新，请重新解析并核对，已保存的人工补充将保留"
+    # 2.6 已记录实际手改字段，只复核与新规则结果不一致的自动邮箱。
+    if ("email" not in (preview.get("manual_fields") or [])
+            and preview["candidate"].get("email") != _resume_identity(raw_text)[0].get("email")):
+        return "邮箱提取规则已更新，请核对原文并更正邮箱或重新解析，已保存的人工补充将保留"
+    return None
+
+
 def confirm_import_task(
     session: Session,
     task_id: int,
@@ -307,8 +320,9 @@ def confirm_import_task(
     if version is None or version != task.preview_json.get("revision"):
         raise ValueError("预览版本缺失或已更新，请刷新后确认")
 
-    if task.preview_json.get("parser_version") != PARSER_VERSION:
-        raise ValueError("解析规则已更新，请重新解析并核对，已保存的人工补充将保留")
+    raw_text = "\n\n".join(file.raw_text or "" for file in task.files).strip()
+    if warning := _preview_rule_warning(task.preview_json, raw_text):
+        raise ValueError(warning)
 
     # 旧预览可能漏记缺失技能。确认时任务和档案共用核对结果，原始解析记录不变。
     task.preview_json = with_current_missing_fields(task.preview_json)
@@ -337,7 +351,6 @@ def confirm_import_task(
         or "待补充岗位"
     )
     jd_raw = task.jd_text or _build_jd_text(job_title, job_data)
-    raw_text = "\n\n".join(file.raw_text or "" for file in task.files).strip()
 
     candidate, source, candidate_created = ingest_candidate(
         session,
@@ -582,6 +595,10 @@ def serialize_import_task(
     }
     if include_detail:
         summary = task.summary_json
+        resume_text = "\n".join(item.raw_text or "" for item in task.files)
+        if task.status == ImportTaskStatus.NEEDS_REVIEW and preview:
+            if warning := _preview_rule_warning(preview, resume_text):
+                row["warnings"] = [*row["warnings"], warning]
         if show_missing and preview:
             summary = {**(summary or {}), "missing_fields": row["missing_fields"], "human_summary": preview.get("human_summary")}
         if task.status == ImportTaskStatus.NEEDS_REVIEW and not row["duplicate_changed"]:
@@ -590,7 +607,7 @@ def serialize_import_task(
         row.update(
             {
                 "preview": preview,
-                "resume_text": "\n".join(item.raw_text or "" for item in task.files),
+                "resume_text": resume_text,
                 "summary": summary,
                 "parse_runs": [
                     {
@@ -657,7 +674,7 @@ def build_rule_parse(
     internships = _experience_lines(raw_text, ("实习", "实习经历", "Internship", "Internships"), limit=4)
     works = _experience_lines(raw_text, ("工作", "工作经历", "任职", "Work Experience"), limit=4)
     if not email and ("@" in raw_text or "＠" in raw_text):
-        warnings.append("未识别完整邮箱，请核对原文并手动补充")
+        warnings.append("未能自动确定候选人邮箱，请核对原文")
 
     evidence_count = sum(bool(value) for value in (name, phone, email, skills, education, projects, internships, works))
     confidence = min(0.35 + evidence_count * 0.07, 0.88)

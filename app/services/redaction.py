@@ -52,7 +52,18 @@ def _uncertain_recipient(prefix: str, note: re.Match | None) -> bool:
         return True
     if re.search(r"(?:邮箱|邮件|e-?mail)\s*[:：|｜\t]\s*(?:暂?无|未填写|未提供|待补充|none|n/?a)(?:\s|$)", prefix, re.I):
         return True
-    return False
+    # 分隔符需与前一列分开。即使账号恰好是 email 或手机号也不能只取右侧。
+    left = prefix.rstrip().rstrip('<（(【[“"').rstrip()
+    if not left.endswith(("|", "｜")):
+        return False
+    previous = left[:-1]
+    if re.search(r"[a-z0-9]$|(?:邮箱|邮件|e-?mail)\s*[:：]\s*[^|｜\s]+\s*$", previous, re.I):
+        return True
+    column = re.split(r"[|｜\r\n]", previous)[-1].strip()
+    return not (
+        re.fullmatch(r"(?:电子)?邮[箱件]|e-?mail|(?:姓\s*名|name)\s*[:：]\s*[\w·.'-]+(?: [a-z.'-]+)?", column, re.I)
+        or PHONE_PATTERN.fullmatch(re.sub(r"^(?:手机(?:号)?|电话|phone|tel)\s*[:：]\s*", "", column, flags=re.I))
+    )
 
 
 def iter_contacts(text: str) -> Iterator[tuple[str, str | None]]:
@@ -70,7 +81,7 @@ def iter_contacts(text: str) -> Iterator[tuple[str, str | None]]:
             valid = CANDIDATE_EMAIL.fullmatch(address) and _EMAIL_END.match(source, match.end()) and _RECIPIENT.fullmatch(address)
             yield "email", address if valid else None
         # QQ 邮箱等可能用纯数字账号，不能当作额外的手机号。
-        source = EMAIL_PATTERN.sub("@", source)
+        source = _MASK_EMAIL.sub(lambda m: "@" if "@" in m[0] else m[0], source)
     for line in source.splitlines():
         for match in PHONE_PATTERN.finditer(line):
             yield "phone", "".join(match.groups())

@@ -116,6 +116,7 @@ def test_refs_and_email_digits_are_not_personal_mobile_numbers():
     assert "candidate.phone" in parsed["quality"]["missing_fields"]
     assert parsed["candidate"]["email"] == "13900000124@example.test"
     assert parsed["candidate"]["name"] == "林月"
+    assert not extract_contact_info("邮箱：13900000123|cv@example.test")["phone"]
 
 
 def test_reference_heading_ends_personal_contacts():
@@ -147,6 +148,10 @@ def test_explicit_tools_do_not_imply_similarly_named_skills():
 
 @pytest.mark.parametrize("address", ["joséluis@example.test", "anna@example.com.中国", "jose\u0301luis@example.test",
                                      "alice|cv@example.test", "alice｜cv@example.test",
+                                     "alice| cv@example.test", "alice｜\tcv@example.test", "alice|\ncv@example.test",
+                                     "alice | <cv@example.test>", "13900000123| cv@example.test",
+                                     "\nemail| cv@example.test", "\t13900000123| cv@example.test",
+                                     "\t13900000123 | cv@example.test",
                                      "user@-example.test", "user@example-.test", "user@" + "a" * 64 + ".test"])
 def test_unsupported_address_is_not_silently_shortened(address):
     raw = f"Email: {address}"

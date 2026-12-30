@@ -85,6 +85,12 @@ def _can_recheck_match(candidate: Candidate) -> bool:
     return _LEGACY_WEAK_WARNING in ((structured.get("quality") or {}).get("warnings") or [])
 
 
+def _recheck_match(session: Session, key: tuple[str, str], *, exclude_id: int) -> tuple[DedupStatus, bool]:
+    weak = bool(weak_matches(session, {key}, exclude_id=exclude_id))
+    status = DedupStatus.NEEDS_REVIEW if weak else DedupStatus.CONFIRMED
+    return status, weak
+
+
 def _set_match_warning(structured: dict, weak: bool, *, warning: str = _LEGACY_WEAK_WARNING) -> None:
     if weak:
         structured["dedup_reason"] = "weak"
@@ -389,8 +395,7 @@ def current_candidate_profile(candidate: Candidate, resume: dict | None) -> tupl
     key = candidate.normalized_name, normalize_phone(candidate.normalized_phone)
     session = object_session(candidate)
     if session and all(key) and _can_recheck_match(candidate):
-        weak = bool(weak_matches(session, {key}, exclude_id=candidate.id))
-        status = DedupStatus.NEEDS_REVIEW if weak else DedupStatus.CONFIRMED
+        status, weak = _recheck_match(session, key, exclude_id=candidate.id)
         if isinstance(structured, dict) and structured:
             structured = dict(structured)
             _set_match_warning(structured, weak, warning=WEAK_MATCH_WARNING)
@@ -834,8 +839,7 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
     candidate.normalized_phone = normalize_phone(candidate.phone)
     if recheck and (changed & {"name", "phone"} or candidate.dedup_status == DedupStatus.NEEDS_REVIEW):
         key = candidate.normalized_name, candidate.normalized_phone
-        weak = bool(weak_matches(session, {key}, exclude_id=candidate.id))
-        candidate.dedup_status = DedupStatus.NEEDS_REVIEW if weak else DedupStatus.CONFIRMED
+        candidate.dedup_status, weak = _recheck_match(session, key, exclude_id=candidate.id)
         _set_match_warning(structured, weak)
     structured = with_current_missing_fields(structured, identity=identity)
     candidate.structured_data = structured

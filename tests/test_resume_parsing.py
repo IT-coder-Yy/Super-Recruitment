@@ -1,9 +1,11 @@
+import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from docx import Document
 
-from app.ai.service import _weekly_days
+from app.ai.service import AIService, _weekly_days
 from app.services.imports import build_rule_parse, extract_text_from_file
 from app.services.redaction import extract_contact_info, redact_data
 
@@ -179,9 +181,29 @@ def test_project_address_cannot_replace_the_applicant_email(first, other, expect
     assert any("邮箱" in item and "核对" in item for item in parsed["quality"]["warnings"])
 
 
+@pytest.mark.parametrize("account,expected", [
+    ("alice|", "a***@example.test"), ("alice|cv", "a***@example.test"),
+    ("alice｜ cv", "a***@example.test"), ("|alice", "|***@example.test"), ("a***", "***"),
+])
+def test_evaluation_masks_email_in_fields_and_resume_text(account, expected):
+    email = f"{account}@example.test"
+    data = {"candidate": {"email": email, "summary": f"| 邮箱 | {email} | 技能 | Python |"},
+            "job": {"raw_jd": "要求 Python 和 FastAPI"}}
+    client = Mock()
+    client.generate_json.side_effect = StopIteration
+    with pytest.raises(StopIteration):
+        AIService(client).evaluate_candidate(data)
+    body = client.generate_json.call_args.kwargs["messages"][-1]["content"]
+    assert email not in body and data["candidate"]["email"] == email
+    safe = json.loads(body)["structured_data"]["candidate"]
+    assert safe == {"email": expected, "summary": f"| 邮箱 | {expected} | 技能 | Python |"}
+
+
 def test_contact_masking_preserves_fullwidth_evidence_and_masks_numeric_email_once():
     raw = "电话 １３９０００００１２３，本人实现 Ｐｙｔｈｏｎ 接口，耗时降低２０％。邮箱13900000124@example.test"
     assert redact_data(raw) == "电话 139****0123，本人实现 Ｐｙｔｈｏｎ 接口，耗时降低２０％。邮箱1***@example.test"
+    assert redact_data("alice@example.test，a***@example.test") == "***，***"
+    assert "alice.cv@example.test" not in redact_data("x@alice.cv@example.test")
 
 
 def test_email_sentence_punctuation_and_invalid_suffixes():

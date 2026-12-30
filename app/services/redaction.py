@@ -20,7 +20,13 @@ _EMAIL_END = re.compile(rf"\.?(?:$|[{_SEPARATORS}])")
 _EMAIL_OR_AT = re.compile(rf"(?<![|｜]){EMAIL_PATTERN.pattern}|@")
 _OTHER_CONTACT = re.compile(r"联系人|维护人|负责人|推荐人|证明人")
 # 自动提取、手工保存和浏览器共用地址校验。脱敏仍使用上面的宽匹配。
-_MAIL_ATOM = r"[\w!#$%&'*+\-\/=?^`\{\|\}~]+"
+_MAIL_CHARS = r"a-zA-Z0-9_!#$%&'*+\-\/=?^`\{\}~"
+_MAIL_ATOM = rf"[{_MAIL_CHARS}\|]+"
+# 竖线也可在合法账号内。整段扫描而不在每个竖线后重试，保留表格中独立的分栏符。
+_MASK_EMAIL = re.compile(
+    rf"{EMAIL_PATTERN.pattern}|"
+    rf"([{_MAIL_CHARS}.|｜](?:[{_MAIL_CHARS}.]|[|｜][^\S\r\n]*+)*+)(?:[ \t]*+@[ \t]*+([a-zA-Z0-9.-]+))?"
+)
 _DOMAIN_LABEL = r"[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?"
 CANDIDATE_EMAIL = re.compile(rf"(?=.{{1,254}}$){_MAIL_ATOM}(?:\.{_MAIL_ATOM})*@{_DOMAIN_LABEL}(?:\.{_DOMAIN_LABEL})+", re.ASCII)
 # 原文可能混入 Markdown 标记等，自动填入收件人时只识别常见写法。
@@ -72,8 +78,15 @@ def redact_text(text: str | None) -> str:
 
     # 全角转换一对一，只用转换后的副本定位。其余内容必须能逐字回溯到原文。
     source = text.translate(_CONTACT_CHARS)
-    # 邮箱仅遮住账号，域名仍可见。区分整个匹配的终点和已遮盖部分的终点。
-    spans = [(m.start(1), m.end(), m.end(1), f"{m[1][0]}***@{m[2]}") for m in EMAIL_PATTERN.finditer(source)]
+    # 星号账号可能与同一段的其他邮箱掩码重合。这种情况下连域名一起遮住。
+    keep_domain = "*@" not in source
+    spans = []
+    for m in _MASK_EMAIL.finditer(source):
+        if not (domain := m[2] or m[4]):
+            continue
+        i = 1 if m[1] else 3
+        masked = f"{m[i][0]}***@{domain}" if keep_domain and not source.startswith("@", m.end()) else "***"
+        spans.append((m.start(i), m.end(), m.end(i), masked))
     for pattern, mask in ((ID_CARD_PATTERN, "********"), (LEGACY_ID_CARD_PATTERN, "*****"), (PHONE_PATTERN, "****")):
         spans.extend((m.start(), m.end(), m.end(), m[1] + mask + m[3]) for m in pattern.finditer(source))
     parts, cursor, masked_until = [], 0, 0

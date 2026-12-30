@@ -45,14 +45,19 @@ def test_invalid_email_cannot_pass_supplement_confirm_or_profile(env, suffix):
     assert client.get(candidate).json()["email"] == valid
 
 
-def test_old_automatic_email_must_be_checked_before_confirmation(env):
+@pytest.mark.parametrize("version,source,old_email", [
+    ("local-rule-2.6", "alice|cv@example.test", "cv@example.test"),
+    ("local-rule-2.7", "alice| cv@example.test", "cv@example.test"),
+    ("local-rule-2.7", "无\n项目维护人邮箱：\nother@example.test", "other@example.test"),
+])
+def test_old_automatic_email_must_be_checked_before_confirmation(env, version, source, old_email):
     client, headers, factory = env
-    url, task = preview(env, email="alice|cv@example.test")
+    url, task = preview(env, email=source)
     with factory.begin() as db:
         row = db.get(ImportTask, task["id"])
         old = deepcopy(row.preview_json)
-        old["parser_version"] = "local-rule-2.6"
-        old["candidate"]["email"] = "cv@example.test"
+        old["parser_version"] = version
+        old["candidate"]["email"] = old_email
         row.preview_json = old
     saved = post(client, headers, url + "/supplement", version=1, skills="Excel")["task"]
     assert any("邮箱" in warning and "重新解析" in warning for warning in saved["warnings"])
@@ -67,12 +72,13 @@ def test_old_automatic_email_must_be_checked_before_confirmation(env):
         assert db.get(ImportTask, task["id"]).preview_json["candidate"]["skills"] == ["Excel"]
 
 
-def test_unchanged_automatic_email_does_not_require_reparsing(env):
+@pytest.mark.parametrize("version", ["local-rule-2.6", "local-rule-2.7"])
+def test_unchanged_automatic_email_does_not_require_reparsing(env, version):
     client, headers, factory = env
     url, task = preview(env)
     with factory.begin() as db:
         row = db.get(ImportTask, task["id"])
-        row.preview_json = {**row.preview_json, "parser_version": "local-rule-2.6"}
+        row.preview_json = {**row.preview_json, "parser_version": version}
     post(client, headers, url + "/confirm", version=1)
 
 

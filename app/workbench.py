@@ -11,15 +11,15 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.models import (
     Application, Candidate, FollowUpStatus, FollowUpTask, Interview, InterviewStatus, Job,
-    Offer, OfferStatus, OnboardingStatus, OnboardingTask,
+    Notification, NotificationStatus, Offer, OfferStatus, OnboardingStatus, OnboardingTask,
 )
 from app.services.offers import offer_expired
-from app.services.onboarding import reporting_day
+from app.services.onboarding import issued_link, reporting_day
 from app.services.scheduling import DEFAULT_TIMEZONE
 
 
 STAGES = (
-    ("review", "待复核", "初筛、资料确认与评估审核", {
+    ("review", "初筛与复核", "资料确认、评估审核与暂缓", {
         "captured", "parsing", "needs_review", "parsed", "deduplicated",
         "evaluating", "evaluation_review", "on_hold",
     }),
@@ -35,9 +35,38 @@ STAGES = (
 
 OFFER_LABELS = {
     "draft": "Offer 草稿", "pending_approval": "待人工审批", "approved": "已审批，待发放",
-    "sent": "等待候选人确认", "accepted": "Offer 已接受", "declined": "Offer 已拒绝",
+    "sent": "邮件已发送，待答复", "accepted": "Offer 已接受", "declined": "Offer 已拒绝",
     "expired": "Offer 已过期",
 }
+
+
+def offer_release_states(session: Session, offers, *, now: datetime | None = None) -> tuple[dict[int, str], set[int]]:
+    """批量核对当前答复链接。旧档案的收件人可能已变更，发信失败也可能留下令牌。"""
+    active = [item.id for item in offers if item and item.status in {OfferStatus.APPROVED, OfferStatus.SENT}
+              and not offer_expired(item, now=now)]
+    if not active:
+        return {}, set()
+    issued = ((Offer.candidate_token != "") & (Offer.candidate_name == Candidate.name)
+              & Offer.candidate_email.is_not_distinct_from(Candidate.email)
+              & ((Offer.status == OfferStatus.SENT) | issued_link()))
+    latest_mail = select(Notification.status).where(
+        Notification.channel == "email", Notification.target_type == "offer", Notification.target_id == Offer.id,
+        Notification.template == "offer_email_v" + Offer.terms["revision"].as_string(),
+        Notification.recipient == Offer.candidate_email, Notification.status != NotificationStatus.MOCKED,
+    ).order_by(Notification.id.desc()).limit(1).scalar_subquery()
+    rows = select(Offer.id, Offer.status, issued, latest_mail).join(Offer.application).join(
+        Application.candidate).where(Offer.id.in_(active))
+    labels, reply_ids = {}, set()
+    for key, status, can_reply, delivery in session.execute(rows):
+        if can_reply:
+            reply_ids.add(key)
+        if delivery == NotificationStatus.UNKNOWN:
+            labels[key] = "邮件待核实，链接有效" if can_reply else "邮件送达待核实"
+        elif status == OfferStatus.SENT:
+            labels[key] = OFFER_LABELS["sent"] if can_reply else "邮件已发送，链接失效"
+        else:
+            labels[key] = "链接已签发，待答复" if can_reply else OFFER_LABELS["approved"]
+    return labels, reply_ids
 
 
 def month_day_label(value: datetime) -> str:
@@ -114,6 +143,7 @@ def build_workbench_context(
         Offer.expires_at.is_(None) | (Offer.expires_at > now),
         True if recruitment_type == "all" else Offer.application_id.in_(scope)))
     latest_offers = {offer.application_id: offer for offer in session.scalars(offers)}
+    release_labels, _ = offer_release_states(session, latest_offers.values(), now=now)
     onboarding = {key: (registration or {}, count) for key, registration, count in session.execute(
         select(Application.id, Application.extra_data["onboarding"], func.count(OnboardingTask.id))
         .outerjoin(OnboardingTask, (OnboardingTask.application_id == Application.id)
@@ -192,7 +222,7 @@ def build_workbench_context(
             elif stage_key == "offer":
                 offer = latest_offers.get(row["id"])
                 if offer:
-                    card["status_label"] = OFFER_LABELS[offer.status.value]
+                    card["status_label"] = release_labels.get(offer.id, OFFER_LABELS[offer.status.value])
                     card["action_href"] = f"/offers?recruitment_type={row.get('recruitment_type', 'autumn')}&offer_id={offer.id}"
                     card["facts"].append(("预计报到", offer.report_time or "待确认"))
                     card["note"] = "方案经人工审批后发放。" if offer.status in {OfferStatus.DRAFT, OfferStatus.PENDING_APPROVAL} else "查看 Offer 内容与候选人回复。"
@@ -285,7 +315,7 @@ def build_workbench_context(
         "interview_count": interview_count,
         "overdue_count": overdue_count,
         "reminders": [
-            {"label": "待复核", "description": "查看资料与评估证据", "count": summary.get("pending_review", 0), "href": "/candidates", "icon": "file"},
+            {"label": "待复核", "description": "查看资料与评估证据", "count": summary.get("pending_review", 0), "href": f"/evaluations?recruitment_type={recruitment_type}", "icon": "file"},
             {"label": "待反馈", "description": "补充面试结论", "count": summary.get("pending_feedback", 0), "href": f"/interviews?pending_feedback=true&recruitment_type={recruitment_type}", "icon": "calendar"},
             {"label": "待审批", "description": "查看 Offer 方案", "count": pending_offers + summary.get("team_pending", 0), "href": "/offers", "icon": "audit"},
         ],

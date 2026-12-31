@@ -715,7 +715,7 @@ def test_smtp_deployment_env_overrides_legacy_runtime(smtp_runtime, monkeypatch)
 def test_two_hr_smtp_isolation_sending_and_retry(authenticated_client, smtp_runtime, monkeypatch):
     import smtplib
     from sqlalchemy import select
-    from app.models import Application, Candidate, Interview, User
+    from app.models import ApplicationStatus, User
     from app.services import offers
     from app.services.auth import current_user_id
 
@@ -760,16 +760,17 @@ def test_two_hr_smtp_isolation_sending_and_retry(authenticated_client, smtp_runt
         from tests.test_demo_contracts import application as make_application
         ids = []
         invites = {}
-        for index, owner_id in enumerate([user_a, user_b, user_b, user_a]):
+        for owner_id in (user_a, user_b, user_b, user_a):
             with account_scope(owner_id), app_db.SessionLocal() as session:
-                application = make_application(session)
-                interview = Interview(application_id=application.id, round=100 + index,
-                    booking_token=f"synthetic-smtp-test-token-{index}", booking_token_expires_at=datetime.now(timezone.utc) + timedelta(days=1))
-                session.add(interview)
-                session.flush()
-                ids.append(interview.id)
-                invites[interview.id] = {"recipient": application.candidate.email, "booking_token": interview.booking_token}
-                session.commit()
+                application = make_application(session, ApplicationStatus.INTERVIEW_PENDING)
+                recipient = application.candidate.email
+            active_client, headers = (authenticated_client, headers_a) if owner_id == user_a else (client_b, headers_b)
+            response = active_client.post(f"/api/applications/{application.id}/schedule", headers=headers,
+                data={"meeting_mode": "onsite", "interviewer": "林老师", "location": "测试会议室"})
+            assert response.status_code == 200 and response.json()["slots"], response.text
+            booking = response.json()
+            ids.append(booking["interview_id"])
+            invites[booking["interview_id"]] = {"recipient": recipient, "booking_token": booking["booking_url"].rsplit("/", 1)[-1]}
         for active_client, headers, interview_id in [(authenticated_client, headers_a, ids[0]), (client_b, headers_b, ids[1])]:
             response = active_client.post(f"/api/interviews/{interview_id}/send-invite", headers=headers, data=invites[interview_id])
             assert response.status_code == 200 and response.json()["status"] == "sent", response.text

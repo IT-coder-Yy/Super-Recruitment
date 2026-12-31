@@ -1,9 +1,11 @@
+import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from docx import Document
 
-from app.ai.service import _weekly_days
+from app.ai.service import AIService, _weekly_days
 from app.services.imports import build_rule_parse, extract_text_from_file
 from app.services.redaction import extract_contact_info, redact_data
 
@@ -114,6 +116,7 @@ def test_refs_and_email_digits_are_not_personal_mobile_numbers():
     assert "candidate.phone" in parsed["quality"]["missing_fields"]
     assert parsed["candidate"]["email"] == "13900000124@example.test"
     assert parsed["candidate"]["name"] == "林月"
+    assert not extract_contact_info("邮箱：13900000123|cv@example.test")["phone"]
 
 
 def test_reference_heading_ends_personal_contacts():
@@ -143,7 +146,13 @@ def test_explicit_tools_do_not_imply_similarly_named_skills():
     assert set(person["skills"]) == {"SQLAlchemy", "REST API", "Pandas", "接口测试"}
 
 
-@pytest.mark.parametrize("address", ["joséluis@example.test", "anna@example.com.中国", "jose\u0301luis@example.test"])
+@pytest.mark.parametrize("address", ["joséluis@example.test", "anna@example.com.中国", "jose\u0301luis@example.test",
+                                     "alice|cv@example.test", "alice｜cv@example.test",
+                                     "alice| cv@example.test", "alice｜\tcv@example.test", "alice|\ncv@example.test",
+                                     "alice | <cv@example.test>", "13900000123| cv@example.test",
+                                     "\nemail| cv@example.test", "\t13900000123| cv@example.test",
+                                     "\t13900000123 | cv@example.test",
+                                     "user@-example.test", "user@example-.test", "user@" + "a" * 64 + ".test"])
 def test_unsupported_address_is_not_silently_shortened(address):
     raw = f"Email: {address}"
     parsed = build_rule_parse(raw)
@@ -151,11 +160,78 @@ def test_unsupported_address_is_not_silently_shortened(address):
     assert "candidate.email" in parsed["quality"]["missing_fields"]
     assert any("邮箱" in item and "核对" in item for item in parsed["quality"]["warnings"])
     assert address not in redact_data(raw)
+    mixed = raw + "\n项目维护人邮箱：maintainer@example.test"
+    assert build_rule_parse(mixed)["candidate"]["email"] is None and extract_contact_info(mixed)["email"] is None
+
+
+@pytest.mark.parametrize("first", ["bad@example", "bad@example..test", "bad@@example.test", "@example.test", "bad＠"])
+def test_unrecognized_first_address_blocks_later_recipients(first):
+    raw = f"邮箱：{first}，备用邮箱：other@example.test"
+    parsed = build_rule_parse(raw)
+    assert parsed["candidate"]["email"] is None and extract_contact_info(raw)["email"] is None
+    assert "candidate.email" in parsed["quality"]["missing_fields"]
+    assert any("邮箱" in item and "核对原文" in item for item in parsed["quality"]["warnings"])
+
+
+@pytest.mark.parametrize("first,other,expected", [
+    ("无", "项目维护人 邮箱：maintainer@example.test", None),
+    ("无", "项目维护人（非本人）邮箱：maintainer@example.test", None),
+    ("", "联系人（非本人）：maintainer@example.test", None),
+    ("", "非\n本人邮箱：maintainer@example.test", None),
+    ("", "maintainer@example.test（非本人）", None),
+    ("", "maintainer@example.test（不是\n候选人）", None),
+    ("", "项目维护人：小南\n本人未参与维护，邮箱：maintainer@example.test", None),
+    ("无", "项目维护人：小南，邮箱：<maintainer@example.test>", None),
+    ("无", "项目维护人邮箱：\t\n\tmaintainer@example.test", None),
+    ("", "项目维护人：小南\n邮箱：maintainer@example.test", None),
+    ("", "项目维护人信息\n邮箱：maintainer@example.test", None),
+    ("", "推荐人：小南\n邮箱：maintainer@example.test", None),
+    ("", "maintainer@example.test（项目维护人）", None),
+    ("", "maintainer@example.test\t项目维护人", None),
+    ("", "<maintainer@example.test>\t紧急联系人", None),
+    ("", "maintainer@example.test\n（推荐人）", None),
+    ("暂无", "其他邮箱：other@example.test", None),
+    ("bad@example..test", "项目维护人邮箱：maintainer@example.test", None),
+    ("owner+cv@example.test", "项目维护人邮箱：maintainer@example.test", "owner+cv@example.test"),
+])
+def test_project_address_cannot_replace_the_applicant_email(first, other, expected):
+    raw = f"邮箱：{first}\n{other}"
+    parsed = build_rule_parse(raw)
+    assert parsed["candidate"]["email"] == extract_contact_info(raw)["email"] == expected
+    assert any("邮箱" in item and "核对" in item for item in parsed["quality"]["warnings"])
+
+
+@pytest.mark.parametrize("prefix", [
+    "个人信息\n| 姓名 | 林月 | 邮箱 | ", "个人信息\n姓名：林月\n手机：13900000123 | ", "本人邮箱：",
+])
+def test_explicit_email_column_and_own_contact_are_kept(prefix):
+    raw = f"项目维护人：小南\n{prefix}owner+cv@example.test |"
+    assert build_rule_parse(raw)["candidate"]["email"] == extract_contact_info(raw)["email"] == "owner+cv@example.test"
+
+
+@pytest.mark.parametrize("account,expected", [
+    ("alice|", "a***@example.test"), ("alice|cv", "a***@example.test"),
+    ("alice｜ cv", "a***@example.test"), ("|alice", "|***@example.test"), ("a***", "***"),
+])
+def test_evaluation_masks_email_in_fields_and_resume_text(account, expected):
+    email = f"{account}@example.test"
+    data = {"candidate": {"email": email, "summary": f"| 邮箱 | {email} | 技能 | Python |"},
+            "job": {"raw_jd": "要求 Python 和 FastAPI"}}
+    client = Mock()
+    client.generate_json.side_effect = StopIteration
+    with pytest.raises(StopIteration):
+        AIService(client).evaluate_candidate(data)
+    body = client.generate_json.call_args.kwargs["messages"][-1]["content"]
+    assert email not in body and data["candidate"]["email"] == email
+    safe = json.loads(body)["structured_data"]["candidate"]
+    assert safe == {"email": expected, "summary": f"| 邮箱 | {expected} | 技能 | Python |"}
 
 
 def test_contact_masking_preserves_fullwidth_evidence_and_masks_numeric_email_once():
     raw = "电话 １３９０００００１２３，本人实现 Ｐｙｔｈｏｎ 接口，耗时降低２０％。邮箱13900000124@example.test"
     assert redact_data(raw) == "电话 139****0123，本人实现 Ｐｙｔｈｏｎ 接口，耗时降低２０％。邮箱1***@example.test"
+    assert redact_data("alice@example.test，a***@example.test") == "***，***"
+    assert "alice.cv@example.test" not in redact_data("x@alice.cv@example.test")
 
 
 def test_email_sentence_punctuation_and_invalid_suffixes():

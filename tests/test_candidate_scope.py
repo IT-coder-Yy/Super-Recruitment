@@ -230,7 +230,9 @@ def test_retry_preparation_notice_stops_when_onboarding_ends(secure_env, monkeyp
     if action == "join":
         for task in b.get("/api/onboarding").json():
             post(b, hb, f"/api/onboarding/{task['id']}/complete")
-    post(b, hb, path, action=action, actual_date=today.isoformat(), note="本人确认", version=1)
+        post(b, hb, path, action=action, actual_date=today.isoformat(), note="本人确认", version=1)
+    else:
+        post(b, hb, path, action=action, withdraw_reason="本人确认放弃", withdraw_confirmed="on", version=1)
     for ident in (failed, reminder):
         assert b.post(f"/api/notifications/{ident}/retry", headers=hb).status_code == 409
     assert len(messages) == 3

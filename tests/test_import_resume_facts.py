@@ -227,33 +227,37 @@ def test_legacy_same_job_keeps_manual_clear_after_last_import(env):
 
 
 @pytest.mark.parametrize("manual", [True, False])
-def test_preview_discloses_same_job_chat_used_for_attendance(env, manual):
+@pytest.mark.parametrize("prefix", ["", "前期沟通。" * 400], ids=["short", "long"])
+def test_preview_discloses_same_job_chat_used_for_attendance(env, manual, prefix):
     client, headers, factory = env
     path = upload_resume(client, headers, recruitment_type="internship", job_title="研发", jd_text="Python；每周至少4天")
     post(client, headers, path + "/parse")
     result = post(client, headers, path + "/confirm", version=1)
     with factory.begin() as db:
         first = db.get(Application, result["application_id"])
-        first.source.raw_chat = [{"role": "candidate", "content": "每周2天"}]
+        first.source.raw_chat = [{"role": "candidate", "content": prefix + "每周2天"}]
         identity = "\n".join(first.source.raw_resume.splitlines()[:3])
     if manual:
-        save_form(env, first, chat_summary="HR已核实：每周3天")
+        save_form(env, first, chat_summary=prefix + "HR已核实：每周3天")
     raw = identity + "\n技能：Python\n意向：每周5天"
     other, _ = upload(client, headers, raw)
     assert not client.get(f"/api/import/tasks/{other}").json().get("prior_chat")
     task, version = upload(client, headers, raw, first.job_id)
     path = f"/api/import/tasks/{task}"
     chat = "HR已核实：每周3天" if manual else "每周2天"
-    assert client.get(path).json()["prior_chat"] == chat
+    assert client.get(path).json()["prior_chat"] == prefix + chat
     result = post(client, headers, path + "/confirm", version=version, start_evaluation=True)
     with factory() as db:
         latest = db.get(Evaluation, result["evaluation"]["evaluation_id"])
         assert latest.scores[-1]["eligibility"]["每周出勤"]["evidence"] == chat
         assert "每周5天" in latest.input_snapshot["source_documents"][0]["text"]
     task, version = upload(client, headers, raw, first.job_id)
-    save_form(env, first, chat_summary="改为每周4天")
-    response = client.post(f"/api/import/tasks/{task}/confirm", headers=headers, data={"version": version})
+    path = f"/api/import/tasks/{task}"
+    save_form(env, first, chat_summary=prefix + "改为每周4天")
+    assert client.get(path).json()["duplicate_changed"]
+    response = client.post(path + "/confirm", headers=headers, data={"version": version})
     assert response.status_code == 422 and "沟通" in response.text
+    assert post(client, headers, path + "/supplement", version=version, skills="SQL")["review_required"]
 
 
 def test_cleared_chat_is_absent_from_preview_and_scoring(env):

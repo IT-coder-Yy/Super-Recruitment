@@ -78,7 +78,9 @@ def test_onboarding_schedule_controls_tasks_and_one_current_reminder(env, kind, 
     if finish == "join":
         for task in tasks[1:]:
             post(client, headers, f"/api/onboarding/{task['id']}/complete")
-    post(client, headers, path, action=finish, version=5, actual_date=today.isoformat(), note="已确认")
+        post(client, headers, path, action=finish, version=5, actual_date=today.isoformat(), note="已确认")
+    else:
+        post(client, headers, path, action=finish, version=5, withdraw_reason="本人确认放弃", withdraw_confirmed="on")
     check(None)
     with factory() as db:
         assert offers.offer_snapshot(db.get(Offer, offer.id)) == offers.offer_snapshot(offer)

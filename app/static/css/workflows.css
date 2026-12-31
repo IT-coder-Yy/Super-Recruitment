@@ -50,6 +50,7 @@
 .workflow-danger > summary { color: var(--ink-muted); cursor: pointer; font-size: 12px; }
 .workflow-danger .danger-zone { padding: 0; border: 0; background: transparent; }
 .workflow-page .is-current-application { scroll-margin-top: 90px; }
+#supplement-name { scroll-margin-top: 110px; }
 .workflow-page.review-layout { grid-template-columns: 270px minmax(0, 1fr); }
 .workflow-queue .review-item { padding: 16px 18px; }
 .workflow-queue .review-item strong { font-size: 14px; }
@@ -78,6 +79,10 @@
 .workflow-page .offer-info-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .workflow-page.offer-layout .tab-panel > .button-row { margin-top: 16px; }
 .workflow-notifications { display: grid; gap: 20px; }
+#notificationTable tr { scroll-margin-top: 84px; }
+#notificationTable pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+#notificationTable summary { padding-block: 8px; cursor: pointer; }
+#notificationTable form { display: grid; gap: 8px; }
 .workflow-page.settings-layout { grid-template-columns: 180px minmax(0, 820px); }
 .workflow-password { display: flex; gap: 8px; }
 .workflow-password .input { flex: 1; min-width: 0; }
@@ -156,6 +161,13 @@
   .workflow-page .surface-header, .workflow-page .surface-body { padding: 16px; }
   .workflow-page .surface-header { flex-wrap: wrap; }
   .workflow-page .data-table { min-width: 600px; }
+  #notificationTable, #notificationTable tbody { display: block; min-width: 0; }
+  #notificationTable thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  #notificationTable tbody tr { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px 12px; padding: 16px; border-top: 1px solid var(--line); }
+  #notificationTable td { min-width: 0; min-height: 0; padding: 0; border: 0; overflow-wrap: anywhere; }
+  #notificationTable td:nth-child(3), #notificationTable td[colspan] { grid-column: 1 / -1; }
+  #notificationTable td:nth-child(4), #notificationTable td:nth-child(5) { grid-row: 1; }
+  #notificationTable td:nth-child(5) { color: var(--ink-muted); font-size: 12px; text-align: right; text-wrap: balance; }
   .workflow-dashboard .chart-table { min-width: 0; }
   .workflow-page .data-table .action-cell { position: static; }
   .workflow-page .info-grid { grid-template-columns: 1fr; }

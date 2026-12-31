@@ -150,6 +150,7 @@ def test_uncertain_blocks_resends_replan_and_recovers_by_query(env, wire, failur
     assert confirm(env, booking).status_code == 202
     assert client.get(booking["booking_url"]).status_code == 202
     page = client.get("/interviews").text
+    assert "待核实建会结果" in page and "建会明确失败" not in page
     assert "查询并关联已有会议" in page and snapshot["subject"] in page
     assert "synthetic-meeting-token" not in page
     assert client.post(f"/api/applications/{record.id}/schedule", headers=headers).status_code == 409
@@ -183,7 +184,10 @@ def test_definite_failure_requires_hr_retry_and_preserves_attempt_audit(env, wir
         original = row.meeting_request["attempt_id"]
         assert row.meeting_status == "real_failed" and not meetings.occupied_intervals(session)
     assert confirm(env, booking).status_code == 202 and len(calls) == 1
-    assert "重试建会一次" in client.get("/interviews").text
+    page = client.get("/interviews").text
+    summary, detail = page.split(f'id="interview-{row.id}"', 1)[1].split("</summary>", 1)
+    assert "建会明确失败" in summary and "待核实建会结果" not in summary
+    assert "建会明确失败" in detail and "重试建会一次" in detail
     response = client.post(f"/api/interviews/{row.id}/meeting/retry", headers=headers)
     assert response.status_code == 200, response.text
     assert len(calls) == 2

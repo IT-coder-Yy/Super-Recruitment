@@ -161,6 +161,32 @@ def test_internship_page_filter_survives_api_polling_and_blocks_other_exam_detai
     assert "暂无发放记录" in exams_page.text
 
 
+def test_exam_entry_keeps_the_application_across_recruitment_filter_changes(env):
+    client, headers, factory = env
+    with factory() as session:
+        autumn, _ = paired_applications(session)
+    url = f"/api/applications/{autumn.id}"
+    post(client, headers, url + "/decision", status="assessment_pending")
+    detail = f"/candidates/{autumn.candidate_id}?application_id={autumn.id}"
+    for kind in ("assessment", "written"):
+        client.get("/?recruitment_type=internship")
+        assert not client.get("/exams").context["applications"]
+        link = f"/exams?recruitment_type=autumn&application_id={autumn.id}"
+        assert f'href="{link.replace("&", "&amp;")}"' in client.get(detail).text
+        # 另一标签页换了筛选类型，当前详情链接和旧版无类型链接都仍然指向原投递。
+        for target in (link, f"/exams?application_id={autumn.id}"):
+            client.get("/?recruitment_type=internship")
+            page = client.get(target)
+            assert page.context["recruitment_type"] == "autumn"
+            assert page.context["decision_kind"] == kind
+            assert f'<option value="{autumn.id}" selected>' in page.text
+            assert f'action="{url}/exams/decision"' in page.text
+        post(client, headers, url + "/exams/decision", kind=kind, result="skipped", note="已核实可免试",
+             version=(page.context["selected_application"].extra_data or {}).get("workflow_revision", 0))
+    with factory() as session:
+        assert session.get(Application, autumn.id).status == ApplicationStatus.INTERVIEW_PENDING
+
+
 def test_internship_two_interviews_offer_approval_and_onboarding(env):
     client, headers, factory = env
     uploaded = client.post("/api/import/files", headers=headers,

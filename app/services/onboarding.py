@@ -87,6 +87,16 @@ def reporting_day(registration: dict, offer: Offer | None) -> str | None:
         return None
 
 
+def arrival_reference_day(application: Application) -> date:
+    """按北京时间对照投递和接受 Offer 的日期，不限制早于预计报到日的正常到岗。"""
+    from app.services.offers import beijing_time
+
+    dates = [application.applied_at or application.created_at]
+    dates.extend(o.responded_at or o.sent_at or o.created_at for o in application.offers
+                 if o.status == OfferStatus.ACCEPTED)
+    return max(beijing_time(stamp).date() for stamp in dates)
+
+
 def preparation_due(day: str | None, started_at: datetime) -> datetime:
     """准备工作仍限三天内完成，近期报到时提前到北京时间报到日零点。"""
     deadline = started_at + timedelta(days=3)
@@ -129,9 +139,9 @@ def _save_arrangement(session, application, registration, action, values, now):
     expected = values.get("expected_date", previous)
     expected = date.fromisoformat(expected) if expected else None
     day = expected.isoformat() if expected else None
-    # 补件跨天时仍可核实原安排；改期不能填过去的日期。
+    # 补件跨天、修正已登记的地点时可沿用原日期，改期不能填过去的日期。
     supplement = missing or action == "needs_supplement"
-    keep_day = supplement and action != "defer" and day == previous
+    keep_day = action != "defer" and day == previous and (supplement or bool(registration.get("expected_date")))
     if not expected or (expected < now.astimezone(ZoneInfo(DEFAULT_TIMEZONE)).date() and not keep_day):
         raise ValueError("请填写今天或未来的预计到岗日期")
     default_location = registration.get("location") or (offer.report_location if offer else "")
@@ -177,7 +187,7 @@ def update_onboarding(session, application_id: int, *, action: str, version: int
     allowed = application.status == ApplicationStatus.ONBOARDING or (signature and application.status == ApplicationStatus.JOINED)
     if not allowed or before.get("revision", 0) != version:
         raise ValueError("入职阶段或资料版本已变化，请刷新；已放弃的办理不能恢复")
-    if action in {"needs_supplement", "defer", "withdraw", "join"} and not note:
+    if action in {"needs_supplement", "defer", "join"} and not note:
         raise ValueError("请填写核实说明")
     now = utc_now()
     registration = {**before, "revision": version + 1, "updated_at": now.isoformat()}
@@ -190,7 +200,12 @@ def update_onboarding(session, application_id: int, *, action: str, version: int
     elif action in {"update", "defer", "needs_supplement", "confirm_supplement"}:
         _save_arrangement(session, application, registration, action, values, now)
     elif action == "withdraw":
-        registration["state"] = "withdrawn"
+        note = values.get("withdraw_reason", "").strip()
+        if not note:
+            raise ValueError("请单独填写本次放弃入职的原因")
+        if values.get("withdraw_confirmed") != "on":
+            raise ValueError("请确认放弃入职，未完成事项将取消且办理不能恢复")
+        registration.update(state="withdrawn", withdraw_reason=note)
         for task in session.scalars(select(OnboardingTask).where(OnboardingTask.application_id == application.id, OnboardingTask.status == OnboardingStatus.OPEN)):
             task.status, task.note = OnboardingStatus.CANCELLED, note
         transition_application(session, application.id, ApplicationStatus.ONBOARDING_WITHDRAWN, actor="HR", is_human_action=True, reason=note)
@@ -199,8 +214,15 @@ def update_onboarding(session, application_id: int, *, action: str, version: int
             raise ValueError("请核实已实际到岗的日期，不能填写未来日期")
         if not before.get("expected_date") or before.get("state") == "needs_supplement":
             raise ValueError("请先补齐入职登记和待补材料")
+        if not (before.get("location") or "").strip():
+            raise ValueError("请先登记有效的报到地点，再确认到岗")
         if session.scalar(select(OnboardingTask.id).where(OnboardingTask.application_id == application.id, OnboardingTask.status != OnboardingStatus.DONE).limit(1)):
             raise ValueError("请先完成材料核对、账号和工位等准备事项")
+        reference = arrival_reference_day(application)
+        if actual < reference:
+            if values.get("confirm_actual_date") != actual.isoformat():
+                raise ValueError(f"实际到岗日期早于投递或接受 Offer 的日期（{reference}），请核实后确认历史补录")
+            registration["early_arrival_confirmed"] = True
         actual = actual.isoformat()
         ensure_single_hire(session, application, actual)
         registration.update(actual_date=actual, state="joined")
@@ -214,7 +236,7 @@ def update_onboarding(session, application_id: int, *, action: str, version: int
                 task.status = FollowUpStatus.CANCELLED
             else:
                 task.status, task.resolved_at = FollowUpStatus.RESOLVED, now
-    if not signature:
+    if not signature and action != "withdraw":
         registration["note"] = note
     data["onboarding"] = registration
     application.extra_data = data

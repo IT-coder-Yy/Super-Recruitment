@@ -589,7 +589,10 @@ def test_onboarding_branches_restart_reminders_and_frozen_offer(env, tmp_path, b
     post(client, headers, endpoint, action='update', version=0, expected_date=today, location='虚构前台')
     run_followups(factory)
     post(client, headers, f'/api/onboarding/{tasks[0].id}/complete')
-    post(client, headers, endpoint, action=branch, version=1, expected_date=(utc_now()+timedelta(days=10)).date().isoformat(), note='HR 已核实分支原因')
+    if branch == 'withdraw':
+        post(client, headers, endpoint, action=branch, version=1, withdraw_reason='HR 已核实放弃原因', withdraw_confirmed='on')
+    else:
+        post(client, headers, endpoint, action=branch, version=1, expected_date=(utc_now()+timedelta(days=10)).date().isoformat(), note='HR 已核实分支原因')
     run_followups(factory)
     restart(factory, tmp_path)
     with factory() as session:

@@ -85,7 +85,7 @@ def main():
                 session.commit()
                 task = parse_import_task(session, task.id)
                 if sample["manual_correction"]:
-                    task = supplement_import_task(session, task.id, sample["manual_correction"], version=task.preview_json["revision"])
+                    task, _ = supplement_import_task(session, task.id, sample["manual_correction"], version=task.preview_json["revision"])
                 app = confirm_import_task(session, task.id, version=task.preview_json["revision"])
                 session.commit()
                 assert all(getattr(app.candidate, k) == v for k, v in sample["expected_identity"].items())

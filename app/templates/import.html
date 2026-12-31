@@ -96,7 +96,13 @@
                 </td>
                 <td data-import-name>{{ task.candidate_name }}</td>
                 <td><span data-import-status class="status {% if task.status == 'failed' %}status-danger{% elif task.status == 'needs_review' %}status-warning{% elif task.status == 'confirmed' %}status-success{% else %}status-primary{% endif %}">{{ task.status_label }}</span></td>
-                <td data-import-duplicate>{{ task.duplicate.label }}{% if task.duplicate_changed and task.duplicate.status != 'ambiguous' %}，请重新解析核对{% endif %}</td>
+                <td data-import-duplicate>
+                  {{ task.duplicate.label }}
+                  {% if task.status == 'needs_review' and task.duplicate.application_id %}
+                  <small>同岗投递 #{{ task.duplicate.application_id }} · {{ status_labels[task.duplicate.application_status] }}，只追加简历</small>
+                  {% endif %}
+                  {% if task.duplicate_changed and task.duplicate.status != 'ambiguous' %}请重新解析核对{% endif %}
+                </td>
                 <td class="action-cell">
                   <div class="button-row">
                     {% if task.status in ['uploaded','failed','needs_review'] %}
@@ -184,6 +190,8 @@ document.addEventListener("DOMContentLoaded", () => {
   jobSelect.addEventListener("change", syncJobType);
   syncJobType();
   const preview = document.getElementById("importPreview");
+  const emailPattern = {{ candidate_email_pattern | tojson }};
+  const statusLabels = {{ status_labels | tojson }};
   const workspace = document.querySelector(".import-workspace");
   const edits = () => [...(document.getElementById("previewEdit")?.elements || [])]
     .filter(field => field.name && field.value !== field.defaultValue);
@@ -220,6 +228,9 @@ document.addEventListener("DOMContentLoaded", () => {
   const renderPreview = (task) => {
     activeTask = task;
     const recheck = task.duplicate_changed && task.duplicate?.status !== "ambiguous";
+    const duplicate = task.duplicate || {};
+    const existing = task.status === "needs_review" && duplicate.application_id;
+    const original = existing ? `同岗投递 #${existing} · ${statusLabels[duplicate.application_status]}` : "";
     const stepIndex = task.status === "confirmed" ? 3 : task.status === "needs_review" ? 2 : 1;
     document.querySelectorAll('.stepper .step').forEach((step, index) => {
       step.classList.toggle('is-complete', index < stepIndex);
@@ -235,13 +246,12 @@ document.addEventListener("DOMContentLoaded", () => {
       row.querySelector('[data-import-name]').textContent = task.candidate_name;
       const status = row.querySelector('[data-import-status]');
       if (status) { status.className = `status ${statusClass(task.status)}`; status.textContent = task.status_label; }
-      const duplicate = row.querySelector('[data-import-duplicate]');
-      if (duplicate) duplicate.textContent = (task.duplicate?.label || '待查重') + (recheck ? "，请重新解析核对" : "");
+      const match = row.querySelector('[data-import-duplicate]');
+      if (match) match.textContent = (duplicate.label || '待查重') + (existing ? `。${original}，只追加简历` : "") + (recheck ? "，请重新解析核对" : "");
       const parse = row.querySelector('[data-import-action="parse"]');
       if (parse) parse.hidden = !['uploaded', 'failed', 'needs_review'].includes(task.status);
     });
     const summary = task.summary?.human_summary || task.preview?.human_summary || {};
-    const duplicate = task.duplicate || {};
     const labels = {"candidate.name":"姓名","candidate.phone":"手机","candidate.email":"邮箱","candidate.skills":"技能","job.title":"岗位名称"};
     const missing = (task.missing_fields || []).map(key => labels[key] || key);
     const warnings = task.warnings || task.summary?.warnings || [];
@@ -256,6 +266,7 @@ document.addEventListener("DOMContentLoaded", () => {
         <span class="status ${statusClass(task.status)}">${escapeHtml(task.status_label)}</span>
       </div>
       ${task.error_message ? `<p class="notice notice-danger" role="alert">${escapeHtml(task.error_message)}</p>` : ""}
+      ${task.summary?.import_receipt ? `<p class="notice" role="status">${escapeHtml(task.summary.import_receipt)}</p>` : ""}
       ${task.evaluation_attempt?.status === "running" ? '<p class="notice" role="status" data-evaluation-progress>已入库，正在进行 AI 评估。可稍后刷新查看结果。</p>' : ""}
       ${task.evaluation_attempt?.status === "succeeded" ? '<p class="notice" role="status">入库时的 AI 评估已完成，可在候选人详情查看评估记录。</p>' : ""}
       ${task.summary?.evaluation_skipped ? `<p class="notice notice-warning" role="status">${escapeHtml(task.summary.evaluation_skipped)}</p>` : ""}
@@ -279,14 +290,20 @@ document.addEventListener("DOMContentLoaded", () => {
           <div class="info-item"><span>联系方式</span><strong>${escapeHtml(summary.contact?.phone || "待补充")}</strong></div>
         </div>
         ${duplicate.email_conflict ? `<a href="/candidates/${encodeURIComponent(duplicate.candidate_id)}" target="_blank" rel="noopener">核对原档案邮箱</a>` : ""}
-        ${task.status === "needs_review" && duplicate.candidate_id ? '<p class="notice">姓名和联系方式沿用原档案。此次评估使用本次简历原文与上方核对的资料。同岗再次导入将更新当前简历，旧简历和历史评估仍可查阅。</p>' : ""}
+        ${existing ? `<div class="notice notice-warning" role="status"><div>
+          <strong>${escapeHtml(original)}</strong><br>
+          确认后只追加简历，沿用原档案的姓名和联系方式。后续评估使用新简历，原决定、历史简历和评估记录保留，不重新开启流程。
+        </div></div>` : ""}
+        ${task.status === "needs_review" && duplicate.candidate_id && !existing ? '<p class="notice">确认后为当前岗位新建投递，姓名和联系方式沿用原档案。评估使用本次简历和上方核对的资料。</p>' : ""}
         ${task.prior_chat ? `<div class="notice notice-warning"><div class="stack-sm"><strong>核对出勤和到岗时间时，优先采用以下同岗沟通记录</strong><pre>${escapeHtml(task.prior_chat)}</pre></div></div>` : ""}
-        ${task.status === "needs_review" && duplicate.archived ? '<p class="notice notice-warning">该档案已归档，新投递也会被隐藏。确认恢复后，新旧投递都将回到默认列表和工作台，历史记录保留。取消则保留归档和本次预览。</p>' : ""}
+        ${task.status === "needs_review" && duplicate.archived ? '<p class="notice notice-warning">该档案已归档。确认恢复后，相关投递将回到默认列表和工作台，历史记录保留。取消则保留归档和本次预览。</p>' : ""}
         ${missing.length ? `<div class="notice notice-warning"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#alert"/></svg>缺失字段：${missing.map(escapeHtml).join("；")}</div>` : ""}
         ${warnings.length ? `<div class="notice"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#info"/></svg>${warnings.map(escapeHtml).join("；")}</div>` : ""}
       </section>
       ${task.status === "needs_review" ? `<form id="previewEdit" class="stack-sm">
-        ${['name','phone','email'].map((key,i)=>`<label class="field">${['姓名','手机','邮箱'][i]}<input class="input" name="${key}" value="${escapeHtml(task.preview?.candidate?.[key] || '')}" required></label>`).join('')}
+        <label class="field">姓名<input class="input" name="name" value="${escapeHtml(task.preview?.candidate?.name)}" required></label>
+        <label class="field">手机<input class="input" type="tel" name="phone" value="${escapeHtml(task.preview?.candidate?.phone)}" required></label>
+        <label class="field">邮箱<input class="input" type="email" name="email" value="${escapeHtml(task.preview?.candidate?.email)}" pattern="${escapeHtml(emailPattern)}" required></label>
         <label class="field">技能<textarea class="textarea" name="skills">${escapeHtml((task.preview?.candidate?.skills||[]).join('；'))}</textarea></label>
         <label class="field">项目经历<textarea class="textarea" name="experience">${escapeHtml((task.preview?.candidate?.project_experience||[]).map(x=>x.description||x.evidence||x.name||'').join('\n'))}</textarea></label>
         <button class="button" type="button" data-import-action="supplement" data-task-id="${task.id}">保存补充资料</button>
@@ -297,7 +314,7 @@ document.addEventListener("DOMContentLoaded", () => {
         ${task.status === "needs_review" && !task.duplicate_changed && duplicate.status !== "ambiguous" ? `
           <button class="button button-primary" type="button" data-import-action="confirm" data-task-id="${task.id}">确认入库</button>
           {% if ai_enabled %}<button class="button" type="button" data-import-action="confirm-evaluate" data-task-id="${task.id}">入库并启动 AI 评估</button>
-          {% else %}<small class="muted">AI 未启用，确认入库后可直接人工初筛。</small>{% endif %}
+          {% else %}${existing ? "" : '<small class="muted">AI 未启用，确认入库后可直接人工初筛。</small>'}{% endif %}
         ` : ""}
         ${task.status !== "confirmed" && task.status !== "rejected" ? `<button class="button button-danger" type="button" data-import-action="reject" data-task-id="${task.id}">废弃导入</button>` : ""}
         ${task.status === "rejected" ? `<p>原件和预览将保留至手动清除。<a href="/import?rejected_id=${task.id}">核对并清除废弃导入</a></p>` : ""}
@@ -390,7 +407,17 @@ document.addEventListener("DOMContentLoaded", () => {
     const taskId = button.dataset.taskId;
     const action = button.dataset.importAction;
     if (["view", "parse", "parse-preview"].includes(action) && !canSwitch()) return;
-    if (action.startsWith("confirm") && !document.getElementById("previewEdit").reportValidity()) return;
+    const edit = document.getElementById("previewEdit");
+    if (action === "supplement" || action.startsWith("confirm")) {
+      const email = edit.elements.email;
+      if (email.value && !email.validity.valid) {
+        email.setCustomValidity("邮箱格式不正确，请填写完整邮箱地址，末尾不要加标点");
+        email.addEventListener("input", () => email.setCustomValidity(""), {once: true});
+        email.reportValidity();
+        return;
+      }
+      if (action.startsWith("confirm") && !edit.reportValidity()) return;
+    }
     const currentOperation = ++operation;
     workspace.inert = true;
     try {
@@ -403,8 +430,6 @@ document.addEventListener("DOMContentLoaded", () => {
       } else if (["supplement", "confirm", "confirm-evaluate"].includes(action)) {
         const changes = edits();
         if (changes.length) {
-          const previousMatch = activeTask.duplicate;
-          const previousChat = activeTask.prior_chat;
           const fields = new FormData();
           for (const field of changes) fields.set(field.name, field.value);
           fields.set("version", activeTask.preview.revision);
@@ -414,10 +439,8 @@ document.addEventListener("DOMContentLoaded", () => {
           const result = await saved.json();
           if (!saved.ok) throw new Error(result.detail || "补充失败");
           renderPreview(result.task);
-          const match = result.task.duplicate;
-          if (previousMatch?.candidate_id !== match?.candidate_id || previousMatch?.archived !== match?.archived ||
-              (!previousMatch?.email_conflict && match?.email_conflict) || previousChat !== result.task.prior_chat) {
-            window.AdminUI.showToast("查重结果已变化", "请核对候选人、归档状态、邮箱和同岗沟通后再次确认入库。", "info");
+          if (result.review_required) {
+            window.AdminUI.showToast("查重结果已变化", "请核对候选人、同岗投递、归档状态、邮箱和沟通记录后再次确认入库。", "info");
             return;
           }
         }
@@ -428,7 +451,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const body = new FormData();
         body.set('version', activeTask.preview.revision);
         if (activeTask.duplicate?.archived) {
-          if (!confirm("恢复候选人档案并确认入库？新旧投递都将回到默认列表和工作台。取消将保留归档和本次预览。")) return;
+          if (!confirm("恢复候选人档案并确认入库？相关投递将回到默认列表和工作台。取消将保留归档和本次预览。")) return;
           body.set("restore_archived", "true");
         }
         body.set("start_evaluation", action === "confirm-evaluate" ? "true" : "false");
@@ -462,7 +485,7 @@ document.addEventListener("DOMContentLoaded", () => {
         if (!response.ok) throw new Error(data.detail || "入库失败");
         window.AdminUI?.showToast("已入库", data.message, "success");
         if (operation !== currentOperation) return;
-        if (!hasUploadDraft) window.location.href = data.candidate_url;
+        if (!hasUploadDraft) window.location.href = `${data.candidate_url}&import_task_id=${taskId}`;
         else if (activeTask.status === "confirmed") renderPreview({ ...activeTask, evaluation_attempt: data.evaluation_attempt });
         else await fetchTask(taskId);
       } else if (action === "reject") {

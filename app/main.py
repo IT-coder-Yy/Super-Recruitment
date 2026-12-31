@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import delete, desc, func, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, contains_eager, defer, joinedload, load_only, selectinload
+from sqlalchemy.orm import Session, aliased, contains_eager, defer, joinedload, load_only, selectinload
 from starlette.middleware.sessions import SessionMiddleware
 
 from app.config import (
@@ -85,13 +85,14 @@ from app.models import (
 from app.schemas import (AuditListParams, CandidateListParams, EvaluationCreate, EvaluationDimension, ExportParams,
                          InterviewCreate, InterviewSlotCreate, ListParams, OfferListParams, OnboardingListParams)
 from app.workbench import (STAGES, appointment_time, build_workbench_context, latest_application_record_id,
-                           latest_interview_id, pending_feedback)
+                           latest_interview_id, offer_release_states, pending_feedback)
 from app.interview_calendar import build_interview_calendar
 from app.services.auth import current_actor, current_user_id, normalize_username, verify_password
 from app.ownership import AccountAccessDenied, account_scope
-from app.services.candidates import (application_chat, application_resume, application_sources, candidate_for_edit,
-                                     experience_text, normalize_name, normalize_phone, other_owner_notice,
-                                     revise_candidate, separate_experiences, set_candidate_archived)
+from app.services.candidates import (CANDIDATE_EMAIL_PATTERN, application_chat, application_resume, application_sources,
+                                     candidate_for_edit, current_candidate_profile, experience_text, normalize_name,
+                                     normalize_phone, other_owner_notice, revise_candidate, separate_experiences,
+                                     set_candidate_archived)
 from app.services.exporter import export_recruitment_csv, export_recruitment_xlsx
 from app.services.evaluations import (EvaluationInProgress, evaluate_application_record, evaluation_summary,
                                       import_evaluation_attempt)
@@ -135,7 +136,7 @@ from app.services.offers import (
     submit_interview_feedback,
     confirm_onboarding_task,
 )
-from app.services.onboarding import has_hire_conflict, update_onboarding
+from app.services.onboarding import arrival_reference_day, has_hire_conflict, update_onboarding
 from app.services.scheduling import (
     BookingTokenError,
     create_booking_token,
@@ -186,6 +187,7 @@ app = FastAPI(
 mimetypes.add_type("font/woff2", ".woff2")
 app.mount("/static", StaticFiles(directory=ROOT_DIR / "app" / "static"), name="static")
 templates = Jinja2Templates(directory=ROOT_DIR / "app" / "templates")
+templates.env.globals["candidate_email_pattern"] = CANDIDATE_EMAIL_PATTERN
 templates.env.filters["appointment_time"] = appointment_time
 templates.env.filters["beijing_time"] = beijing_time
 templates.env.filters["beijing_label"] = lambda value: f"{beijing_time(value):%Y-%m-%d %H:%M:%S}（北京时间）"
@@ -227,6 +229,9 @@ STATUS_LABELS = {
 }
 
 RECRUITMENT_TYPES = {"all": "全部", "autumn": "秋招", "internship": "实习"}
+NOTIFICATION_LABELS = {
+    "unknown": "送达待核实", "failed": "发送失败", "sent": "已发送", "sending": "发送中", "mocked": "历史模拟发送",
+}
 
 
 def _recruitment_type(request: Request) -> str:
@@ -236,6 +241,14 @@ def _recruitment_type(request: Request) -> str:
     if "recruitment_type" in request.query_params and not request.url.path.startswith("/api/"):
         request.session["recruitment_type"] = value
     return value
+
+
+def _linked_application(request: Request, session: Session, application_id: int | None) -> Application | None:
+    application = session.get(Application, application_id) if application_id else None
+    # 旧版详情链接只带投递编号，不能沿用其他标签页刚选的招聘类型。
+    if application and "recruitment_type" not in request.query_params:
+        request.session["recruitment_type"] = application.job.recruitment_type
+    return application
 
 
 def _application_ids(recruitment_type: str):
@@ -546,7 +559,8 @@ def _candidate_page(session: Session, kind: str, params: CandidateListParams, *,
 def _candidate_profile(candidate: Candidate, application: Application | None = None) -> dict[str, Any]:
     sources = application_sources(application) if application else candidate.sources
     resume = application_resume(application)
-    structured = resume or candidate.structured_data or {}
+    structured, dedup_status = current_candidate_profile(candidate, resume)
+    structured = structured or {}
     human_summary = structured.get("human_summary") if isinstance(structured, dict) else None
     editable = (resume or candidate_for_edit(candidate, sources=sources)[0])["candidate"] if isinstance(structured, dict) else {}
     skills = editable.get("skills") or []
@@ -594,6 +608,7 @@ def _candidate_profile(candidate: Candidate, application: Application | None = N
     return {
         "sources": sources,
         "structured": structured,
+        "dedup_status": dedup_status,
         "headline": headline,
         "skills": skills,
         "education": education,
@@ -663,17 +678,47 @@ def _profile_experiences(value: Any) -> list[dict[str, str]]:
     return result
 
 
+def _review_ids(recruitment_type: str, *, history: bool = False):
+    ids, _ = _candidate_query(recruitment_type, CandidateListParams())
+    if history:
+        return ids.where(Application.status.not_in(REVIEW_STATUSES),
+                         Application.evaluations.any() | Application.status.in_(
+                             (ApplicationStatus.ON_HOLD, ApplicationStatus.PARSED, ApplicationStatus.DEDUPLICATED)))
+    return ids.where(Application.status.in_(REVIEW_STATUSES))
+
+
+def _notification_needs_retry():
+    # 邮件按发放对象和版本取最后一次真实尝试，旧邮件也适用。
+    mail = aliased(Notification)
+    latest_mail_ids = select(func.max(mail.id)).where(
+        mail.channel == "email", mail.status != NotificationStatus.MOCKED, mail.target_id.is_not(None)
+    ).group_by(mail.owner_user_id, mail.target_type, mail.target_id, mail.template)
+    old_mail = ((Notification.channel == "email") & Notification.target_id.is_not(None)
+                & Notification.id.not_in(latest_mail_ids))
+    # 同一对象可有多条独立的群提醒，只有相互关联的重试能替代原记录。
+    retry = aliased(Notification)
+    group_retry = select(retry.id).where(
+        retry.id == Notification.provider_response["retry_id"].as_integer(), retry.id > Notification.id,
+        retry.provider_response["retry_of"].as_integer() == Notification.id, retry.status != NotificationStatus.MOCKED,
+        retry.owner_user_id == Notification.owner_user_id, retry.channel == "wecom",
+        retry.target_type.is_not_distinct_from(Notification.target_type),
+        retry.target_id.is_not_distinct_from(Notification.target_id),
+    ).exists()
+    return (Notification.status == NotificationStatus.FAILED) & ~old_mail & ~((Notification.channel == "wecom") & group_retry)
+
+
 def _navigation_counts(session: Session, recruitment_type: str) -> dict[str, int]:
     ids = _application_ids(recruitment_type)
-    pending = select(func.count(Application.id)).join(Application.candidate).where(
-        Candidate.archived.is_(False), Application.id.in_(ids), Application.status.in_(REVIEW_STATUSES))
+    pending = _review_ids(recruitment_type).with_only_columns(func.count(Application.id))
     overdue = select(func.count(FollowUpTask.id)).where(FollowUpTask.status == FollowUpStatus.OPEN,
         FollowUpTask.due_at <= datetime.now(timezone.utc))
     if recruitment_type != "all":
         overdue = overdue.where(followup_application_id().in_(ids))
-    failed = select(func.count(Notification.id)).where(Notification.status == NotificationStatus.FAILED)
+    failed = select(func.count(Notification.id)).where(_notification_needs_retry())
+    unknown = select(func.count(Notification.id)).where(Notification.status == NotificationStatus.UNKNOWN)
     return dict(session.execute(select(pending.scalar_subquery().label("pending_review"),
-        overdue.scalar_subquery().label("overdue"), failed.scalar_subquery().label("notification_failed"))).mappings().one())
+        overdue.scalar_subquery().label("overdue"), failed.scalar_subquery().label("notification_failed"),
+        unknown.scalar_subquery().label("notification_unknown"))).mappings().one())
 
 
 def _dashboard_data(session: Session, recruitment_type: str = "all", *, breakdown: bool = True) -> dict[str, Any]:
@@ -752,8 +797,14 @@ def _dashboard_data(session: Session, recruitment_type: str = "all", *, breakdow
         "funnel": funnel, "status_counts": statuses, "channels": distribution(func.coalesce(func.nullif(Application.channel, ""), "未知")),
         "jobs": distribution(Job.title), **funnel, **_navigation_counts(session, recruitment_type),
     }
-    if breakdown and recruitment_type == "all":
-        result["by_recruitment_type"] = {kind: _dashboard_data(session, kind) for kind in ("autumn", "internship")}
+    if breakdown:
+        actual = Application.extra_data["onboarding"]["actual_date"].as_string()
+        arrivals = select(actual, func.count()).where(scope, Application.status == ApplicationStatus.JOINED)
+        result["arrivals"] = [{"date": day, "count": count} for day, count in
+                              session.execute(arrivals.group_by(actual).order_by(actual.desc()))] if funnel["onboarded"] else []
+        if recruitment_type == "all":
+            result["by_recruitment_type"] = {kind: _dashboard_data(session, kind, breakdown=False)
+                                             for kind in ("autumn", "internship")}
     return result
 
 
@@ -843,7 +894,8 @@ def _base_context(
         "meeting_configured": get_setting("MEETING_PROVIDER") == "tencent_mcp" and bool(get_setting("TENCENT_MEETING_TOKEN")),
         "pending_evaluations": summary["pending_review"],
         "overdue_count": summary["overdue"],
-        "notification_count": summary["overdue"] + summary["notification_failed"],
+        "notification_count": summary["overdue"] + summary["notification_failed"] + summary["notification_unknown"],
+        "notification_labels": NOTIFICATION_LABELS,
         "current_user": getattr(
             request.state,
             "current_user",
@@ -1056,7 +1108,8 @@ def _saved_exam_receipt(session: Session, application: Application, kind: str) -
 
 @app.get("/candidates/{candidate_id}")
 def candidate_detail(
-    candidate_id: int, request: Request, application_id: int | None = None, session: Session = Depends(get_db)
+    candidate_id: int, request: Request, application_id: int | None = None, import_task_id: int | None = None,
+    session: Session = Depends(get_db),
 ):
     candidate = session.get(Candidate, candidate_id)
     if candidate is None:
@@ -1065,6 +1118,10 @@ def candidate_detail(
     selected = next((a for a in candidate.applications if a.id == application_id), None)
     kind = request.query_params.get("exam_receipt")
     exam_receipt = _saved_exam_receipt(session, selected, kind) if selected and kind in exams.KINDS else None
+    import_receipt = None
+    if selected and import_task_id:
+        import_receipt = session.scalar(select(ImportTask.summary_json["import_receipt"].as_string()).filter_by(
+            id=import_task_id, confirmed_application_id=selected.id, status=ImportTaskStatus.CONFIRMED))
     selected = selected or next(iter(candidate.applications), None)
     profile = _candidate_profile(candidate, selected)
     if selected:
@@ -1096,6 +1153,7 @@ def candidate_detail(
         profile=profile,
         current=next((row for row in rows if row["id"] == selected.id), None) if selected else None,
         exam_receipt=exam_receipt,
+        import_receipt=import_receipt,
         rows=rows,
         audits=audits,
         evaluation_history=sorted([e for a in candidate.applications for e in a.evaluations], key=lambda e: e.id, reverse=True),
@@ -1226,14 +1284,29 @@ def import_page(request: Request, job_id: int | None = None, page: int = Query(1
 
 
 @app.get("/evaluations")
-def evaluations_page(request: Request, session: Session = Depends(get_db)):
-    ids, _ = _candidate_query(_recruitment_type(request), CandidateListParams())
-    rows = [
-        row
-        for row in _application_rows(session, ids=ids)
-        if row["evaluation_id"] or row["status"] in {"captured", "parsed", "deduplicated", "evaluation_review", "on_hold"}
-    ]
-    return _render(request, session, "evaluations.html", "evaluations", rows=rows)
+def evaluations_page(request: Request, application_id: int | None = None, history: bool = False,
+                     session: Session = Depends(get_db)):
+    application = _linked_application(request, session, application_id)
+    if application:
+        history = application.status not in REVIEW_STATUSES
+    rows = _application_rows(session, ids=_review_ids(_recruitment_type(request), history=history))
+    selected = next((row for row in rows if row["id"] == application_id), None)
+    if application_id is None and rows:
+        selected = rows[0]
+        if not history:
+            selected = next((row for row in rows if not row["evaluation_running"] and (
+                row["can_screen_manually"] or row["status"] == "evaluation_review")), selected)
+    return _render(request, session, "evaluations.html", "evaluations", rows=rows, selected=selected, history=history)
+
+
+def _valid_booking_link(interview: Interview, now: datetime) -> bool:
+    expires = interview.booking_token_expires_at
+    if not interview.booking_token or not expires or expires.replace(tzinfo=timezone.utc) <= now:
+        return False
+    try:
+        return verify_booking_token(interview.booking_token, SESSION_SECRET).get("application_id") == interview.application_id
+    except BookingTokenError:
+        return False
 
 
 @app.get("/interviews")
@@ -1262,7 +1335,8 @@ def interviews_page(request: Request, only_pending: bool = Query(False, alias="p
         contains_eager(Interview.application).options(
             contains_eager(Application.job).load_only(Job.title, Job.recruitment_type),
             joinedload(Application.candidate).load_only(Candidate.name, Candidate.email)),
-        selectinload(Interview.slots).load_only(InterviewSlot.status))
+        selectinload(Interview.slots.and_(InterviewSlot.status == InterviewSlotStatus.AVAILABLE))
+        .load_only(InterviewSlot.status, InterviewSlot.start_at, InterviewSlot.end_at))
     start = Interview.confirmed_start_at
     query = query.order_by((start.desc() if history else start).nulls_last(), Interview.created_at.desc(), Interview.id.desc())
     pager = _queue_page(session, query, ListParams(page=page, limit=limit))
@@ -1271,10 +1345,14 @@ def interviews_page(request: Request, only_pending: bool = Query(False, alias="p
         url = request.url.remove_query_params("interview_id").include_query_params(page=pager["pages"])
         return RedirectResponse(url.replace(fragment="main-content"))
     interviews = pager["rows"]
+    invitations = [item for item in interviews if item.status in (InterviewStatus.DRAFT, InterviewStatus.INVITED)
+                   and item.application.status == ApplicationStatus.SCHEDULING
+                   and item.meeting_status not in meetings.PENDING and item.meeting_status != "real_failed"]
+    valid = [item for item in invitations if _valid_booking_link(item, now)]
+    available = meetings.available_slots_by_invite(session, valid, now)
     booking_urls = {
         item.id: _preview_link(f"/schedule/{item.booking_token}")
-        for item in interviews
-        if item.booking_token
+        for item in valid if available[item.id]
     }
     return _render(
         request,
@@ -1284,6 +1362,7 @@ def interviews_page(request: Request, only_pending: bool = Query(False, alias="p
         now=now, only_pending=only_pending, feedback_actions=FEEDBACK_ACTIONS,
         interviews=interviews, pager=pager, history=history, interview_id=interview_id,
         meeting_entry=meetings.meeting_entry,
+        available_counts={item.id: len(available[item.id]) if item.id in available else None for item in invitations},
         booking_urls=booking_urls,
     )
 
@@ -1366,6 +1445,7 @@ def offers_page(
     offers = pager["rows"]
     team = _team_offers(session, request, filters)
     selected_offer = session.get(Offer, filters.offer_id) if filters.offer_id else next(iter(offers), None)
+    release_labels, reply_ids = offer_release_states(session, [*offers, selected_offer])
     return _render(
         request,
         session,
@@ -1374,6 +1454,7 @@ def offers_page(
         offers=offers, pager=pager,
         team=team, team_offers=team["rows"] if team else [],
         expired_offer_ids={item.id for item in [*offers, selected_offer] if item and offer_expired(item)},
+        release_labels=release_labels, reply_ids=reply_ids,
         selected_offer=selected_offer,
         offer_detail=_offer_detail(session, selected_offer) if selected_offer else None,
     )
@@ -1403,20 +1484,32 @@ def onboarding_page(request: Request, filters: Annotated[OnboardingListParams, Q
     _set_web_limit(request, filters)
     pager = _onboarding_page(session, _recruitment_type(request), filters)
     applications = {task.offer.application for task in pager["rows"]}
+    current = next(iter(applications)) if len(applications) == 1 else None
+    arrival_reference = None
+    open_titles = []
+    if current and current.status == ApplicationStatus.ONBOARDING:
+        arrival_reference = arrival_reference_day(current)
+        # 筛选或翻页不能遗漏将被取消的事项。
+        open_titles = session.scalars(select(OnboardingTask.title).where(
+            OnboardingTask.application_id == current.id, OnboardingTask.status == OnboardingStatus.OPEN
+        ).order_by(OnboardingTask.id)).all()
     return _render(
         request,
         session,
         "onboarding.html",
         "onboarding",
         tasks=pager["rows"], pager=pager,
-        applications=applications if len(applications) == 1 else [],
+        applications=[current] if current else [], open_titles=open_titles, arrival_reference=arrival_reference,
     )
 
 
 @app.get("/notifications")
-def notifications_page(request: Request, before_id: int | None = None, session: Session = Depends(get_db)):
-    query = select(Notification, ExamDispatch).outerjoin(ExamDispatch,
+def notifications_page(request: Request, before_id: int | None = None, status: NotificationStatus | Literal[""] = "",
+                       session: Session = Depends(get_db)):
+    query = select(Notification, ExamDispatch, _notification_needs_retry()).outerjoin(ExamDispatch,
         (Notification.target_type == "exam_dispatch") & (Notification.target_id == ExamDispatch.id))
+    if status:
+        query = query.where(Notification.status == status)
     if before_id is not None:
         anchor = session.get(Notification, before_id)
         if anchor is None:
@@ -1431,13 +1524,10 @@ def notifications_page(request: Request, before_id: int | None = None, session: 
         session,
         "notifications.html",
         "notifications",
-        notifications=notifications[:200], before_id=before_id,
+        notifications=notifications[:200], before_id=before_id, selected_status=status,
         older_id=notifications[200][0].id if len(notifications) > 200 else None,
         exports=exports,
         smtp_sender=smtp_settings(request.state.current_user["id"])["SMTP_FROM"],
-        latest_mail_ids=set(session.scalars(select(func.max(Notification.id)).where(
-            Notification.channel == "email", Notification.status != NotificationStatus.MOCKED)
-            .group_by(Notification.target_type, Notification.target_id, Notification.template))),
     )
 
 
@@ -1785,9 +1875,10 @@ async def supplement_import_api(task_id: int, request: Request, session: Session
     form = dict(await request.form())
     try:
         version = int(form.pop("version"))
-        task = supplement_import_task(session, task_id, form, version=version)
+        task, review_required = supplement_import_task(session, task_id, form, version=version)
         session.commit()
-        return {"ok": True, "task": serialize_import_task(task), "message": "预览已保存，请核对并确认入库"}
+        return {"ok": True, "task": serialize_import_task(task), "review_required": review_required,
+                "message": "预览已保存，请核对并确认入库"}
     except (KeyError, ValueError) as exc:
         session.rollback()
         raise HTTPException(409, str(exc)) from exc
@@ -1839,7 +1930,7 @@ def confirm_import_task_api(
             notice += "AI 评估已完成，可查看评估记录。"
         return {
             "ok": True,
-            "message": "已确认入库。" + notice + (evaluation_error or ""),
+            "message": (summary.get("import_receipt") or "已确认入库。") + notice + (evaluation_error or ""),
             "candidate_id": application.candidate_id,
             "application_id": application.id,
             "evaluation_attempt": _attempt_summary(attempt),
@@ -1885,13 +1976,14 @@ def candidate_api(candidate_id: int, application_id: int | None = None, session:
     selected = next((a for a in candidate.applications if application_id is None or a.id == application_id), None)
     if application_id is not None and selected is None:
         raise HTTPException(404, "投递记录不存在")
+    structured, dedup_status = current_candidate_profile(candidate, application_resume(selected))
     return {
         "id": candidate.id,
         "name": candidate.name,
         "phone": candidate.phone,
         "email": candidate.email,
-        "dedup_status": candidate.dedup_status.value,
-        "structured_data": application_resume(selected) or candidate.structured_data,
+        "dedup_status": dedup_status.value,
+        "structured_data": structured,
         "applications": _candidate_rows(session, candidate),
     }
 
@@ -1908,7 +2000,7 @@ def parse_application(
         str(item.get("content", "")) for item in (source.raw_chat or [])
     ) if source else ""
     # 已确认资料仅重新展示；解析不能覆盖人工事实或倒退招聘阶段。
-    structured = application_resume(application) or application.candidate.structured_data
+    structured, _ = current_candidate_profile(application.candidate, application_resume(application))
     if not structured:
         structured = build_rule_parse(source.raw_resume if source else "", job_title=application.job.title, jd_text=application.job_version.jd_raw)
         application.candidate.structured_data = structured
@@ -2060,13 +2152,7 @@ def schedule_application(
         raise HTTPException(409, str(exc)) from exc
     if not is_new:
         token = interview.booking_token
-        expired = not interview.booking_token_expires_at or interview.booking_token_expires_at.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc)
-        if token:
-            try:
-                verify_booking_token(token, SESSION_SECRET)
-            except BookingTokenError:
-                expired = True
-        if token is None or expired or changed:
+        if changed or not _valid_booking_link(interview, datetime.now(timezone.utc)):
             token = create_booking_token(
                 {"application_id": application.id},
                 SESSION_SECRET,
@@ -2216,7 +2302,9 @@ def send_interview_invite_api(
         raise HTTPException(409, "当前面试没有可发送的预约链接")
     if interview.meeting_status in meetings.PENDING or interview.meeting_status == "real_failed":
         raise HTTPException(409, "候选人已选择时段，请先处理已有建会记录")
-    if interview.status not in {InterviewStatus.DRAFT, InterviewStatus.INVITED} or not interview.booking_token_expires_at or interview.booking_token_expires_at.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc):
+    if (interview.status not in {InterviewStatus.DRAFT, InterviewStatus.INVITED}
+            or interview.application.status != ApplicationStatus.SCHEDULING
+            or not _valid_booking_link(interview, datetime.now(timezone.utc))):
         raise HTTPException(409, "预约已确认或链接已过期，请在原轮次重新生成时段")
     candidate = interview.application.candidate
     if not candidate.email:
@@ -2224,6 +2312,8 @@ def send_interview_invite_api(
     token = interview.booking_token
     if recipient != candidate.email or booking_token != token:
         raise HTTPException(409, "请刷新页面，重新确认收件人和预约安排后再发送")
+    if not meetings.available_slots(session, interview):
+        raise HTTPException(409, "暂无可用时段，请重新生成时段后再发送预约邮件")
     mail = select(Notification).where(
         Notification.target_type == "interview", Notification.target_id == interview.id,
         Notification.channel == "email", Notification.status != NotificationStatus.MOCKED,
@@ -2285,7 +2375,7 @@ def send_interview_invite_api(
         )
     session.commit()
     return {
-        **notification_result(result),
+        **notification_result(result, reused=result is previous),
         "booking_url": booking_url,
     }
 
@@ -2738,11 +2828,11 @@ from app.services import exams
 
 @app.get("/exams")
 def exams_page(request: Request, application_id: int | None = None, resource_id: int | Literal[""] | None = None, session: Session = Depends(get_db)):
+    application = _linked_application(request, session, application_id)
     recruitment_type = _recruitment_type(request)
     application_ids = _application_ids(recruitment_type)
     job_scope = True if recruitment_type == "all" else Job.recruitment_type == recruitment_type
     resource_scope = ExamResource.job_id.in_(select(Job.id).where(job_scope))
-    application = session.get(Application, application_id) if application_id else None
     resource = session.get(ExamResource, resource_id) if resource_id else None
     if application and recruitment_type != "all" and application.job.recruitment_type != recruitment_type:
         application = None
@@ -2876,11 +2966,17 @@ def decide_exam_api(application_id: int, kind: str = Form(...), result: str = Fo
         raise HTTPException(409, str(exc)) from exc
 
 
-def notification_result(notification: Notification) -> dict:
+def notification_result(notification: Notification, *, reused: bool = False) -> dict:
     channel = "内部通知" if notification.channel == "wecom" else "邮件"
-    return {"ok": notification.status == NotificationStatus.SENT, "notification_id": notification.id, "status": notification.status.value,
-            "message": {"mocked": f"历史模拟{channel}记录，未实际发送", "sent": f"{channel}已发送", "failed": f"{channel}发送失败，可检查配置后重试",
-                        "sending": "发送处理中，请勿重复提交", "unknown": "送达结果未知，请先在通知中心核实"}.get(notification.status.value, notification.status.value)}
+    sent = notification.status == NotificationStatus.SENT
+    message = {"mocked": f"历史模拟{channel}记录，未实际发送", "sent": f"{channel}已发送",
+               "failed": f"{channel}发送失败，可检查配置后重试", "sending": "发送处理中，请勿重复提交",
+               "unknown": "送达结果未知，请先在通知中心核实"}[notification.status.value]
+    if sent and reused:
+        message = f"{channel}此前已发，本次没有重复发送"
+    if sent and notification.channel == "email":
+        message += f"。上次发送时间 {beijing_time(notification.created_at):%Y-%m-%d %H:%M:%S}（北京时间）"
+    return {"ok": sent, "notification_id": notification.id, "status": notification.status.value, "message": message}
 
 
 async def _offer_terms_form(request: Request):
@@ -2951,7 +3047,7 @@ def retry_internal_notification(notification_id: int, session: Session = Depends
             raise ValueError("仅可重试失败的内部通知；邮件请从原业务入口处理")
         retry_id = (previous.provider_response or {}).get("retry_id")
         if retry_id:
-            return notification_result(session.get(Notification, retry_id))
+            return notification_result(session.get(Notification, retry_id), reused=True)
         template, content = previous.template, previous.content
         if previous.target_type == "offer":
             template, content = retry_offer_message(session, previous)

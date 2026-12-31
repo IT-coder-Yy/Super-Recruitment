@@ -436,7 +436,7 @@ def test_onboarding_preparation_does_not_join_and_withdraw_blocks_old_actions(en
         with pytest.raises(ValueError):
             update_onboarding(session, app.id, action="join", version=2, values={"actual_date": utc_now().astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat(), "note": "到岗"})
         session.rollback()
-        update_onboarding(session, app.id, action="withdraw", version=2, values={"note": "本人确认放弃"}); session.commit()
+        update_onboarding(session, app.id, action="withdraw", version=2, values={"withdraw_reason": "本人确认放弃", "withdraw_confirmed": "on"}); session.commit()
         with pytest.raises(ValueError):
             offers.confirm_onboarding_task(session, tasks[0].id)
 
@@ -798,7 +798,7 @@ def test_ended_interview_reminder_and_legacy_tasks_close(env):
         task = session.scalar(select(OnboardingTask).where(OnboardingTask.offer_id == offer.id))
         session.add(FollowUpTask(target_type="onboarding", target_id=task.id, rule_code="onboarding_pending", window_key="legacy"))
         session.commit()
-        update_onboarding(session, offer.application_id, action="withdraw", version=0, values={"note": "虚构放弃"}); session.commit()
+        update_onboarding(session, offer.application_id, action="withdraw", version=0, values={"withdraw_reason": "虚构放弃", "withdraw_confirmed": "on"}); session.commit()
         assert session.scalar(select(FollowUpTask).where(FollowUpTask.window_key == "legacy")).status != FollowUpStatus.OPEN
     assert run_followups(factory) == 1
     with factory() as session:

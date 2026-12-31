@@ -37,7 +37,7 @@ def _as_dict(value: Any, field: str) -> dict[str, Any]:
     return dict(value)
 
 
-def _nullable_text(value: Any, *, limit: int = 2000) -> str | None:
+def _nullable_text(value: Any, *, limit: int | None = 2000) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
@@ -46,7 +46,7 @@ def _nullable_text(value: Any, *, limit: int = 2000) -> str | None:
     return text[:limit] if text else None
 
 
-def _text(value: Any, *, limit: int = 2000) -> str:
+def _text(value: Any, *, limit: int | None = 2000) -> str:
     return _nullable_text(value, limit=limit) or ""
 
 
@@ -293,8 +293,9 @@ def _weekly_days(text: str) -> tuple[int | None, str]:
 
 
 def eligibility_chat_text(chat: dict) -> str:
-    return _text(chat.get("summary")) or "\n".join(
-        _text(message.get("content")) for message in chat.get("messages") or []
+    # 预览查重和出勤核对共用本岗完整沟通，不套用模型输出字段的长度限制。
+    return _text(chat.get("summary"), limit=None) or "\n".join(
+        _text(message.get("content"), limit=None) for message in chat.get("messages") or []
         if isinstance(message, Mapping) and message.get("role") == "candidate"
     ) or "\n".join(_flatten_strings({key: chat.get(key) for key in ("intent", "availability")}))
 

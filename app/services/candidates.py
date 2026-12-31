@@ -14,6 +14,7 @@ from app.models import (Application, AuditLog, Candidate, CandidateSource, Dedup
                         sqlite_timestamp)
 from app.ownership import session_account
 from app.services.auth import current_actor
+from app.services.redaction import CANDIDATE_EMAIL
 from copy import deepcopy
 from app.schemas import CandidateCreate, CandidateSourceCreate
 
@@ -49,6 +50,62 @@ def matching_candidates(session, keys):
     for candidate in session.scalars(select(Candidate).where(_contact_filter(keys))):
         matches[candidate.normalized_name, normalize_phone(candidate.normalized_phone)].append(candidate)
     return matches
+
+
+# 保留旧档和审计记录中的固定提示。界面文案可单独调整。
+_LEGACY_WEAK_WARNING = "存在同名或同手机号的其他记录，请 HR 核对身份；未自动合并"
+WEAK_MATCH_WARNING = _LEGACY_WEAK_WARNING
+
+
+def weak_matches(session: Session, keys: set[tuple[str, str]], *, exclude_id: int | None = None) -> set[tuple[str, str]]:
+    """强匹配已排除。批量核对本账号的单项冲突，不返回其他档案的资料。"""
+    if not keys:
+        return set()
+    names, phones = zip(*keys)
+    phone = func.normalize_phone(Candidate.normalized_phone)
+    statement = select(Candidate.normalized_name, phone).where(or_(Candidate.normalized_name.in_(names), phone.in_(phones)))
+    if exclude_id is not None:
+        statement = statement.where(Candidate.id != exclude_id)
+    found_names, found_phones = set(), set()
+    for name, number in session.execute(statement):
+        found_names.add(name)
+        found_phones.add(number)
+    return {(name, number) for name, number in keys if name in found_names or number in found_phones}
+
+
+def _can_recheck_match(candidate: Candidate) -> bool:
+    # 身份补齐、弱匹配出现或消失都可重算，其他原因的人工核对不能自动解除。
+    if candidate.dedup_status == DedupStatus.CONFIRMED or not (candidate.normalized_name and candidate.normalized_phone):
+        return True
+    structured = candidate.structured_data
+    if not isinstance(structured, dict):
+        return False
+    if "dedup_reason" in structured:
+        return structured["dedup_reason"] == "weak"
+    return _LEGACY_WEAK_WARNING in ((structured.get("quality") or {}).get("warnings") or [])
+
+
+def _recheck_match(session: Session, key: tuple[str, str], *, exclude_id: int) -> tuple[DedupStatus, bool]:
+    weak = bool(weak_matches(session, {key}, exclude_id=exclude_id))
+    status = DedupStatus.NEEDS_REVIEW if weak else DedupStatus.CONFIRMED
+    return status, weak
+
+
+def _set_match_warning(structured: dict, weak: bool, *, warning: str = _LEGACY_WEAK_WARNING) -> None:
+    if weak:
+        structured["dedup_reason"] = "weak"
+    elif structured.get("dedup_reason") == "weak":
+        del structured["dedup_reason"]
+    for section in ("quality", "human_summary"):
+        if section == "human_summary" and not structured.get(section):
+            continue
+        data = structured.get(section) or {}
+        original = data.get("warnings") or []
+        warnings = [item for item in original if item != _LEGACY_WEAK_WARNING]
+        if weak:
+            warnings.append(warning)
+        if warnings != original:
+            structured[section] = {**data, "warnings": warnings}
 
 
 def other_owner_notices(session, keys):
@@ -103,17 +160,15 @@ def get_or_create_candidate(
     normalized_name = normalize_name(values.get("name"))
     normalized_phone = normalize_phone(values.get("phone"))
 
+    weak_match = False
     if normalized_name and normalized_phone:
         existing = find_duplicate_candidate(session, name=normalized_name, phone=normalized_phone)
         if existing:
             return existing, False
-
-    weak_match = session.scalar(select(Candidate).where(or_(
-        Candidate.normalized_name == normalized_name, func.normalize_phone(Candidate.normalized_phone) == normalized_phone
-    )).limit(1)) if normalized_name and normalized_phone else None
+        weak_match = bool(weak_matches(session, {(normalized_name, normalized_phone)}))
     if weak_match:
         structured = deepcopy(values.get("structured_data") or {})
-        structured.setdefault("quality", {}).setdefault("warnings", []).append("存在同名或同手机号的其他记录，请 HR 核对身份；未自动合并")
+        _set_match_warning(structured, True)
         values["structured_data"] = structured
     candidate = Candidate(
         name=values.get("name"),
@@ -282,6 +337,14 @@ def _write_audit(
     session.flush()
 
 
+CANDIDATE_EMAIL_PATTERN = CANDIDATE_EMAIL.pattern
+
+
+def validate_email(email: str) -> None:
+    if not CANDIDATE_EMAIL.fullmatch(email):
+        raise ValueError("邮箱格式不正确，请填写完整邮箱地址，末尾不要加标点")
+
+
 def validate_identity(values: dict[str, Any]) -> None:
     name = str(values.get("name") or "").strip()
     phone = normalize_phone(values.get("phone")) or ""
@@ -290,9 +353,53 @@ def validate_identity(values: dict[str, Any]) -> None:
         raise ValueError("请填写有效姓名")
     if not re.fullmatch(r"1[3-9]\d{9}", phone):
         raise ValueError("请填写有效手机号（支持中国大陆手机号及 +86／0086 前缀）")
-    if len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+", email):
-        raise ValueError("请填写有效邮箱")
+    validate_email(email)
     values.update(name=name, phone=phone, email=email)
+
+
+def with_current_missing_fields(structured: dict, *, identity: dict | None = None) -> dict:
+    """按当前简历重算可编辑字段，保留岗位等其他缺失项，不修改历史快照。"""
+    if not isinstance(structured, dict):
+        return structured
+    facts = structured.get("candidate") or {}
+    summary = structured.get("human_summary") or {}
+    if "skills" not in facts and "skills" not in summary:
+        return structured
+    fields = {"skills": summary.get("skills"), **facts, **(identity or {})}
+    quality = structured.get("quality") or {}
+    keys = ("name", "phone", "email", "skills")
+    missing = [f"candidate.{key}" for key in keys if not fields.get(key)]
+    previous = quality.get("missing_fields", summary.get("missing_fields")) or []
+    missing.extend(key for key in previous if key.removeprefix("candidate.") not in keys)
+    result = {**structured, "quality": {**quality, "missing_fields": missing}}
+    if summary and (missing or "missing_fields" in summary):
+        result["human_summary"] = {**summary, "missing_fields": missing}
+    return result
+
+
+def _profile_missing_fields(candidate: Candidate, structured: dict) -> dict:
+    # 老版本可能只把技能放入简历。姓名和联系方式始终取当前主档。
+    identity = {"name": candidate.name, "phone": candidate.phone, "email": candidate.email}
+    return with_current_missing_fields(structured, identity=identity)
+
+
+def current_candidate_profile(candidate: Candidate, resume: dict | None) -> tuple[dict | None, DedupStatus]:
+    structured = resume or candidate.structured_data
+    if not resume and isinstance(structured, dict) and structured:
+        if structured.get("manual_supplement") and structured.get("candidate"):
+            structured = deepcopy(structured)
+            _apply_legacy_supplement(structured)
+        structured = _profile_missing_fields(candidate, structured)
+    status = candidate.dedup_status
+    # 另一份档案也可能新增或解除冲突。只在当前详情副本上复核，不改写其他投递。
+    key = candidate.normalized_name, normalize_phone(candidate.normalized_phone)
+    session = object_session(candidate)
+    if session and all(key) and _can_recheck_match(candidate):
+        status, weak = _recheck_match(session, key, exclude_id=candidate.id)
+        if isinstance(structured, dict) and structured:
+            structured = dict(structured)
+            _set_match_warning(structured, weak, warning=WEAK_MATCH_WARNING)
+    return structured, status
 
 
 def candidate_facts(candidate: Candidate, *, sources: list[CandidateSource] | None = None) -> tuple[dict[str, Any], set[str]]:
@@ -304,9 +411,14 @@ def candidate_facts(candidate: Candidate, *, sources: list[CandidateSource] | No
         sources = candidate.sources if sources is None else sources
         parsed = build_rule_parse("\n".join(source.raw_resume or "" for source in sources))
         structured = {**parsed, **structured, "candidate": parsed["candidate"]}
+    migrated = _apply_legacy_supplement(structured)
+    return _profile_missing_fields(candidate, structured), migrated
+
+
+def _apply_legacy_supplement(structured: dict) -> set[str]:
     legacy = structured.get("manual_supplement") or {}
     if not legacy:
-        return structured, set()
+        return set()
     facts = structured["candidate"]
     summary = structured.get("human_summary") or {}
     fields = set(legacy.get("fields") or [])
@@ -333,7 +445,7 @@ def candidate_facts(candidate: Candidate, *, sources: list[CandidateSource] | No
         migrated.add("note")
     if migrated:
         structured["manual_fields"] = sorted(set(structured.get("manual_fields") or []) | migrated)
-    return structured, migrated
+    return migrated
 
 
 def build_resume_snapshot(preview: dict, source_id: int | None) -> dict:
@@ -442,6 +554,7 @@ def application_resume(application: Application | None) -> dict | None:
     note = (profile.get("candidate") or {}).get("note", (profile.get("human_summary") or {}).get("note", ""))
     resume["candidate"].update(name=candidate.name, phone=candidate.phone, email=candidate.email, note=note)
     resume["revision"] = profile.get("revision", 0)
+    resume = with_current_missing_fields(resume)
     resume["human_summary"] = build_human_summary(resume)
     return resume
 
@@ -679,6 +792,7 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
     updated = deepcopy(resume) if resume else structured
     edits = _edit_resume_fields(updated["candidate"], changes)
     if resume and edits:
+        updated = with_current_missing_fields(updated, identity=identity)
         updated["confirmed"] = True
         updated["manual_fields"] = sorted(set(updated.get("manual_fields", [])) | edits)
         for key in edits:
@@ -718,10 +832,16 @@ def revise_candidate(session: Session, candidate: Candidate, changes: dict[str, 
     structured["human_summary"]["note"] = facts.get("note", "")
     structured["revision"] = revision + 1
     structured["manual_fields"] = sorted(set(structured.get("manual_fields", [])) | changed)
+    recheck = _can_recheck_match(candidate)
     for key, value in identity.items():
         setattr(candidate, key, value)
     candidate.normalized_name = normalize_name(candidate.name)
     candidate.normalized_phone = normalize_phone(candidate.phone)
+    if recheck and (changed & {"name", "phone"} or candidate.dedup_status == DedupStatus.NEEDS_REVIEW):
+        key = candidate.normalized_name, candidate.normalized_phone
+        candidate.dedup_status, weak = _recheck_match(session, key, exclude_id=candidate.id)
+        _set_match_warning(structured, weak)
+    structured = with_current_missing_fields(structured, identity=identity)
     candidate.structured_data = structured
     invalidate_evaluations(candidate, changed, edited)
     write_audit_log(session, actor="HR", action="candidate.supplemented", entity_type="candidate", entity_id=candidate.id,
